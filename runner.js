@@ -3,7 +3,7 @@ import * as ipfsClient from './ipfs.js';
 import {
   delay,
   formatDate,
-  generateRandomHexOfSize,
+  generateClientChallenge,
   generateWallet,
   isAddress,
   isNullOrEmpty,
@@ -804,7 +804,7 @@ class EthernityCloudRunner extends EventTarget {
 
   async processTaskAttempt(code) {
     this.nodeAddress = this.requestedNodeAddress;
-    this.challengeHash = generateRandomHexOfSize(20);
+    this.challengeHash = generateClientChallenge();
     const [imageMetadata, codeMetadata, inputMetadata] = await this.requestMetadata(code);
     await this.createDORequest(imageMetadata, codeMetadata, inputMetadata);
     await this.findOrder();
@@ -2404,7 +2404,7 @@ class EthernityCloudRunner extends EventTarget {
       await this.requestEnclaveDetails(secureLockEnclave);
       await this.initializeWeb3Connection();
       await this.checkAllowance();
-      this.challengeHash = generateRandomHexOfSize(20);
+      this.challengeHash = generateClientChallenge();
       this._sessionRequest = true;
       let metadata;
       try {

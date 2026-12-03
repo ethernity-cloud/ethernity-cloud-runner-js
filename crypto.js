@@ -25,10 +25,25 @@ const ecc_point_to_256_bit_key = async (point) => {
   return Array.from(new Uint8Array(hashBuffer));
 };
 
+// `length` bytes of Web Crypto's crypto.getRandomValues.
 const generateRandomBytes = (length) => {
-  const array = new Uint16Array(length);
+  const array = new Uint8Array(length);
   crypto.getRandomValues(array);
   return array;
+};
+
+// The order n of P-384, the bound of an ephemeral scalar.
+const CURVE_ORDER = BigInt(`0x${curve.n.toString(16)}`);
+
+// The ephemeral key pair of an envelope. Its scalar is 48 bytes (the byte
+// length of n) of generateRandomBytes read as a big-endian integer, drawn
+// again while it is 0 or not below n, so it is uniform in [1, n).
+const generateEphemeralKey = () => {
+  for (;;) {
+    const hex = Buffer.from(generateRandomBytes(curve.n.byteLength())).toString('hex');
+    const scalar = BigInt(`0x${hex}`);
+    if (scalar !== 0n && scalar < CURVE_ORDER) return curve.keyFromPrivate(hex, 'hex');
+  }
 };
 
 const encryptMsg = (msg, secretKey) => {
@@ -68,11 +83,11 @@ const encryptedDataToBase64Json = (encryptedMsg) => {
 
 // eslint-disable-next-line camelcase
 const encrypt_ecc = async (msg, publicKey) => {
-  const cipherTextPrivateKey = generateRandomBytes(32);
-  const sharedEccKey = publicKey.getPublic().mul(cipherTextPrivateKey);
+  const ephemeralKey = generateEphemeralKey();
+  const sharedEccKey = publicKey.getPublic().mul(ephemeralKey.getPrivate());
   const secretKey = await ecc_point_to_256_bit_key(sharedEccKey);
   const encrypted = encryptMsg(msg, secretKey);
-  const cipherTextPublicKey = curve.g.mul(cipherTextPrivateKey);
+  const cipherTextPublicKey = ephemeralKey.getPublic();
   return {
     ciphertext: encrypted.ciphertext,
     secretKey,

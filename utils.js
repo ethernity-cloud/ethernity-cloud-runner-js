@@ -135,26 +135,19 @@ export const formatDate = (dt) => {
   )}:${padL(dt.getSeconds())}`;
 };
 
-// Generate `size` uniformly-random lowercase hex characters using a CSPRNG
-// (Web Crypto's crypto.getRandomValues, available in browsers and Node >= 18 -
-// the same primitive crypto.js already uses). These values feed the client
-// challenge nonce and its integrity binding, so they must be unpredictable;
-// Math.random() is not cryptographically secure and must not be used here.
-// Masking each byte to its low nibble (byte & 0x0f) is bias-free because 256 is
-// a multiple of 16.
-const secureRandomHex = (size) => {
-  const bytes = new Uint8Array(size);
+// The bytes of a task's client challenge. The trustedzone derives the task
+// wallet's key from the challenge and its own enclave challenge, which the
+// result publishes: sha256(sha256(clientChallenge + enclaveChallenge)).
+export const CLIENT_CHALLENGE_BYTES = 32;
+
+// A task's client challenge: CLIENT_CHALLENGE_BYTES bytes of Web Crypto's
+// crypto.getRandomValues (browsers and Node >= 18), each written as two
+// lowercase hex digits.
+export const generateClientChallenge = () => {
+  const bytes = new Uint8Array(CLIENT_CHALLENGE_BYTES);
   crypto.getRandomValues(bytes);
-  let result = '';
-  for (let i = 0; i < size; i += 1) {
-    result += (bytes[i] & 0x0f).toString(16);
-  }
-  return result;
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 };
-
-export const generateRandomDigitsHexOfSize = (size) => secureRandomHex(size);
-
-export const generateRandomHexOfSize = (size) => secureRandomHex(size);
 
 export const isNullOrEmpty = (value) => value === null || value === undefined || value === '';
 
