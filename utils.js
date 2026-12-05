@@ -141,8 +141,9 @@ export const formatDate = (dt) => {
 export const CLIENT_CHALLENGE_BYTES = 32;
 
 // A task's client challenge: CLIENT_CHALLENGE_BYTES bytes of Web Crypto's
-// crypto.getRandomValues (browsers and Node >= 18), each written as two
-// lowercase hex digits.
+// crypto.getRandomValues, each written as two lowercase hex digits. The
+// global crypto is defined in browsers and in Node.js from 19.0.0; Node.js 18
+// defines it only with the flag --experimental-global-webcrypto.
 export const generateClientChallenge = () => {
   const bytes = new Uint8Array(CLIENT_CHALLENGE_BYTES);
   crypto.getRandomValues(bytes);
