@@ -44,8 +44,14 @@ test('the README\'s storage section names the networks the runner routes to the 
   const unrouted = [...published, ...Object.values(ECPox10TestnetConfig)].filter((cfg) => !cfg.agentNetwork)
     .map((cfg) => `${cfg.networkKey} ${networkTypeOf(cfg)}`);
   assert.deepEqual(unrouted, ['BLOXBERG MAINNET', 'POLYGON MAINNET', 'IOTEX TESTNET', 'BLOXBERG TESTNET_POX10', 'POLYGON AMOY_POX10']);
+  // The -unsafe network of a PoX 1.0 testnet network has its descriptor, so no route either.
+  for (const key of Object.keys(ECPox10TestnetConfig)) {
+    assert.equal(resolveNetworkConfig(ECPox10TestnetConfig[key].tokenAddress, undefined,
+      `${ECPox10TestnetConfig[key].networkType}_UNSAFE`), ECPox10TestnetConfig[key], key);
+  }
   const sentence = `the runner routes to it ${routed.slice(0, -1).join(', ')} and ${routed.at(-1)}, each with its -unsafe twin: ` +
-    'on every other network (Bloxberg mainnet, Polygon mainnet, IoTeX and the two PoX 1.0 testnet networks) `run()` fails before any transaction is sent';
+    'on every other network (Bloxberg mainnet, Polygon mainnet, IoTeX and the two PoX 1.0 testnet networks, each with its -unsafe network) ' +
+    '`run()` fails before any transaction is sent';
   assert.ok(section.includes(sentence), sentence);
 });
 
