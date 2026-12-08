@@ -1,10 +1,11 @@
 // The network identifiers of the runner and the values behind them, as
 // literals: PUBLISHED holds every table as release 0.6.35 carries it, ADDED
-// the entries release 1.9.0 adds (the PoX 1.0 testnet networks of the
-// bloxberg testnet and Polygon Amoy). A published identifier keeps its value
-// and the network it names: the constructor addresses with their chain ids,
-// the (network, type) names setNetwork() takes, the trustedzone names, the
-// descriptors they resolve to and the default RPCs.
+// the entries the releases of the 1.x line add (1.9.0 the PoX 1.0 testnet
+// networks of the bloxberg testnet and Polygon Amoy, 1.10.0 their -unsafe
+// networks). A published identifier keeps its value and the network it names:
+// the constructor addresses with their chain ids, the (network, type) names
+// setNetwork() takes, the trustedzone names, the descriptors they resolve to
+// and the default RPCs.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
@@ -255,24 +256,38 @@ const PUBLISHED = {
   }
 };
 
-// What release 1.9.0 adds to the published tables, and its one new table.
+// What the releases of the 1.x line add to the published tables, and their
+// one new table: 1.9.0 the PoX 1.0 testnet networks, 1.10.0 the names and the
+// trustedzones of their -unsafe networks (the types TESTNET_POX10_UNSAFE and
+// AMOY_POX10_UNSAFE, which have no chain id entry of their own, as
+// TESTNET_UNSAFE has none).
 const ADDED = {
   ECNetworkByChainId: {
     BLOXBERG: { TESTNET_POX10: 8995 },
     POLYGON: { AMOY_POX10: 80002 }
   },
   ECNetwork: {
-    BLOXBERG: { TESTNET_POX10: 'Bloxberg TESTNET_POX10' },
-    POLYGON: { AMOY_POX10: 'Polygon AMOY_POX10' }
+    BLOXBERG: {
+      TESTNET_POX10: 'Bloxberg TESTNET_POX10',
+      TESTNET_POX10_UNSAFE: 'Bloxberg TESTNET_POX10_UNSAFE'
+    },
+    POLYGON: {
+      AMOY_POX10: 'Polygon AMOY_POX10',
+      AMOY_POX10_UNSAFE: 'Polygon AMOY_POX10_UNSAFE'
+    }
   },
   ECRunner: {
     BLOXBERG: {
       PYNITHY_RUNNER_TESTNET_POX10: 'etny-pynithy-testnet-pox10',
-      NODENITHY_RUNNER_TESTNET_POX10: 'etny-nodenithy-testnet-pox10'
+      NODENITHY_RUNNER_TESTNET_POX10: 'etny-nodenithy-testnet-pox10',
+      PYNITHY_RUNNER_TESTNET_POX10_UNSAFE: 'etny-pynithy-testnet-pox10-unsafe',
+      NODENITHY_RUNNER_TESTNET_POX10_UNSAFE: 'etny-nodenithy-testnet-pox10-unsafe'
     },
     POLYGON: {
       PYNITHY_RUNNER_AMOY_POX10: 'ecld-pynithy-amoy-pox10',
-      NODENITHY_RUNNER_AMOY_POX10: 'ecld-nodenithy-amoy-pox10'
+      NODENITHY_RUNNER_AMOY_POX10: 'ecld-nodenithy-amoy-pox10',
+      PYNITHY_RUNNER_AMOY_POX10_UNSAFE: 'ecld-pynithy-amoy-pox10-unsafe',
+      NODENITHY_RUNNER_AMOY_POX10_UNSAFE: 'ecld-nodenithy-amoy-pox10-unsafe'
     }
   },
   ECAddress: {
@@ -417,7 +432,7 @@ const runnerOn = async (address, chainId, walletChain) => {
   return runner;
 };
 
-test('no entry release 1.9.0 adds replaces a published one', () => {
+test('no entry the releases of the 1.x line add replaces a published one', () => {
   for (const [table, added] of Object.entries(ADDED)) {
     assert.deepEqual(replaced(PUBLISHED[table], added), [], table);
   }

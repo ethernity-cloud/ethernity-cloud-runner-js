@@ -39,11 +39,13 @@ import {
   ECPox10TestnetConfig,
   UNSAFE_NETWORK_SUFFIX,
   UNSAFE_TRUSTEDZONE_SUFFIX,
+  baseNetworkType,
   hasSeparateProtocol,
   isPox10Testnet,
   networkTypeOf,
-  pox10NetworkOf,
+  pox10ZoneNetwork,
   resolveNetworkConfig,
+  trustedZonesOf,
   taskStatusName,
   isOperatorFaultCode
 } from './enums.js';
@@ -865,19 +867,36 @@ class EthernityCloudRunner extends EventTarget {
   // setNetwork() chose, else the pynithy variant of the resolved network, else
   // the legacy Bloxberg testnet name. An -unsafe trustedzone runs without a
   // CAS, and runs only on an -unsafe network, which runs no other. A PoX 1.0
-  // testnet network has no -unsafe network; it runs its two trustedzones
-  // (ECRunner's *_RUNNER_<type> entries of its type) and no other, and they
-  // run on no other network: a run that names one without the other is
-  // refused here, before any transaction.
+  // testnet network and its -unsafe network (the type in effect, TESTNET_POX10
+  // or TESTNET_POX10_UNSAFE, AMOY_POX10 or AMOY_POX10_UNSAFE) each run their
+  // two trustedzones (ECRunner's *_RUNNER_<type> entries of that type) and no
+  // other, and those run on no other network: a run that names one without
+  // the other is refused here, before any transaction.
   selectTrustedZone(trustedZoneEnclave) {
     this.runTrustedZoneImage = trustedZoneEnclave || null;
     const name = this.resolveTrustedZoneImage();
     const cfg = this.networkConfig;
-    const pox10 = isPox10Testnet(cfg);
+    const home = pox10ZoneNetwork(name);
+    if (isPox10Testnet(cfg)) {
+      const type = this.networkType || cfg.networkType;
+      if (!home || home.key !== cfg.networkKey || home.type !== type) {
+        const [pynithy, nodenithy] = trustedZonesOf(cfg.networkKey, type);
+        throw new Error(
+          `${cfg.networkKey} ${type} runs only its PoX 1.0 trustedzones ` +
+          `(${pynithy}, ${nodenithy}), and ${name} is not one of them`);
+      }
+      return;
+    }
+    if (home) {
+      const { tokenAddress } = ECPox10TestnetConfig[home.key];
+      throw new Error(
+        `${name} is a trustedzone of the PoX 1.0 network ${home.key} ${home.type}: construct the runner with ` +
+        `that network's token ${tokenAddress} and name the network with setNetwork('${home.key}', '${home.type}')`);
+    }
     const unsafeZone = name.endsWith(UNSAFE_TRUSTEDZONE_SUFFIX);
     if (unsafeZone && !this.isUnsafe()) {
-      const key = this.networkConfig && this.networkConfig.networkKey;
-      const twin = !this.isMainnet() && !pox10 && key && ECRunner[key] &&
+      const key = cfg && cfg.networkKey;
+      const twin = !this.isMainnet() && key && ECRunner[key] &&
         ECRunner[key][`PYNITHY_RUNNER_TESTNET${UNSAFE_NETWORK_SUFFIX}`];
       throw new Error(twin
         ? `${name} runs without a CAS: run it on the -unsafe network, setNetwork('${key}', 'TESTNET${UNSAFE_NETWORK_SUFFIX}')`
@@ -886,20 +905,7 @@ class EthernityCloudRunner extends EventTarget {
     if (!unsafeZone && this.isUnsafe()) {
       throw new Error(
         `${this.network} runs only -unsafe trustedzones, and ${name} is provisioned by a CAS: ` +
-        `run it on setNetwork(<network>, '${this.networkType.slice(0, -UNSAFE_NETWORK_SUFFIX.length)}')`);
-    }
-    const zoneNetwork = pox10NetworkOf(name);
-    if (pox10 && zoneNetwork !== cfg.networkKey) {
-      const zones = ECRunner[cfg.networkKey];
-      throw new Error(
-        `${cfg.networkKey} ${cfg.networkType} runs only its PoX 1.0 trustedzones ` +
-        `(${zones[`PYNITHY_RUNNER_${cfg.networkType}`]}, ${zones[`NODENITHY_RUNNER_${cfg.networkType}`]}), and ${name} is not one of them`);
-    }
-    if (!pox10 && zoneNetwork) {
-      const { tokenAddress, networkType } = ECPox10TestnetConfig[zoneNetwork];
-      throw new Error(
-        `${name} is a trustedzone of the PoX 1.0 network ${zoneNetwork} ${networkType}: construct the runner with ` +
-        `that network's token ${tokenAddress} and name the network with setNetwork('${zoneNetwork}', '${networkType}')`);
+        `run it on setNetwork(<network>, '${baseNetworkType(this.networkType)}')`);
     }
   }
 
@@ -2223,17 +2229,20 @@ class EthernityCloudRunner extends EventTarget {
   // ('BLOXBERG', 'MAINNET'), an -unsafe network such as
   // ('BLOXBERG', 'TESTNET_UNSAFE'), whose trustedzones run without a CAS, or
   // a PoX 1.0 testnet network, ('BLOXBERG', 'TESTNET_POX10') and
-  // ('POLYGON', 'AMOY_POX10'). It sets the default trustedzone; the chain
-  // stays the one the constructor's address resolved, and a network of
-  // another chain is refused.
+  // ('POLYGON', 'AMOY_POX10'), and their -unsafe networks,
+  // ('BLOXBERG', 'TESTNET_POX10_UNSAFE') and ('POLYGON', 'AMOY_POX10_UNSAFE').
+  // It sets the default trustedzone; the chain stays the one the
+  // constructor's address resolved, and a network of another chain is
+  // refused.
   //
-  // A PoX 1.0 testnet network is named on a runner constructed with its token
-  // (ECPox10TestnetConfig) and on no other. Where that token is also the PoX
-  // 2.0 network's (Polygon Amoy), naming the network puts the runner on its
-  // PoX and image registry, and naming ('POLYGON', 'TESTNET') or its -unsafe
-  // network afterwards puts it back on theirs. A runner whose token only a
-  // PoX 1.0 testnet network is paid with (the bloxberg testnet's) is on that
-  // network from its construction and takes no other network's name.
+  // A PoX 1.0 testnet network and its -unsafe network are named on a runner
+  // constructed with their token (ECPox10TestnetConfig) and on no other.
+  // Where that token is also the PoX 2.0 network's (Polygon Amoy), naming
+  // either puts the runner on their PoX and image registry, and naming
+  // ('POLYGON', 'TESTNET') or its -unsafe network afterwards puts it back on
+  // theirs. A runner whose token only a PoX 1.0 testnet network is paid with
+  // (the bloxberg testnet's) is on that network from its construction and
+  // takes the name of that network and of its -unsafe network alone.
   //
   // With no operation queued or in flight on this runner the name applies in
   // the call. With one, it takes its turn in the queue (_takeTurn): the
@@ -2277,7 +2286,7 @@ class EthernityCloudRunner extends EventTarget {
         `(${cfg.networkKey} ${networkTypeOf(cfg)})`);
     }
     const pox10 = ECPox10TestnetConfig[key];
-    const pox10Kind = Boolean(pox10) && pox10.networkType === kind;
+    const pox10Kind = Boolean(pox10) && pox10.networkType === baseNetworkType(kind);
     const named = resolveNetworkConfig(this.networkAddress, this.chainId, kind);
     if (pox10Kind && !named) {
       throw new Error(
@@ -2325,8 +2334,9 @@ class EthernityCloudRunner extends EventTarget {
   // trustedZoneEnclave: the trustedzone the securelock was built against, e.g.
   // etny-nodenithy-testnet for a nodenithy dApp. Default: the one setNetwork()
   // chose, else the network's pynithy trustedzone. A securelock published
-  // without a CAS runs on the -unsafe network (setNetwork('BLOXBERG',
-  // 'TESTNET_UNSAFE')) against an -unsafe trustedzone, and only there.
+  // without a CAS runs on an -unsafe network (setNetwork('BLOXBERG',
+  // 'TESTNET_UNSAFE'), setNetwork('BLOXBERG', 'TESTNET_POX10_UNSAFE')) against
+  // an -unsafe trustedzone of that network, and only there.
   async run(resources, secureLockEnclave, code, nodeAddress = '', trustedZoneEnclave = null, options = {}) {
     // options.inputData: the task's input dataset, a string the payload reads
     // as ___etny_data_set___ (ecld.input). options.v2: the V2 terms of the

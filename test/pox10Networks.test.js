@@ -406,27 +406,22 @@ test('a PoX 1.0 testnet network runs its two trustedzones and no other', async (
   for (const zone of [null, 'etny-pynithy-testnet-pox10', 'etny-nodenithy-testnet-pox10']) {
     assert.doesNotThrow(() => bloxberg.selectTrustedZone(zone), String(zone));
   }
-  for (const zone of ['etny-pynithy-testnet', 'etny-pynithy', 'ecld-pynithy-amoy-pox10']) {
+  // The PoX 2.0 testnet's -unsafe trustedzone is not one of them either.
+  for (const zone of ['etny-pynithy-testnet', 'etny-pynithy', 'ecld-pynithy-amoy-pox10', 'etny-pynithy-testnet-unsafe']) {
     assert.throws(() => bloxberg.selectTrustedZone(zone), {
       message: `BLOXBERG TESTNET_POX10 runs only its PoX 1.0 trustedzones (etny-pynithy-testnet-pox10, etny-nodenithy-testnet-pox10), and ${zone} is not one of them`
     });
   }
-  assert.throws(() => bloxberg.selectTrustedZone('etny-pynithy-testnet-unsafe'), {
-    message: 'etny-pynithy-testnet-unsafe runs without a CAS, and this network has no -unsafe network'
-  });
 
   const amoy = await amoyPox10();
   for (const zone of [null, 'ecld-pynithy-amoy-pox10', 'ecld-nodenithy-amoy-pox10']) {
     assert.doesNotThrow(() => amoy.selectTrustedZone(zone), String(zone));
   }
-  for (const zone of ['ecld-pynithy-amoy', 'ecld-nodenithy', 'etny-pynithy-testnet-pox10']) {
+  for (const zone of ['ecld-pynithy-amoy', 'ecld-nodenithy', 'etny-pynithy-testnet-pox10', 'ecld-pynithy-amoy-unsafe']) {
     assert.throws(() => amoy.selectTrustedZone(zone), {
       message: `POLYGON AMOY_POX10 runs only its PoX 1.0 trustedzones (ecld-pynithy-amoy-pox10, ecld-nodenithy-amoy-pox10), and ${zone} is not one of them`
     });
   }
-  assert.throws(() => amoy.selectTrustedZone('ecld-pynithy-amoy-unsafe'), {
-    message: 'ecld-pynithy-amoy-unsafe runs without a CAS, and this network has no -unsafe network'
-  });
 });
 
 test('a PoX 1.0 testnet trustedzone runs on no other network: the run is refused with the way to name its network', async () => {

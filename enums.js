@@ -140,18 +140,23 @@ export const UNSAFE_TRUSTEDZONE_SUFFIX = '-unsafe';
 // The runner uses it as it uses the mainnet it copies. Its type is TESTNET_POX10
 // under BLOXBERG and AMOY_POX10 under POLYGON; its descriptor is its entry of
 // ECPox10TestnetConfig, and its trustedzones are the *_RUNNER_<type> entries of
-// ECRunner, which run on no other network.
+// ECRunner, which run on no other network. Each has an -unsafe network, the
+// type <type>_UNSAFE (TESTNET_POX10_UNSAFE, AMOY_POX10_UNSAFE): the same
+// descriptor, with the trustedzones of the *_RUNNER_<type>_UNSAFE entries of
+// ECRunner, which run without a CAS and on no other network.
 export const ECNetwork = {
   BLOXBERG: {
     TESTNET: 'Bloxberg TESTNET',
     TESTNET_UNSAFE: 'Bloxberg TESTNET_UNSAFE',
     TESTNET_POX10: 'Bloxberg TESTNET_POX10',
+    TESTNET_POX10_UNSAFE: 'Bloxberg TESTNET_POX10_UNSAFE',
     MAINNET: 'Bloxberg MAINNET'
   },
   POLYGON: {
     TESTNET: 'Polygon TESTNET',
     TESTNET_UNSAFE: 'Polygon TESTNET_UNSAFE',
     AMOY_POX10: 'Polygon AMOY_POX10',
+    AMOY_POX10_UNSAFE: 'Polygon AMOY_POX10_UNSAFE',
     MAINNET: 'Polygon MAINNET'
   },
   IOTEX: {
@@ -175,6 +180,8 @@ export const ECRunner = {
     NODENITHY_RUNNER_TESTNET_UNSAFE: 'etny-nodenithy-testnet-unsafe',
     PYNITHY_RUNNER_TESTNET_POX10: 'etny-pynithy-testnet-pox10',
     NODENITHY_RUNNER_TESTNET_POX10: 'etny-nodenithy-testnet-pox10',
+    PYNITHY_RUNNER_TESTNET_POX10_UNSAFE: 'etny-pynithy-testnet-pox10-unsafe',
+    NODENITHY_RUNNER_TESTNET_POX10_UNSAFE: 'etny-nodenithy-testnet-pox10-unsafe',
     PYNITHY_RUNNER: 'etny-pynithy',
     NODENITHY_RUNNER: 'etny-nodenithy'
   },
@@ -185,6 +192,8 @@ export const ECRunner = {
     NODENITHY_RUNNER_TESTNET_UNSAFE: 'ecld-nodenithy-amoy-unsafe',
     PYNITHY_RUNNER_AMOY_POX10: 'ecld-pynithy-amoy-pox10',
     NODENITHY_RUNNER_AMOY_POX10: 'ecld-nodenithy-amoy-pox10',
+    PYNITHY_RUNNER_AMOY_POX10_UNSAFE: 'ecld-pynithy-amoy-pox10-unsafe',
+    NODENITHY_RUNNER_AMOY_POX10_UNSAFE: 'ecld-nodenithy-amoy-pox10-unsafe',
     PYNITHY_RUNNER: 'ecld-pynithy',
     NODENITHY_RUNNER: 'ecld-nodenithy'
   },
@@ -536,6 +545,12 @@ const ECLD_PROVISIONAL_CONFIG = {
 // nor the chain id tells the two apart: a runner constructed with that token
 // is on the PoX 2.0 network until setNetwork('POLYGON', 'AMOY_POX10') names
 // this one (resolveNetworkConfig).
+//
+// The -unsafe network of each, setNetwork('BLOXBERG', 'TESTNET_POX10_UNSAFE')
+// and setNetwork('POLYGON', 'AMOY_POX10_UNSAFE'), has its entry's descriptor:
+// the same chain, PoX, token and V1 image registry, on which its trustedzones
+// (ECRunner's *_RUNNER_<type>_UNSAFE entries) are registered with
+// certificates they sign themselves from their measurement.
 export const ECPox10TestnetConfig = {
   BLOXBERG: {
     family: 'bloxberg',
@@ -583,14 +598,36 @@ const pox10ConfigOf = (tokenAddress, networkType) =>
 // (a PoX 1.0 testnet network), else MAINNET or TESTNET by isMainnet.
 export const networkTypeOf = (cfg) => cfg.networkType || (cfg.isMainnet ? 'MAINNET' : 'TESTNET');
 
-// The ECRunner key of the PoX 1.0 testnet network whose trustedzone
-// `trustedZone` is, or undefined for the trustedzone of any other network.
-export const pox10NetworkOf = (trustedZone) =>
-  Object.keys(ECPox10TestnetConfig).find((key) =>
-    [
-      ECRunner[key][`PYNITHY_RUNNER_${ECPox10TestnetConfig[key].networkType}`],
-      ECRunner[key][`NODENITHY_RUNNER_${ECPox10TestnetConfig[key].networkType}`]
-    ].includes(trustedZone));
+// The network type an -unsafe type is named after (`type` without
+// UNSAFE_NETWORK_SUFFIX), and any other type as it is.
+export const baseNetworkType = (type) =>
+  (typeof type === 'string' && type.endsWith(UNSAFE_NETWORK_SUFFIX) ? type.slice(0, -UNSAFE_NETWORK_SUFFIX.length) : type);
+
+// The two trustedzones ECRunner names under `key` for the network type
+// `type`: [pynithy, nodenithy].
+export const trustedZonesOf = (key, type) =>
+  [ECRunner[key][`PYNITHY_RUNNER_${type}`], ECRunner[key][`NODENITHY_RUNNER_${type}`]];
+
+// { key, type } of the PoX 1.0 testnet network, or of its -unsafe network,
+// whose trustedzone `trustedZone` is: the ECRunner key and the network type
+// (TESTNET_POX10, TESTNET_POX10_UNSAFE, AMOY_POX10, AMOY_POX10_UNSAFE).
+// Undefined for the trustedzone of any other network.
+export const pox10ZoneNetwork = (trustedZone) => {
+  for (const [key, cfg] of Object.entries(ECPox10TestnetConfig)) {
+    for (const type of [cfg.networkType, `${cfg.networkType}${UNSAFE_NETWORK_SUFFIX}`]) {
+      if (trustedZonesOf(key, type).includes(trustedZone)) return { key, type };
+    }
+  }
+  return undefined;
+};
+
+// The ECRunner key of the PoX 1.0 testnet network whose trustedzone, or whose
+// -unsafe network's trustedzone, `trustedZone` is, or undefined for the
+// trustedzone of any other network.
+export const pox10NetworkOf = (trustedZone) => {
+  const home = pox10ZoneNetwork(trustedZone);
+  return home && home.key;
+};
 
 /**
  * Resolve a network descriptor from the token `networkAddress`, optionally
@@ -602,15 +639,17 @@ export const pox10NetworkOf = (trustedZone) =>
  * full descriptor. Returns undefined for genuinely unknown networks.
  *
  * `networkType` is the type setNetwork() named, if any. The type of a PoX 1.0
- * testnet network (an entry of ECPox10TestnetConfig carries it) resolves the
- * network of that type paid with the token (undefined when the token pays for
- * none), whatever else the token and the chain id name; every other type, and
- * none, resolves as the token and the chain id do. A token only a PoX 1.0
- * testnet network is paid with names that network without a type.
+ * testnet network (an entry of ECPox10TestnetConfig carries it), and the type
+ * of its -unsafe network, resolve the network of that type paid with the
+ * token (undefined when the token pays for none), whatever else the token and
+ * the chain id name; every other type, and none, resolves as the token and
+ * the chain id do. A token only a PoX 1.0 testnet network is paid with names
+ * that network without a type.
  */
 export function resolveNetworkConfig(networkAddress, chainId, networkType) {
-  if (Object.values(ECPox10TestnetConfig).some((cfg) => cfg.networkType === networkType)) {
-    return pox10ConfigOf(networkAddress, networkType);
+  const baseType = baseNetworkType(networkType);
+  if (Object.values(ECPox10TestnetConfig).some((cfg) => cfg.networkType === baseType)) {
+    return pox10ConfigOf(networkAddress, baseType);
   }
   if (chainId && ECEcldTestnetConfig[chainId]) return ECEcldTestnetConfig[chainId];
   const direct = ECNetworkConfig[networkAddress];
