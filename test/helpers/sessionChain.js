@@ -16,6 +16,8 @@ export const sessionChain = ({ orderId, pox, taskWallet, attestation, startBlock
   const chain = {
     logs,
     state,
+    // CID -> the bytes served under it.
+    objects: {},
     start() {
       state.started = true;
       log('SessionStarted', { orderId: BigInt(orderId), taskWallet, attestation });
@@ -51,13 +53,15 @@ export const sessionChain = ({ orderId, pox, taskWallet, attestation, startBlock
 };
 
 // A session of `chain` for order `orderId` whose runner holds the
-// trustedzone's key `keyPem`, the request's binding on chain 31337 at `pox`
-// and its challenge `challenge`; the order is processing for an hour.
-export const sessionOn = async (chain, { orderId, pox, keyPem, challenge, challengeDigest = new Uint8Array(32).fill(9) }) => {
+// trustedzone's key `keyPem`, the request's binding on chain 31337 at `pox`,
+// its challenge `challenge` and its result key's `seed`; the order is
+// processing for an hour, and an object is served as `chain.objects` holds
+// it.
+export const sessionOn = async (chain, { orderId, pox, keyPem, challenge, seed = new Uint8Array(32), challengeDigest = new Uint8Array(32).fill(9) }) => {
   const store = new MemoryResultKeyStore();
   configureResultKeyStore({ store });
   const binding = { chainId: 31337n, pox, account: '0xF79648481c486406F0872401bDCfdA2d6152a6E1' };
-  await store.put(resultKeyName({ ...binding, challengeDigest }), { seed: new Uint8Array(32), challenge });
+  await store.put(resultKeyName({ ...binding, challengeDigest }), { seed, challenge });
   const events = [];
   const runner = {
     binding,
@@ -73,6 +77,8 @@ export const sessionOn = async (chain, { orderId, pox, keyPem, challenge, challe
   const session = new EthernityCloudSession(runner, orderId);
   session.sessions = chain.contract;
   session.proofKey = await proofKey(challenge);
+  session.resultSeed = seed;
+  session._fetchObject = async (cid) => chain.objects[cid] ?? null;
   session.deadline = Date.now() + 3600 * 1000;
   session.doReq = 1;
   session.inputSeq = await session._countMyInputs();

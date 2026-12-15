@@ -26,15 +26,26 @@ const started = async (sr, keyPem, attestation = sr.suite2Session.start.attestat
   return { chain, session, events };
 };
 
-test('the start of suite2Session is verified and its output rows are delivered with their ack, status and code', async (t) => {
+test('the start of suite2Session is verified and the rows of output-seal.json are delivered with their ack, status, code and text', async (t) => {
   const f = fixtures(t);
   if (!f) return;
   const { sr, keyPem } = f;
-  const { chain, session } = await started(sr, keyPem);
-  for (const o of sr.suite2Session.outputs) chain.output(hexToBytes(o.row), o.signature);
+  const os = specOrSkip(t, 'output-seal.json');
+  const cb = specOrSkip(t, 'challenge-blob.json');
+  const chain = sessionChain({ orderId: sr.orderId, pox: sr.pox, taskWallet: sr.session.taskWallet, attestation: sr.suite2Session.start.attestation });
+  chain.start();
+  const { session } = await sessionOn(chain, { orderId: sr.orderId, pox: sr.pox, keyPem, challenge: sr.suite2Session.challenge, seed: hexToBytes(cb.vectors.resultKey.seed) });
+  const rows = os.vectors.rows.filter((r) => r.position <= 4);
+  for (const r of rows) {
+    chain.output(hexToBytes(r.row.row), r.row.signature);
+    if (r.storedObject) chain.objects[r.pointer.cid] = new TextEncoder().encode(r.storedObject);
+  }
   const got = await session.pollOutputs();
   assert.equal(session.start.taskWallet, sr.session.taskWallet);
-  assert.deepEqual(got.map((m) => [m.seq, m.ack, m.status, m.code]), sr.suite2Session.outputs.map((o) => [o.position, o.ack, o.status, o.code]));
+  assert.deepEqual(
+    got.map((m) => [m.seq, m.ack, m.status, m.code, m.data, m.cid]),
+    rows.map((r) => [r.position, r.ack === '18446744073709551615' ? -1 : Number(r.ack), r.status, r.code, r.plaintext ?? null, r.storedObject ? r.pointer.cid : null])
+  );
   assert.deepEqual(await session.pollOutputs(), [], 'a row is delivered once');
 });
 
@@ -74,6 +85,9 @@ test('rows before the start are not read; the start is read once it lands', asyn
   assert.deepEqual(await session.pollOutputs(), []);
   assert.equal(session.start, null);
   chain.start();
-  chain.output(hexToBytes(sr.suite2Session.outputs[0].row), sr.suite2Session.outputs[0].signature);
-  assert.equal((await session.pollOutputs()).length, 1);
+  // suite2Session's row of position 1, an error row of code 50 with no object.
+  chain.state.outputPosition = 1;
+  chain.output(hexToBytes(sr.suite2Session.outputs[1].row), sr.suite2Session.outputs[1].signature);
+  const got = await session.pollOutputs();
+  assert.deepEqual(got.map((m) => [m.seq, m.ack, m.status, m.code, m.cid, m.data]), [[1, 1, 'error', 50, null, null]]);
 });

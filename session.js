@@ -5,6 +5,7 @@ import { KIND } from './suite2Envelope.js';
 import { sha256, utf8Bytes } from './suite2Crypto.js';
 import { proofKey } from './proofTags.js';
 import { openResultKeyStore } from './resultKeyStore.js';
+import { readOutputObject } from './outputSeal.js';
 import {
   INPUT_ROW_BYTES, INPUT_ROW_VERSION, NO_INPUT_ACK, closeRow, inputRow, outputDigest, outputSigner, readOutputRow, startCheck
 } from './sessionRows.js';
@@ -30,6 +31,11 @@ import {
  * tag.
  */
 
+// How long the object of a verified output row is read again while the bytes
+// served under its pointer are not the object the row names, before the
+// output is given as not served: the node pins the object in the background
+// and the gateway may lag the row.
+export const PAYLOAD_RETRY_MS = 600000;
 export const MAX_SESSION_MESSAGES = 256;
 // Mirror of the enclave's input-acceptance margin (M3): sending inside this
 // window would only earn a signed 'late' notice, so refuse client-side.
@@ -83,6 +89,9 @@ export class EthernityCloudSession {
     // OutputRow logs from.
     this.nextPosition = 0;
     this.outputFrom = null;
+    // Position -> when its object was first found not served; the row is
+    // read again until PAYLOAD_RETRY_MS after that.
+    this.objectWaits = {};
     // The owner's signature that lodges this session's inputs with the intake
     // before their rows (_lodgeInput): undefined until asked for, null when
     // the wallet refused to sign.
@@ -105,6 +114,7 @@ export class EthernityCloudSession {
       throw new SessionError(`the challenge of order ${session.orderId}'s request is not in the result key store (${openResultKeyStore().location()})`);
     }
     session.proofKey = await proofKey(secrets.challenge);
+    session.resultSeed = secrets.seed;
     session.inputSeq = await session._countMyInputs();
     return session;
   }
@@ -279,13 +289,29 @@ export class EthernityCloudSession {
 
   /* ------------------------------------------------------------------ output */
 
+  /** The bytes served under `cid` in one round over the endpoints, or null
+      when none served them. */
+  async _fetchObject(cid) {
+    try {
+      return utf8Bytes(await ipfsClient.getFromIPFS(cid, Date.now()));
+    } catch (e) {
+      return null;
+    }
+  }
+
   /** Read new output rows: once the start is verified, each OutputRow from
       the next position on is read by its length, its version and its tag at
-      its position, and its output digest must be signed by the task wallet.
-      Returns only the NEW verified messages (also appended to this.outputs),
-      each { seq, ack, status, code, cid, data }: ack is -1 for a row that
-      answers no input, cid the CID of the row's stored object (null for a row
-      with none). A row that fails is not used. */
+      its position, and its output digest must be signed by the task wallet;
+      a row that fails is not used. A used row's stored object is read by
+      spec/output-seal.json's reader and opened with the request's result key:
+      the row is delivered as { seq, ack, status, code, cid, data }, ack -1
+      for a row that answers no input, cid its object's CID (null for none),
+      data the object's UTF-8 text (null for a row with no object); an object
+      that does not open gives data null and why, the test it failed. While
+      the bytes served under a row's pointer are not its object, that row and
+      the rows after it wait for the next poll, up to PAYLOAD_RETRY_MS, after
+      which the row is delivered with why 'pointer' (not served). Returns only
+      the NEW messages (also appended to this.outputs). */
   async pollOutputs() {
     let start;
     let logs;
@@ -313,14 +339,30 @@ export class EthernityCloudSession {
         this.runner.dispatchECEvent(`Session output ${position}: not signed by the task wallet ${start.taskWallet} -- not used`, 2);
         continue;
       }
+      const cid = read.digest.some((b) => b !== 0) ? ipfsClient.pointerCid(read.kind, read.digest) : null;
+      const object = cid === null ? null : await this._fetchObject(cid);
+      const opened = await readOutputObject({ row: read, object, orderId: this.orderId, position, chainId: order.chainId, pox: order.pox, seed: this.resultSeed });
+      if (opened.why === 'pointer') {
+        if (!(position in this.objectWaits)) this.objectWaits[position] = Date.now();
+        if (Date.now() - this.objectWaits[position] < PAYLOAD_RETRY_MS) {
+          this.nextPosition = position;
+          this.outputFrom = log.blockNumber;
+          return fresh;
+        }
+      }
+      delete this.objectWaits[position];
       const msg = {
         seq: position,
         ack: read.ack === NO_INPUT_ACK ? -1 : Number(read.ack),
         status: read.status,
         code: read.code,
-        cid: read.digest.some((b) => b !== 0) ? ipfsClient.pointerCid(read.kind, read.digest) : null,
-        data: null
+        cid,
+        data: opened.plaintext ? new TextDecoder().decode(opened.plaintext) : null
       };
+      if (opened.why) {
+        msg.why = opened.why;
+        this.runner.dispatchECEvent(`Session output ${position}: its object ${opened.why === 'pointer' ? 'was not served' : `does not open (${opened.why})`}`, 2);
+      }
       this.outputs.push(msg);
       fresh.push(msg);
     }
