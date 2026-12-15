@@ -15,7 +15,16 @@ import {
   retryRead,
   waitForReceipt
 } from './utils.js';
-import { decryptWithPrivateKey, encryptWithCertificate, sha256 } from './crypto.js';
+import { sha256 } from './crypto.js';
+import { bytesToHex, utf8Bytes } from './suite2Crypto.js';
+import { KIND, challengeLine, challengeLineRefs, sealEnvelope } from './suite2Envelope.js';
+import { challengeBlob } from './challengeBlob.js';
+import { newResultKey, openResult } from './resultSeal.js';
+import { openResultKeyStore, resultKeyName } from './resultKeyStore.js';
+
+export { configureResultKeyStore, openResultKeyStore, resultKeyName } from './resultKeyStore.js';
+export { KeySetRefusedError } from './keySet.js';
+import { inputString, payloadString, readSuitePrefix } from './suitePrefix.js';
 import { resolveWalletContext } from './walletContext.js';
 import EtnyContract from './contract/operation/etnyContract.js';
 import EcldContract from './contract/operation/ecldContract.js';
@@ -45,7 +54,6 @@ import PolygonProtocolContract from './contract/operation/polygonProtocolContrac
 import BloxbergProtocolContract from './contract/operation/bloxbergProtocolContract.js';
 import { requestEscrow } from './contract/operation/requestTerms.js';
 import { REGISTRY_KEY_SET_ABI, readKeySets, resolveKeyStore } from './keySet.js';
-import { Buffer } from 'buffer';
 
 // Deep, browser-safe object dump for DEBUG events. Replaces node's util.inspect
 // so the runner no longer pulls in the `util` polyfill — that polyfill does
@@ -185,6 +193,14 @@ export const v2TermsOf = (v2) => {
   return terms;
 };
 
+// Whether the runner reads result.txt of a result whose signer passed, by its
+// task code. Under CONFIG_ERROR (32) it does not: an order whose challenge
+// holds no result key ends under 32 with no result.txt stored
+// (challenge-blob.json trustedzone.ends, result-seal.json reader.noResultKey),
+// and where the CID such a stored result names points is not specified; the
+// runner reports the order as its request's defect, not the operator's.
+export const opensResultTxt = (taskCode) => parseInt(taskCode, 10) !== 32;
+
 class EthernityCloudRunner extends EventTarget {
   constructor(networkAddress = ECAddress.BLOXBERG.TESTNET_ADDRESS, walletOptions = {}, chainId = undefined) {
     super();
@@ -212,11 +228,6 @@ class EthernityCloudRunner extends EventTarget {
     this.walletContext = resolveWalletContext(networkAddress, walletOptions || {});
     this.initializeContracts();
     this.resetState();
-    // An explicit encryption public key (or one derived from a raw private key)
-    // lets us skip the MetaMask-only eth_getEncryptionPublicKey call.
-    if (this.walletContext.encryptionPublicKey) {
-      this.publicKey = this.walletContext.encryptionPublicKey;
-    }
   }
 
   // LOCAL mode task flow: same events as a real run, executed by the local
@@ -353,7 +364,8 @@ class EthernityCloudRunner extends EventTarget {
     this.requestedNodeAddress = '';
     this.challengeHash = '';
     this.challengeIPFSHash = '';
-    this.publicKey = '';
+    this.challengeDigest = null;
+    this.binding = null;
     this.orderId = -1;
     this.order = null;
     this.ordersOffset = -1;
@@ -960,87 +972,71 @@ class EthernityCloudRunner extends EventTarget {
     }
   }
 
-  async getWalletPublicKey() {
-    // Prefer an explicitly provided / derived X25519 encryption key (Web3Auth,
-    // raw key, or app-supplied) so we never need the MetaMask-only
-    // eth_getEncryptionPublicKey method.
-    if (this.walletContext && this.walletContext.encryptionPublicKey) {
-      return this.walletContext.encryptionPublicKey;
-    }
-    // eth_getEncryptionPublicKey only exists on window.ethereum (MetaMask). If we
-    // were initialised with a signer/provider (but no raw privateKey to derive
-    // from and no explicit encryptionPublicKey), we cannot obtain it. Fail with
-    // an actionable message instead of a cryptic "window.ethereum is undefined".
-    if (this.walletContext && !this.walletContext.usesWindowEthereum) {
-      throw new Error(
-        'Cannot obtain the wallet encryption public key: this wallet has no ' +
-          'eth_getEncryptionPublicKey. Pass { privateKey } (to derive it) or ' +
-          '{ encryptionPublicKey } to EthernityCloudRunner.'
-      );
-    }
-    await this.tokenContract.initialize();
-    const account = this.tokenContract.getCurrentWallet();
-    // Fall back to MetaMask only when running through window.ethereum.
-    const keyB64 = await window.ethereum.request({
-      method: 'eth_getEncryptionPublicKey',
-      params: [account]
-    });
-    return Buffer.from(keyB64, 'base64').toString('hex');
-  }
-  async setPublicKey(publicKey){
-    this.publicKey = publicKey;
+  // The chain id, the PoX and the account of the run's requests: the
+  // values every payload and input seal names (suite2-envelope.json binding,
+  // D304), the account the one that signs and sends the request.
+  async requestBinding() {
+    const pox = await this.protocolContract.getContract().getAddress();
+    const { chainId } = await this.protocolContract.getProvider().getNetwork();
+    const account = await this.tokenContract.getSigner().getAddress();
+    return { chainId: BigInt(chainId), pox, account };
   }
 
+  // The name of the result key of the run's request in the result key store.
+  resultKeyName() {
+    return resultKeyName({ chainId: this.binding.chainId, pox: this.binding.pox, challengeDigest: this.challengeDigest });
+  }
+
+  // The image string of a suite-2 request, v3:<image>:<trustedzone>:<compose>:
+  // <challenge CID>: with field 5 empty (challenge-blob.json). The challenge
+  // is the blob of `challengeHash` and a new result key, sealed to the
+  // trustedzone's suite-2 key as one line (kind 0x01); the result key and the
+  // challenge are kept in the result key store under the line's digest
+  // before the line is stored, and field 4 is the line's raw CIDv1.
   async getV3ImageMetadata(challengeHash) {
-    // generating encrypted base64 hash of the challenge
-    // The encrypted challenge's CID through the configured storage;
-    // _sealArtefact throws when the storage does not take it, so the request
-    // is never built without one.
-    this.challengeIPFSHash = (await this._sealArtefact(challengeHash)).cid;
-    this.dispatchECEvent(`Encrypted challenge: ${this.challengeIPFSHash}`);
-
-    const publicKey = this.publicKey ? this.publicKey : await this.getWalletPublicKey();
-    // image metadata for v3 format v3:image_ipfs_hash:trustedzone_name:docker_compose_ipfs_hash:client_challenge_ipfs_hash:public_key
-    // The trustedzone named here is the one whose certificate sealed the challenge.
-    return `${VERSION}:${this.enclaveImageIPFSHash}:${this.resolveTrustedZoneImage()}:${
-      this.enclaveDockerComposeIPFSHash
-    }:${this.challengeIPFSHash}:${publicKey}`;
+    this.binding = await this.requestBinding();
+    const resultKey = newResultKey();
+    const envelope = await sealEnvelope({
+      kind: KIND.challenge,
+      publicKey: this.enclaveKeySet.publicKey,
+      keyVersion: this.enclaveKeySet.keyVersion,
+      chainId: this.binding.chainId,
+      pox: this.binding.pox,
+      plaintext: utf8Bytes(challengeBlob(challengeHash, resultKey.publicKey))
+    });
+    const line = challengeLine(envelope);
+    const { cid, digest } = await challengeLineRefs(line);
+    this.challengeDigest = digest;
+    await openResultKeyStore().put(this.resultKeyName(), { seed: resultKey.seed, challenge: challengeHash });
+    const stored = await ipfsClient.uploadToIPFS(line);
+    if (stored !== cid) throw new Error(`the storage named the challenge line ${stored}, not ${cid}`);
+    this.challengeIPFSHash = cid;
+    this.dispatchECEvent(`Sealed challenge: ${this.challengeIPFSHash}`);
+    return `${VERSION}:${this.enclaveImageIPFSHash}:${this.resolveTrustedZoneImage()}:${this.enclaveDockerComposeIPFSHash}:${cid}:`;
   }
 
+  // The payload string, v4:<CID>:<SHA-256 of the code>, the code sealed as a
+  // payload (kind 0x02).
   async getV3CodeMetadata(code) {
-    // extracting code from all the code cells
-    let scriptChecksum = sha256(code);
-    // The encrypted code's CID through the configured storage.
-    this.scriptHash = (await this._sealArtefact(code)).cid;
-    this.dispatchECEvent(`Encrypted code: ${this.scriptHash}`);
-
-    // scriptChecksum = await this.tokenContract.signMessage(scriptChecksum);
-    // v3:code_ipfs_hash:code_checksum
-    return `${VERSION}:${this.scriptHash}:${scriptChecksum}`;
+    const scriptChecksum = sha256(code);
+    this.scriptHash = (await this._sealArtefact(code, KIND.payload)).cid;
+    this.dispatchECEvent(`Sealed code: ${this.scriptHash}`);
+    return payloadString(this.scriptHash, scriptChecksum);
   }
 
+  // The input string: v4s::<SHA-256 of nothing> for a session, which takes
+  // its inputs as rows; v4::<SHA-256 of nothing> for a task without an input
+  // dataset; else v4:<CID>:<SHA-256 of the input>, the dataset sealed as an
+  // input (kind 0x03). ZERO_CHECKSUM is the SHA-256 of the empty input.
   async getV3InputMedata() {
-    // Interactive sessions mark the request with a 'v3s' version tag -- the
-    // trustedzone parses it through the same v3 branch but keeps the
-    // enclaves alive for the order duration. A session takes its inputs
-    // through sendInput, never an input dataset.
-    const version = this._sessionRequest ? `${VERSION}s` : VERSION;
-    const inputData = this._sessionRequest ? null : this.inputData;
-    if (!inputData) {
-      // No-input tasks declare the empty-fileset checksum. ZERO_CHECKSUM is
-      // ALREADY sha256("") -- the value the enclave computes for an empty
-      // input -- and is declared as-is, not hashed again.
+    if (this._sessionRequest || !this.inputData) {
       this.fileSetHash = '';
-      return `${version}::${ZERO_CHECKSUM}`;
+      return inputString({ checksum: ZERO_CHECKSUM, session: !!this._sessionRequest });
     }
-    // The input dataset is sealed for the trustedzone and stored like the
-    // code; the node fetches the CID into the task's input.txt and the
-    // trustedzone checks its sha256 against the checksum declared here.
-    const inputChecksum = sha256(inputData);
-    this.fileSetHash = (await this._sealArtefact(inputData)).cid;
-    this.dispatchECEvent(`Encrypted input: ${this.fileSetHash}`);
-    // v3:input_ipfs_hash:input_checksum
-    return `${version}:${this.fileSetHash}:${inputChecksum}`;
+    const inputChecksum = sha256(this.inputData);
+    this.fileSetHash = (await this._sealArtefact(this.inputData, KIND.input)).cid;
+    this.dispatchECEvent(`Sealed input: ${this.fileSetHash}`);
+    return inputString({ cid: this.fileSetHash, checksum: inputChecksum });
   }
 
 
@@ -1377,40 +1373,44 @@ class EthernityCloudRunner extends EventTarget {
         };
       }
 
-      // generate a wallet address using the `challengeHash` and `transactionResult.enclaveChallenge`
-      const wallet = generateWallet(this.challengeHash, transactionResult.enclaveChallenge);
-      // check if the generated wallet address matches the `transactionResult.from` address
+      // The request's challenge and result key, kept in the result key store
+      // under the request's challenge line.
+      const secrets = await openResultKeyStore().get(this.resultKeyName());
+      if (!secrets) {
+        return { success: false, message: `The result key of this request is not in the result key store (${openResultKeyStore().location()}): the result cannot be read.` };
+      }
+
+      // The task wallet derived from the client challenge, the challenge
+      // field of the request's blob, and the enclave challenge the result
+      // names, against the transaction's signer.
+      const wallet = generateWallet(secrets.challenge, transactionResult.enclaveChallenge);
       if (!wallet || wallet !== transactionResult.from) {
         return { success: false, operatorFault: true, message: 'Integrity check failed, signer wallet address is wrong.' };
       }
 
-      // get the result value from IPFS using the `parsedOrderResult.resultIPFSHash`
-      const ipfsResult = await ipfsClient.getFromIPFS(parsedOrderResult.resultIPFSHash, this.resultDeadline);
-      // decrypt data
+      if (!opensResultTxt(transactionResult.taskCode)) {
+        return {
+          success: false,
+          message: `The task ended under ${transactionResult.taskCodeString} (${transactionResult.taskCode}): the enclave refused the request's configuration, a defect of the request and not of the operator, and sealed no result to open.`
+        };
+      }
+
+      // result.txt, the hex of an ECR2 envelope to the request's result key,
+      // read by result-seal.json's tests: a result that does not open is
+      // reported as such and is not resubmitted.
+      const ipfsResult = await this.readResultFile(parsedOrderResult.resultIPFSHash);
       this.dispatchECEvent(`Validating proof...`);
-      const currentWalletAddress = this.tokenContract.getCurrentWallet();
-      const decryptedData = await decryptWithPrivateKey(
-        ipfsResult,
-        currentWalletAddress,
-        this.walletContext ? this.walletContext.privateKey : null
-      );
-
-      if (!decryptedData.success) {
-        // Not an operator fault: the common cause is a wrong client key, and
-        // auto-resubmitting would spend gas without changing the outcome.
-        return { success: false, message: 'Could not decrypt the order result.' };
+      const opened = await openResult(String(ipfsResult), {
+        orderId: this.orderId,
+        seed: secrets.seed,
+        chainId: this.binding.chainId,
+        pox: this.binding.pox,
+        field2: transactionResult.checksum
+      });
+      if (opened.why !== null) {
+        return { success: false, message: `The result does not open (${opened.why}).` };
       }
 
-      // update the loading message to show the result value
-      //this.dispatchECEvent(`Result value: ${decryptedData.data}`);
-      // calculate the SHA-256 checksum of the result value
-      const ipfsResultChecksum = sha256(decryptedData.data);
-      // check if the calculated checksum matches the `transactionResult.checksum`
-      if (ipfsResultChecksum !== transactionResult.checksum) {
-        return { success: false, operatorFault: true, message: 'Integrity check failed, checksum of the order result is wrong.' };
-      }
-
-      
       return {
         success: true,
         contractAddress: this.tokenContract.contractAddress(),
@@ -1423,7 +1423,7 @@ class EthernityCloudRunner extends EventTarget {
         resultTaskCode: transactionResult.taskCodeString,
         resultTaskCodeInt: Number(transactionResult.taskCode),
         resultValue: ipfsResult,
-        result: decryptedData.data
+        result: opened.result
       };
     } catch (ex) {
       //console.log(ex);
@@ -1446,6 +1446,12 @@ class EthernityCloudRunner extends EventTarget {
       // eslint-disable-next-line no-return-await
       return await this.getResultFromOrder();
     }
+  }
+
+  // The text of the stored result's file `cid` (result.txt), read through the
+  // storage until the result's deadline.
+  async readResultFile(cid) {
+    return ipfsClient.getFromIPFS(cid, this.resultDeadline);
   }
 
   async getResult() {
@@ -1774,19 +1780,32 @@ class EthernityCloudRunner extends EventTarget {
     throw new Error('Introduced address is not a valid wallet address.');
   };
 
-  // eslint-disable-next-line class-methods-use-this
-  // The CID and ciphertext digest of an artefact (challenge, code, input,
-  // session input) sealed for the enclave's certificate, through the
-  // configured storage. An artefact the intake does not take
-  // (ipfs.INTAKE_MAX_BYTES) is held in the runner's held cache under the key
-  // of its plaintext and the enclave key, reported as a warning event and
-  // thrown as ipfs.StorageLimitError before any transaction names it; once an
-  // IPFS endpoint of the application's own has uploaded it (initializeStorage,
-  // or here when one is set), the same plaintext sealed for the same enclave
-  // resolves to the held ciphertext's CID without a new seal, which a new
-  // nonce would give a new CID.
-  async _sealArtefact(plaintext) {
-    const key = `${sha256(String(plaintext))}|${sha256(String(this.enclavePublicKey))}`;
+  // The held cache's key of an artefact (suite2-envelope.json binding.heldCache):
+  // the account, the chain id, the PoX and the challenge digest of the
+  // request it is sealed for, the kind of its envelope and, for a session
+  // input, its order, beside the SHA-256 of its plaintext and of the key it is
+  // sealed to.
+  heldKey(plaintext, kind, orderId) {
+    const { account, chainId, pox } = this.binding;
+    return [
+      account.toLowerCase(), chainId, pox.toLowerCase(), bytesToHex(this.challengeDigest), kind,
+      kind === KIND.sessionInput ? orderId : '', sha256(String(plaintext)), sha256(bytesToHex(this.enclaveKeySet.publicKey))
+    ].join('|');
+  }
+
+  // The CID and digest (SHA-256 of the stored bytes) of an artefact sealed to
+  // the trustedzone's suite-2 key as an envelope of `kind` (a payload or an
+  // input bound to the request's account, chain, PoX and challenge; a session
+  // input naming `orderId`), through the configured storage. An artefact the
+  // intake does not take (ipfs.INTAKE_MAX_BYTES) is held in the runner's held
+  // cache under heldKey, reported as a warning event and thrown as
+  // ipfs.StorageLimitError before any transaction names it; once an IPFS
+  // endpoint of the application's own has uploaded it (initializeStorage, or
+  // here when one is set), the same plaintext for the same request resolves to
+  // the held envelope's CID without a new seal, which new randomness would
+  // give a new CID.
+  async _sealArtefact(plaintext, kind, orderId = 0) {
+    const key = this.heldKey(plaintext, kind, orderId);
     const held = await ipfsClient.heldEntry(key);
     if (held) {
       if (held.uploaded) return { cid: held.cid, digest: held.digest };
@@ -1798,9 +1817,19 @@ class EthernityCloudRunner extends EventTarget {
       this.dispatchECEvent(refused.message, 2);
       throw refused;
     }
-    const ciphertext = await encryptWithCertificate(String(plaintext), this.enclavePublicKey);
+    const envelope = await sealEnvelope({
+      kind,
+      publicKey: this.enclaveKeySet.publicKey,
+      keyVersion: this.enclaveKeySet.keyVersion,
+      orderId,
+      chainId: this.binding.chainId,
+      pox: this.binding.pox,
+      plaintext: utf8Bytes(String(plaintext)),
+      account: this.binding.account,
+      challengeDigest: this.challengeDigest
+    });
     try {
-      return await ipfsClient.uploadArtefact(ciphertext, key);
+      return await ipfsClient.uploadArtefact(envelope, key);
     } catch (e) {
       if (e instanceof ipfsClient.StorageLimitError) this.dispatchECEvent(e.message, 2);
       throw e;
@@ -1963,9 +1992,9 @@ class EthernityCloudRunner extends EventTarget {
   /**
    * Start an INTERACTIVE SESSION task and return its handle. Same submission
    * flow and trustedzone selection as run() up to order approval, but the
-   * request carries the v3s session marker so the enclaves stay alive for the
-   * order duration and stream inputs/outputs through the on-chain metadata
-   * channels. Resolves
+   * request's input string names a session of suite 2 (v4s:), so the
+   * enclaves stay alive for the order duration and take inputs and give
+   * outputs as rows of the order's session. Resolves
    * once the order is PROCESSING; use the returned EthernityCloudSession to
    * sendInput / pollOutputs / close. options.v2 posts the request with V2
    * terms (v2TermsOf) as run() does.
@@ -2017,11 +2046,11 @@ class EthernityCloudRunner extends EventTarget {
   }
 
   /**
-   * Reattach to a running session order -- STATELESS: seq resumes from the
-   * on-chain rows, output decryption uses the wallet key. Pass
-   * secureLockEnclave to also re-resolve the enclave certificate so
-   * sendInput works from this fresh process; without it the handle is
-   * receive/close-only.
+   * Reattach to a running session order: seq resumes from the on-chain rows;
+   * the request's challenge and result key come from the result key store,
+   * found by the challenge CID of the order's image string (field 4). Pass
+   * secureLockEnclave to also read the images' key sets so sendInput works
+   * from this fresh process; without it the handle is receive/close-only.
    */
   async attachSession(orderId, secureLockEnclave = null) {
     await this.resolveNetworkContext();
@@ -2033,9 +2062,16 @@ class EthernityCloudRunner extends EventTarget {
       throw new Error('Order does not belong to this wallet');
     }
     const meta = await contract._getDORequestMetadata(Number(order[2]));
-    if (String(meta[3] || '').split(':')[0] !== 'v3s') {
-      throw new Error('Order is not an interactive session');
+    const { suite, session } = readSuitePrefix(meta[3] || '');
+    if (suite !== 2 || !session) {
+      throw new Error('Order is not an interactive session of suite 2');
     }
+    const pointer = ipfsClient.cidPointer(String(meta[1] || '').split(':')[4]);
+    if (!pointer || pointer.kind !== 2) {
+      throw new Error('The order\'s image string names no challenge line');
+    }
+    this.binding = await this.requestBinding();
+    this.challengeDigest = pointer.digest;
     if (secureLockEnclave) {
       // The trustedzone the order was placed with: field 2 of its image
       // metadata (v3:image:trustedzone:compose:challenge:key).
@@ -2066,9 +2102,8 @@ class EthernityCloudRunner extends EventTarget {
         const order = await contract._getOrder(Number(oid));
         if (Number(order[4]) !== 1) continue;
         const meta = await contract._getDORequestMetadata(Number(order[2]));
-        if (String(meta[3] || '').split(':')[0] === 'v3s') {
-          sessions.push(Number(oid));
-        }
+        const { suite, session } = readSuitePrefix(meta[3] || '');
+        if (suite === 2 && session) sessions.push(Number(oid));
       } catch (e) { /* skip unreadable orders */ }
     }
     return sessions;

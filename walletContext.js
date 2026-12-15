@@ -1,6 +1,4 @@
-import { Buffer } from 'buffer';
 import { ethers } from 'ethers';
-import { getEncryptionPublicKey } from '@metamask/eth-sig-util';
 import { ECAddress } from './enums.js';
 
 // Default RPC endpoints, keyed by the network's protocol-contract address. Used
@@ -96,17 +94,13 @@ export function contractRunners(walletContext) {
  *   signer                - a pre-built ethers Signer (WalletConnect/Privy/...).
  *   provider              - a pre-built ethers Provider.
  *   rpcUrl                - override RPC for the privateKey path.
- *   encryptionPublicKey   - X25519 pubkey as a HEX string (the format embedded
- *                           into task metadata); skips deriving it and the
- *                           MetaMask eth_getEncryptionPublicKey call.
  *
- * When NO opts are given, falls back to window.ethereum (MetaMask) exactly as
- * before, so existing consumers are unaffected.
+ * When NO opts are given, the context is window.ethereum's (MetaMask).
  *
- * Returns { provider, signer, privateKey, encryptionPublicKey, usesWindowEthereum }.
+ * Returns { provider, signer, privateKey, usesWindowEthereum }.
  */
 export function resolveWalletContext(networkAddress, opts = {}) {
-  const { privateKey, signer, provider, rpcUrl, encryptionPublicKey } = opts;
+  const { privateKey, signer, provider, rpcUrl } = opts;
 
   // 1) raw private key -> ethers.Wallet bound to the correct chain
   if (privateKey) {
@@ -121,7 +115,6 @@ export function resolveWalletContext(networkAddress, opts = {}) {
       provider: rpcProvider,
       signer: wallet,
       privateKey,
-      encryptionPublicKey: encryptionPublicKey || deriveEncryptionPublicKey(privateKey),
       usesWindowEthereum: false
     };
   }
@@ -133,19 +126,17 @@ export function resolveWalletContext(networkAddress, opts = {}) {
       provider: resolvedProvider,
       signer: signer || (resolvedProvider && resolvedProvider.getSigner ? new ProviderAccountSigner(resolvedProvider) : null),
       privateKey: null,
-      encryptionPublicKey: encryptionPublicKey || null,
       usesWindowEthereum: false
     };
   }
 
-  // 3) default: MetaMask via window.ethereum (unchanged legacy behaviour)
+  // 3) default: MetaMask via window.ethereum
   if (typeof window !== 'undefined' && window.ethereum) {
     const browserProvider = new ethers.BrowserProvider(window.ethereum);
     return {
       provider: browserProvider,
       signer: new ProviderAccountSigner(browserProvider),
       privateKey: null,
-      encryptionPublicKey: encryptionPublicKey || null,
       usesWindowEthereum: true
     };
   }
@@ -153,17 +144,4 @@ export function resolveWalletContext(networkAddress, opts = {}) {
   throw new Error(
     'No wallet available: pass { privateKey } or { signer } / { provider } to EthernityCloudRunner, or provide window.ethereum (MetaMask).'
   );
-}
-
-/**
- * Derive the X25519 encryption public key from a raw Ethereum private key,
- * using MetaMask's exact reference implementation (@metamask/eth-sig-util), so
- * it matches what eth_getEncryptionPublicKey would return for the same key and
- * stays interoperable with tasks encrypted the MetaMask way. Returns a hex
- * string (the format the runner embeds into task metadata).
- */
-export function deriveEncryptionPublicKey(privateKey) {
-  const pkHex = privateKey.startsWith('0x') ? privateKey.slice(2) : privateKey;
-  const keyB64 = getEncryptionPublicKey(pkHex); // base64, same as eth_getEncryptionPublicKey
-  return Buffer.from(keyB64, 'base64').toString('hex');
 }

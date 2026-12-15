@@ -41,10 +41,19 @@ test('the handover and termination codes are named', () => {
 });
 
 test('the handover and termination codes are not operator faults', () => {
-  assert.deepEqual(OPERATOR_FAULT_CODES, [37, 39, 40]);
+  assert.deepEqual(OPERATOR_FAULT_CODES, [37, 39, 40, 45, 46]);
   for (const code of [41, 42, 43]) {
     assert.equal(isOperatorFaultCode(code), false);
   }
+});
+
+test('the delivery faults of a payload and an input, 45 and 46, are named and are the operator\'s (suite2-envelope.json binding.ends)', () => {
+  assert.equal(taskStatusName(45), 'PAYLOAD_DELIVERY_FAULT');
+  assert.equal(taskStatusName(46), 'INPUT_DELIVERY_FAULT');
+  assert.equal(isOperatorFaultCode(45), true);
+  assert.equal(isOperatorFaultCode('46'), true);
+  assert.equal(isOperatorFaultCode(6), false);
+  assert.equal(isOperatorFaultCode(7), false);
 });
 
 test('the replay notice 54 is named among the session error codes', () => {

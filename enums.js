@@ -66,7 +66,13 @@ export const ECOrderTaskStatus = {
   42: 'SERVICE_TRANSFER_FORCED',
   // A plain task ended by orderTerminatedAt while still running: the result is
   // the securelock's when it arrived inside the idle tail, else empty.
-  43: 'TERMINATED'
+  43: 'TERMINATED',
+  // The file the node handed the trustedzone as the request's payload (45)
+  // or input (46) is not the one the request names and does not open as the
+  // request's: the node's, signed over the empty text
+  // (spec/suite2-envelope.json binding.ends).
+  45: 'PAYLOAD_DELIVERY_FAULT',
+  46: 'INPUT_DELIVERY_FAULT'
 };
 
 // Name for a task code, tolerant of codes newer than this runner.
@@ -77,12 +83,13 @@ export const taskStatusName = (code) => {
 
 // Task codes attributed to the node operator rather than the submitted code:
 // the node did not relay signed state commits (37), withheld session input or
-// output rows (39), or was provisioned by a CAS whose self-attestation failed
-// the ValidatorRegistry checks (40). The escrow for such orders is refunded by
-// the validator, so resubmitting the same task as a new DO request is safe and
-// is what the runner's retry does. 38 (per-run commit cap) is a dApp-side
-// fault and is not refunded.
-export const OPERATOR_FAULT_CODES = [37, 39, 40];
+// output rows (39), was provisioned by a CAS whose self-attestation failed
+// the ValidatorRegistry checks (40), or handed the trustedzone another file
+// than the request's payload (45) or input (46). The escrow for such orders is
+// refunded by the validator, so resubmitting the same task as a new DO request
+// is safe and is what the runner's retry does. 38 (per-run commit cap) is a
+// dApp-side fault and is not refunded.
+export const OPERATOR_FAULT_CODES = [37, 39, 40, 45, 46];
 
 export const isOperatorFaultCode = (code) => OPERATOR_FAULT_CODES.includes(parseInt(code, 10));
 

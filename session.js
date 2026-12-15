@@ -2,6 +2,7 @@ import { ethers } from 'ethers';
 import * as ipfsClient from './ipfs.js';
 import { decryptWithPrivateKey, sha256, verifyCertificateSignature } from './crypto.js';
 import { delay, waitForReceipt, withGasHeadroom } from './utils.js';
+import { KIND } from './suite2Envelope.js';
 
 /**
  * Interactive session handle -- created by runner.runSession() /
@@ -249,7 +250,7 @@ export class EthernityCloudSession {
     // The input sealed for the enclave, its CID and digest through the
     // configured storage; _sealArtefact throws when the storage does not take
     // it, before any transaction.
-    const { cid, digest } = await this.runner._sealArtefact(String(data));
+    const { cid, digest } = await this.runner._sealArtefact(String(data), KIND.sessionInput, this.orderId);
     // The bytes reach the intake before the row that names them, under the
     // owner's signature; an input is complete only once its row is on chain,
     // so a client that stops before that leaves no row without bytes.

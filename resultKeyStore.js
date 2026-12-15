@@ -8,16 +8,22 @@
 // 4 of its image string; a reservation's template names one challenge, so
 // one key serves every order placed from the template versions that carry it.
 //
-// The store is one interface, { location(), put(name, seed), get(name),
-// delete(name), names() }, the seed as 32 bytes. Three stores, chosen by
-// openResultKeyStore() from the environment unless configureResultKeyStore
+// An entry holds what reading the request's result takes: the result key's
+// 32-byte seed, which opens result.txt, and the request's challenge (the
+// challenge field of its blob, 64 lower-case hex digits), from which the task
+// wallet and the proof key of the order's tags are derived.
+//
+// The store is one interface, { location(), put(name, entry), get(name),
+// delete(name), names() }, an entry { seed, challenge }. Three stores, chosen
+// by openResultKeyStore() from the environment unless configureResultKeyStore
 // names one:
 //   IndexedDbResultKeyStore  a browser: database ethernity-cloud-runner-keys
 //                            of the dApp's origin, persistence asked of the
 //                            browser once;
 //   FileResultKeyStore       Node: one file a key, <name>.key holding the
-//                            seed's lower-case hex, under ~/.ethernity-cloud/keys
-//                            (the directory 0700, each file 0600);
+//                            entry's JSON with both in lower-case hex, under
+//                            ~/.ethernity-cloud/keys (the directory 0700,
+//                            each file 0600);
 //   MemoryResultKeyStore     anywhere else: the process's memory.
 // A store that cannot keep a key throws ResultKeyStoreError before the key is
 // used in a request.
@@ -38,12 +44,32 @@ export const resultKeyName = ({ chainId, pox, challengeDigest }) =>
   `${BigInt(chainId)}-${pox.toLowerCase()}-${bytesToHex(challengeDigest)}`;
 
 const NAME = /^[0-9]+-0x[0-9a-f]{40}-[0-9a-f]{64}$/;
+const CHALLENGE = /^[0-9a-f]{64}$/;
 
-const checkEntry = (name, seed) => {
+const checkName = (name) => {
   if (!NAME.test(name)) throw new ResultKeyStoreError(`${name} is not the name of a result key`);
-  if (seed !== undefined && (!(seed instanceof Uint8Array) || seed.length !== SEED_BYTES)) {
-    throw new ResultKeyStoreError(`the result key ${name} is not ${SEED_BYTES} bytes`);
+};
+
+const checkEntry = (name, entry) => {
+  checkName(name);
+  const { seed, challenge } = entry || {};
+  if (!(seed instanceof Uint8Array) || seed.length !== SEED_BYTES) throw new ResultKeyStoreError(`the result key ${name} is not ${SEED_BYTES} bytes`);
+  if (!CHALLENGE.test(String(challenge))) throw new ResultKeyStoreError(`the challenge of ${name} is not 64 lower-case hex digits`);
+};
+
+// An entry as text, { seed, challenge } in lower-case hex, and back.
+const entryText = ({ seed, challenge }) => JSON.stringify({ seed: bytesToHex(seed), challenge });
+const entryOf = (name, text) => {
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch (e) {
+    parsed = null;
   }
+  if (!parsed || !/^[0-9a-f]{64}$/.test(parsed.seed) || !CHALLENGE.test(parsed.challenge)) {
+    throw new ResultKeyStoreError(`the entry of the result key ${name} is not a seed and a challenge of 32 bytes each in lower-case hex`);
+  }
+  return { seed: hexToBytes(parsed.seed), challenge: parsed.challenge };
 };
 
 // ------------------------------------------------------------------ memory
@@ -54,19 +80,19 @@ export class MemoryResultKeyStore {
 
   location() { return "the runner's memory"; }
 
-  async put(name, seed) {
-    checkEntry(name, seed);
-    this.keys.set(name, Uint8Array.from(seed));
+  async put(name, entry) {
+    checkEntry(name, entry);
+    this.keys.set(name, entryText(entry));
   }
 
   async get(name) {
-    checkEntry(name);
-    const seed = this.keys.get(name);
-    return seed ? Uint8Array.from(seed) : null;
+    checkName(name);
+    const text = this.keys.get(name);
+    return text ? entryOf(name, text) : null;
   }
 
   async delete(name) {
-    checkEntry(name);
+    checkName(name);
     this.keys.delete(name);
   }
 
@@ -102,12 +128,12 @@ export class FileResultKeyStore {
 
   _file(name) { return this.modules.path.join(this.directory, `${name}.key`); }
 
-  async put(name, seed) {
-    checkEntry(name, seed);
+  async put(name, entry) {
+    checkEntry(name, entry);
     const { fs } = await this._open();
     const file = this._file(name);
     try {
-      await fs.writeFile(`${file}.tmp`, bytesToHex(seed), { mode: 0o600 });
+      await fs.writeFile(`${file}.tmp`, entryText(entry), { mode: 0o600 });
       await fs.rename(`${file}.tmp`, file);
     } catch (e) {
       throw new ResultKeyStoreError(`${this.directory} cannot keep the result key ${name}: ${e.message}`);
@@ -115,7 +141,7 @@ export class FileResultKeyStore {
   }
 
   async get(name) {
-    checkEntry(name);
+    checkName(name);
     const { fs } = await this._open();
     let text;
     try {
@@ -124,13 +150,11 @@ export class FileResultKeyStore {
       if (e.code === 'ENOENT') return null;
       throw new ResultKeyStoreError(`the result key ${name} cannot be read: ${e.message}`);
     }
-    const seed = /^[0-9a-f]{64}$/.test(text) ? hexToBytes(text) : null;
-    if (!seed) throw new ResultKeyStoreError(`the file of the result key ${name} does not hold 32 bytes of lower-case hex`);
-    return seed;
+    return entryOf(name, text);
   }
 
   async delete(name) {
-    checkEntry(name);
+    checkName(name);
     const { fs } = await this._open();
     try {
       await fs.unlink(this._file(name));
@@ -186,11 +210,11 @@ export class IndexedDbResultKeyStore {
     return this.db;
   }
 
-  async put(name, seed) {
-    checkEntry(name, seed);
+  async put(name, entry) {
+    checkEntry(name, entry);
     const db = await this._open();
     const tx = db.transaction(KEYS, 'readwrite');
-    tx.objectStore(KEYS).put({ name, seed: bytesToHex(seed) });
+    tx.objectStore(KEYS).put({ name, entry: entryText(entry) });
     try {
       await awaitTransaction(tx);
     } catch (e) {
@@ -199,14 +223,14 @@ export class IndexedDbResultKeyStore {
   }
 
   async get(name) {
-    checkEntry(name);
+    checkName(name);
     const db = await this._open();
     const record = await awaitRequest(db.transaction(KEYS).objectStore(KEYS).get(name));
-    return record ? hexToBytes(record.seed) : null;
+    return record ? entryOf(name, record.entry) : null;
   }
 
   async delete(name) {
-    checkEntry(name);
+    checkName(name);
     const db = await this._open();
     const tx = db.transaction(KEYS, 'readwrite');
     tx.objectStore(KEYS).delete(name);

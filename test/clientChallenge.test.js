@@ -1,67 +1,23 @@
-// The client challenge of a task and the envelope it is sealed in
-// (encryptWithCertificate). The challenge is CLIENT_CHALLENGE_BYTES bytes of
-// crypto.getRandomValues written as lowercase hex, and run() and runSession()
-// seal one of their own for each request. The envelope's ephemeral scalar is
-// 48 bytes of crypto.getRandomValues read as a big-endian integer, drawn again
-// while it is 0 or not below the order n of P-384, and its IV the 16 bytes
-// drawn after it: a stand-in for crypto.getRandomValues that serves a known
-// byte stream gives the point and the nonce the envelope carries. The envelope
-// opens with the trustedzone's algorithm (etny-nodenithy etny_crypto.js
-// decrypt_ecc), reimplemented here: the ephemeral point (x, y) read as hex and
-// validated on P-384, the shared point the ephemeral point times the enclave's
-// scalar, the AES-256 key the SHA-256 of the shared point's decimal x and y,
-// AES-256-GCM with the envelope's nonce and tag.
+// The client challenge of a task and the randomness of suite 2's seals. The
+// challenge is CLIENT_CHALLENGE_BYTES bytes of crypto.getRandomValues written
+// as lowercase hex, and run() and runSession() seal one of their own for each
+// request. An envelope's encapsulation randomness is the 80 bytes
+// crypto.getRandomValues gives first, and a result key the 32 bytes it gives
+// first: a stand-in for crypto.getRandomValues that serves a known byte
+// stream gives the envelope sealed with those bytes and the key pair of that
+// seed (the library's further draws change neither).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import nodeCrypto from 'node:crypto';
-import elliptic from 'elliptic';
-import jsrsasign from 'jsrsasign';
 import EthernityCloudRunner from '../runner.js';
 import { ECAddress } from '../enums.js';
-import { encryptWithCertificate } from '../crypto.js';
 import { CLIENT_CHALLENGE_BYTES, generateClientChallenge } from '../utils.js';
+import { bytesToHex, hexToBytes, utf8Bytes, xwingKeyPair } from '../suite2Crypto.js';
+import { KIND, sealEnvelope } from '../suite2Envelope.js';
+import { newResultKey } from '../resultSeal.js';
+import { specOrSkip } from './helpers/litvmSpec.js';
 
-// eslint-disable-next-line new-cap
-const curve = new elliptic.ec('p384');
 const CHALLENGE = /^[0-9a-f]{64}$/;
 const hexOf = (bytes) => Buffer.from(bytes).toString('hex');
-const bytesOf = (hex) => Uint8Array.from(Buffer.from(hex, 'hex'));
-const ORDER_HEX = curve.n.toString(16).padStart(96, '0');
-
-// A P-384 key, the kind an enclave registers, as the PEM the trustedzone
-// reads its key from, and a certificate over it.
-const trustedzoneKey = () => {
-  const kp = jsrsasign.KEYUTIL.generateKeypair('EC', 'secp384r1');
-  const certificate = new jsrsasign.KJUR.asn1.x509.Certificate({
-    version: 3,
-    serial: { int: 1 },
-    issuer: { str: '/CN=trustedzone' },
-    subject: { str: '/CN=trustedzone' },
-    notbefore: '250101000000Z',
-    notafter: '350101000000Z',
-    sbjpubkey: kp.pubKeyObj,
-    sigalg: 'SHA256withECDSA',
-    cakey: kp.prvKeyObj
-  }).getPEM();
-  return { privateKeyPem: jsrsasign.KEYUTIL.getPEM(kp.prvKeyObj, 'PKCS8PRV'), certificate };
-};
-
-const membersOf = (envelope) => JSON.parse(Buffer.from(envelope, 'base64').toString('utf8'));
-
-// etny-nodenithy etny_crypto.js decrypt_ecc over getPrivatePointFromPrivateKey
-// and getPublicPointFromCoords.
-const openEnvelope = (envelope, privateKeyPem) => {
-  const { ciphertext, nonce, authTag, x, y } = membersOf(envelope);
-  const bareHex = (v) => String(v).trim().replace(/^0x/i, '');
-  const publicKey = curve.keyFromPublic({ x: bareHex(x), y: bareHex(y) }, 'hex');
-  assert.equal(publicKey.validate().result, true, 'the ephemeral point is a point of P-384 of order n');
-  const privatePoint = curve.keyFromPrivate(jsrsasign.KEYUTIL.getKey(privateKeyPem).prvKeyHex, 'hex').getPrivate();
-  const shared = publicKey.getPublic().mul(privatePoint);
-  const key = nodeCrypto.createHash('sha256').update(shared.getX().toString() + shared.getY().toString()).digest();
-  const decipher = nodeCrypto.createDecipheriv('aes-256-gcm', key, Buffer.from(nonce, 'hex'));
-  decipher.setAuthTag(Buffer.from(authTag, 'hex'));
-  return decipher.update(ciphertext, 'hex', 'utf8') + decipher.final('utf8');
-};
 
 // A stand-in for crypto.getRandomValues that fills each array it is given
 // with the next bytes of `stream`; returns the byte length of each call.
@@ -77,8 +33,6 @@ const serve = (t, stream) => {
   });
   return calls;
 };
-
-const concat = (...parts) => Uint8Array.from(parts.flatMap((part) => Array.from(part)));
 
 // ---- the challenge ----
 
@@ -142,62 +96,26 @@ test('each session runSession() starts seals a challenge of its own of 64 lowerc
   assert.notEqual(challenges[0], challenges[1]);
 });
 
-// ---- the envelope ----
+// ---- the randomness of the seals ----
 
-test('the ephemeral scalar is the 48 bytes crypto.getRandomValues gives, read big-endian, and the IV the 16 after them', async (t) => {
-  const { certificate } = trustedzoneKey();
-  const scalar = Uint8Array.from({ length: 48 }, (_, i) => (0x80 + 11 * i) % 256);
-  const iv = Uint8Array.from({ length: 16 }, (_, i) => 0xc0 + i);
-  const stream = concat(scalar, iv, Uint8Array.from({ length: 16 }, () => 0x5a));
-  const calls = serve(t, stream);
-  const members = membersOf(await encryptWithCertificate('a'.repeat(64), certificate));
-  assert.deepEqual(calls, [48, 16]);
-  const point = curve.keyFromPrivate(hexOf(scalar), 'hex').getPublic();
-  assert.equal(members.x, point.getX().toString(16));
-  assert.equal(members.y, point.getY().toString(16));
-  assert.equal(members.nonce, hexOf(iv));
-  // The same bytes read as the 16-bit elements of a Uint16Array, whose
-  // neighbours bn.js ORs into one another, give another point.
-  const overlapping = curve.g.mul(new Uint16Array(stream.slice(0, 64).buffer));
-  assert.notEqual(members.x, overlapping.getX().toString(16));
+test('an envelope\'s encapsulation randomness is the 80 bytes crypto.getRandomValues gives', async (t) => {
+  const tz = specOrSkip(t, 'key-set.json');
+  if (!tz) return;
+  const publicKey = hexToBytes(tz.vectors.images.trustedzone.publicKey);
+  const stream = Uint8Array.from({ length: 80 }, (_, i) => (i * 29 + 3) % 256);
+  const seal = { kind: KIND.challenge, publicKey, keyVersion: 1, chainId: 31337, pox: '0x5fc8d32690cc91d4c39d9d3abcbd16989f875707', plaintext: utf8Bytes('a'.repeat(64)) };
+  const given = await sealEnvelope({ ...seal, randomness: stream });
+  const calls = serve(t, Uint8Array.from([...stream, ...new Uint8Array(4096)]));
+  const drawn = await sealEnvelope(seal);
+  assert.equal(calls[0], 80, 'the first draw is the encapsulation randomness');
+  assert.equal(bytesToHex(drawn), bytesToHex(given));
 });
 
-test('a scalar of 0, of n or above n is drawn again; n - 1 is taken', async (t) => {
-  const { certificate } = trustedzoneKey();
-  const order = bytesOf(ORDER_HEX);
-  const belowOrder = bytesOf((curve.n.subn(1)).toString(16).padStart(96, '0'));
-  const iv = Uint8Array.from({ length: 16 }, (_, i) => i);
-  const calls = serve(t, concat(order, new Uint8Array(48), new Uint8Array(48).fill(0xff), belowOrder, iv));
-  const members = membersOf(await encryptWithCertificate('b'.repeat(64), certificate));
-  assert.deepEqual(calls, [48, 48, 48, 48, 16]);
-  // (n - 1)G is -G: G's x, and the y of the other point with that x.
-  assert.equal(members.x, curve.g.getX().toString(16));
-  assert.equal(members.y, curve.g.neg().getY().toString(16));
-  assert.equal(members.nonce, hexOf(iv));
-});
-
-test('an envelope the runner seals opens with the trustedzone\'s algorithm', async () => {
-  const { privateKeyPem, certificate } = trustedzoneKey();
-  const challenge = generateClientChallenge();
-  assert.equal(openEnvelope(await encryptWithCertificate(challenge, certificate), privateKeyPem), challenge);
-});
-
-test('the envelope keeps its form: the JSON of ciphertext, nonce, authTag, x and y, the nonce and the tag 16 bytes', async () => {
-  const { certificate } = trustedzoneKey();
-  const members = membersOf(await encryptWithCertificate(generateClientChallenge(), certificate));
-  assert.deepEqual(Object.keys(members), ['ciphertext', 'nonce', 'authTag', 'x', 'y']);
-  assert.match(members.ciphertext, /^[0-9a-f]{128}$/);
-  assert.match(members.nonce, /^[0-9a-f]{32}$/);
-  assert.match(members.authTag, /^[0-9a-f]{32}$/);
-  assert.match(members.x, /^[0-9a-f]{1,96}$/);
-  assert.match(members.y, /^[0-9a-f]{1,96}$/);
-  assert.equal(curve.keyFromPublic({ x: members.x, y: members.y }, 'hex').validate().result, true);
-});
-
-test('a tampered envelope does not open', async () => {
-  const { privateKeyPem, certificate } = trustedzoneKey();
-  const members = membersOf(await encryptWithCertificate(generateClientChallenge(), certificate));
-  members.ciphertext = (members.ciphertext[0] === '0' ? '1' : '0') + members.ciphertext.slice(1);
-  const tampered = Buffer.from(JSON.stringify(members), 'utf8').toString('base64');
-  assert.throws(() => openEnvelope(tampered, privateKeyPem), /unable to authenticate data/);
+test('a result key is the key pair of the 32 bytes crypto.getRandomValues gives', (t) => {
+  const stream = Uint8Array.from({ length: 32 }, (_, i) => (i * 13 + 7) % 256);
+  const calls = serve(t, Uint8Array.from([...stream, ...new Uint8Array(4096)]));
+  const key = newResultKey();
+  assert.equal(calls[0], 32, 'the first draw is the seed');
+  assert.equal(bytesToHex(key.seed), hexOf(stream));
+  assert.equal(bytesToHex(key.publicKey), bytesToHex(xwingKeyPair(stream).publicKey));
 });

@@ -250,6 +250,30 @@ export const unixfsCid = (bytes, blockSize = BLOCK_SIZE) => {
 // BLOCK_SIZE bytes.
 export const cidv1Raw = (bytes) => `b${base32Lower(rawCidBytes(bytes))}`;
 
+// The pointer of a CIDv1 in lower-case base32 whose multihash is sha2-256
+// (spec/session-rows.json pointerKinds): { kind, digest }, kind 2 for codec
+// raw (0x55) and 3 for codec dag-pb (0x70), digest the multihash's 32 bytes;
+// null for any other text.
+export const cidPointer = (cid) => {
+  const m = /^b([a-z2-7]{58})$/.exec(String(cid));
+  if (!m) return null;
+  let bits = 0;
+  let value = 0;
+  const bytes = [];
+  for (const c of m[1]) {
+    value = (value << 5) | BASE32.indexOf(c);
+    bits += 5;
+    if (bits >= 8) {
+      bytes.push((value >>> (bits - 8)) & 0xff);
+      bits -= 8;
+    }
+  }
+  if (bytes.length !== 36 || bytes[0] !== 0x01 || bytes[2] !== 0x12 || bytes[3] !== 0x20) return null;
+  if (`b${base32Lower(bytes)}` !== cid) return null;
+  const kind = { 0x55: 2, 0x70: 3 }[bytes[1]];
+  return kind ? { kind, digest: Uint8Array.from(bytes.slice(4)) } : null;
+};
+
 const toBytes = (data) => (data instanceof Uint8Array ? data : ethers.toUtf8Bytes(String(data)));
 
 // The HTTP status an ipfs-http-client error carries (ipfs-utils HTTPError), or

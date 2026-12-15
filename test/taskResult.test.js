@@ -4,11 +4,13 @@
 // chain-side result handling and the input metadata run on stand-in state.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import jsrsasign from 'jsrsasign';
 import EthernityCloudRunner from '../runner.js';
 import { ECStatus, ZERO_CHECKSUM } from '../enums.js';
 import { sha256 } from '../crypto.js';
 import * as ipfsClient from '../ipfs.js';
+import { hexToBytes } from '../suite2Crypto.js';
+import { readSuitePrefix } from '../suitePrefix.js';
+import { specOrSkip } from './helpers/litvmSpec.js';
 
 const localApi = (taskCode, taskCodeName, result) => {
   const bodies = [];
@@ -84,38 +86,28 @@ test('an order result with a non-zero task code is an error that keeps the repor
   assert.equal(await runner.getResult(), report);
 });
 
-// An EC P-384 certificate, the kind an enclave registers, for sealing.
-const certificate = () => {
-  const kp = jsrsasign.KEYUTIL.generateKeypair('EC', 'secp384r1');
-  return new jsrsasign.KJUR.asn1.x509.Certificate({
-    version: 3,
-    serial: { int: 1 },
-    issuer: { str: '/CN=enclave' },
-    subject: { str: '/CN=enclave' },
-    notbefore: '250101000000Z',
-    notafter: '350101000000Z',
-    sbjpubkey: kp.pubKeyObj,
-    sigalg: 'SHA256withECDSA',
-    cakey: kp.prvKeyObj
-  }).getPEM();
-};
-
-test('an input dataset is stored sealed and named with its sha256', async () => {
+test('an input dataset is stored sealed as an input of suite 2 and named with its sha256', async (t) => {
+  const ks = specOrSkip(t, 'key-set.json');
+  if (!ks) return;
   ipfsClient.initializeIntake('bloxberg_testnet');
   const runner = new EthernityCloudRunner('LOCAL');
-  runner.enclavePublicKey = certificate();
+  runner.enclaveKeySet = { publicKey: hexToBytes(ks.vectors.images.trustedzone.publicKey), keyVersion: 1 };
+  runner.binding = { chainId: 31337n, pox: '0x5fc8d32690cc91d4c39d9d3abcbd16989f875707', account: '0xF79648481c486406F0872401bDCfdA2d6152a6E1' };
+  runner.challengeDigest = new Uint8Array(32).fill(7);
   runner.inputData = 'the dataset';
   const metadata = await runner.getV3InputMedata();
-  assert.equal(metadata, `v3:${runner.fileSetHash}:${sha256('the dataset')}`);
-  assert.match(runner.fileSetHash, /^b[a-z2-7]+$/);
+  assert.equal(metadata, `v4:${runner.fileSetHash}:${sha256('the dataset')}`);
+  assert.deepEqual(readSuitePrefix(metadata), { suite: 2, session: false });
+  assert.match(runner.fileSetHash, /^bafkrei[a-z2-7]{52}$/);
 });
 
-test('no input, or a session, is the empty input metadata', async () => {
+test('no input, or a session, is the empty input metadata of suite 2', async () => {
   const runner = new EthernityCloudRunner('LOCAL');
   runner.inputData = null;
-  assert.equal(await runner.getV3InputMedata(), `v3::${ZERO_CHECKSUM}`);
+  assert.equal(await runner.getV3InputMedata(), `v4::${ZERO_CHECKSUM}`);
   runner.inputData = 'ignored by a session';
   runner._sessionRequest = true;
-  assert.equal(await runner.getV3InputMedata(), `v3s::${ZERO_CHECKSUM}`);
+  assert.equal(await runner.getV3InputMedata(), `v4s::${ZERO_CHECKSUM}`);
+  assert.deepEqual(readSuitePrefix(await runner.getV3InputMedata()), { suite: 2, session: true });
   assert.equal(runner.fileSetHash, '');
 });
