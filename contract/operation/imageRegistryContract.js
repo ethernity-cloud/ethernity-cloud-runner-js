@@ -117,11 +117,14 @@ class ImageRegistryContract {
     return this.provider;
   }
 
+  // [the securelock image's hash, the trustedzone's certificate, the
+  // securelock's compose hash, the trustedzone image's hash] of the latest
+  // versions of `imageName` and `trustedZoneImage`, or null when a read fails.
   async getEnclaveDetailsV3(imageName, version, trustedZoneImage = 'etny-pynithy-testnet') {
       try {
         const trustedZonePublicKey = (await this.contract.getLatestTrustedZoneImageCertPublicKey(trustedZoneImage, 'v3'));
         const imageDetails = await this.contract.getLatestImageVersionPublicKey(imageName, 'v3');
-        return [imageDetails[0], trustedZonePublicKey[1], imageDetails[2]];
+        return [imageDetails[0], trustedZonePublicKey[1], imageDetails[2], trustedZonePublicKey[0]];
       } catch (e) {
         console.log(e);
         return null;

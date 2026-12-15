@@ -44,6 +44,7 @@ import {
 import PolygonProtocolContract from './contract/operation/polygonProtocolContract.js';
 import BloxbergProtocolContract from './contract/operation/bloxbergProtocolContract.js';
 import { requestEscrow } from './contract/operation/requestTerms.js';
+import { REGISTRY_KEY_SET_ABI, readKeySets, resolveKeyStore } from './keySet.js';
 import { Buffer } from 'buffer';
 
 // Deep, browser-safe object dump for DEBUG events. Replaces node's util.inspect
@@ -374,6 +375,8 @@ class EthernityCloudRunner extends EventTarget {
     this.enclaveImageIPFSHash = '';
     this.enclavePublicKey = '';
     this.enclaveDockerComposeIPFSHash = '';
+    this.trustedZoneImageIPFSHash = '';
+    this.enclaveKeySet = null;
     this.imageRegistryContract = null;
     this.status = ECStatus.DEFAULT;
     this.progress = ECEvent.INIT;
@@ -537,6 +540,28 @@ class EthernityCloudRunner extends EventTarget {
       registryAddress
     );
     await this.getEnclaveDetails();
+    await this.readEnclaveKeySet();
+  }
+
+  // The gate of a request (keySet.readKeySets): the suite-2 key sets of the
+  // securelock image and of the trustedzone image, read in the Image
+  // Registry and, on a network that is not -unsafe, held to the validators'
+  // records in the key store the PoX's approvals contract names. Sets
+  // enclaveKeySet, { publicKey, keyVersion } of the trustedzone, which every
+  // seal of the run is made to; throws keySet.KeySetRefusedError, naming each
+  // refused image and why, before anything is sealed or sent.
+  async readEnclaveKeySet() {
+    this.dispatchECEvent('Checking the suite-2 key sets of the images...');
+    const provider = this.imageRegistryContract.getProvider();
+    const registry = new ethers.Contract(await this.imageRegistryContract.getContract().getAddress(), REGISTRY_KEY_SET_ABI, provider);
+    this.enclaveKeySet = await readKeySets({
+      registry,
+      keyStore: () => resolveKeyStore(this.networkConfig.protocolAddress, provider),
+      securelockHash: this.enclaveImageIPFSHash,
+      trustedzoneHash: this.trustedZoneImageIPFSHash,
+      unsafe: this.isUnsafe()
+    });
+    this.dispatchECEvent(`Suite-2 key sets accepted; sealing to the trustedzone's key version ${this.enclaveKeySet.keyVersion}`);
   }
 
   async initializeWeb3Connection() {
@@ -702,8 +727,9 @@ class EthernityCloudRunner extends EventTarget {
       this.resolveTrustedZoneImage()
     );
     if (details) {
-      [this.enclaveImageIPFSHash, this.enclavePublicKey, this.enclaveDockerComposeIPFSHash] = details;
+      [this.enclaveImageIPFSHash, this.enclavePublicKey, this.enclaveDockerComposeIPFSHash, this.trustedZoneImageIPFSHash] = details;
       this.dispatchECEvent(`ENCLAVE_IMAGE_IPFS_HASH:${this.enclaveImageIPFSHash}`, ECLog.DEBUG);
+      this.dispatchECEvent(`TRUSTEDZONE_IMAGE_IPFS_HASH:${this.trustedZoneImageIPFSHash}`, ECLog.DEBUG);
       this.dispatchECEvent(`ENCLAVE_PUBLIC_KEY:${this.enclavePublicKey}`, ECLog.DEBUG);
       this.dispatchECEvent(`ENCLAVE_DOCKER_COMPOSE_IPFS_HASH:${this.enclaveDockerComposeIPFSHash}`, ECLog.DEBUG);
     }
