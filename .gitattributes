@@ -1,4 +1,0 @@
-# The specification's copies and manifests are byte copies of
-# pox-smart-contract-litvm's spec/ files: no line-end conversion.
-test/fixtures/** -text
-test/spec/** -text
