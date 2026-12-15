@@ -1,20 +1,27 @@
 // The specification files of pox-smart-contract-litvm the tests read, each at
-// its commit (testing/litvmSpec.js): spec/MANIFEST.sha256 at that commit
-// is LF-terminated sha256sum text naming each of them, and each file hashes to
-// its line there. Without a checkout holding the commit the tests skip.
+// its commit (testing/litvmSpec.js): spec/MANIFEST.sha256 at that commit is
+// LF-terminated sha256sum text naming each of them, and each file hashes to
+// its line there; where neither a local copy nor a checkout holds the commit
+// those tests skip. The local copies are ignored by git and none is tracked.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { LITVM_ENV, MANIFEST, RESULT_V5_COMMIT, litvmCheckout, manifestAt, specBytes } from '../testing/litvmSpec.js';
+import { execFileSync } from 'node:child_process';
+import path from 'node:path';
+import { COPY_DIRS, MANIFEST, REPOSITORY, RESULT_V5_COMMIT, copyPath, notHeld, specBytes, specManifest } from '../testing/litvmSpec.js';
 
 // Each commit the tests read and the files read at it.
 const PINNED = [[RESULT_V5_COMMIT, ['result-v5.json']]];
+// The repository's own file in a directory of local copies.
+const OWN_FILES = ['test/fixtures/standInChain.js'];
+
+const fromRoot = (file) => path.relative(REPOSITORY, file).split(path.sep).join('/');
+const git = (...args) => execFileSync('git', ['-C', REPOSITORY, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
 
 for (const [commit, files] of PINNED) {
   test(`spec/${MANIFEST} at ${commit} is LF-terminated sha256sum text naming every file read there`, (t) => {
-    const checkout = litvmCheckout();
-    const entries = checkout ? manifestAt(checkout, commit) : null;
+    const entries = specManifest(commit);
     if (entries === null) {
-      t.skip(`no pox-smart-contract-litvm checkout holding ${commit} (set ${LITVM_ENV})`);
+      t.skip(notHeld(commit));
       return;
     }
     const names = Object.keys(entries);
@@ -26,11 +33,23 @@ for (const [commit, files] of PINNED) {
 
   test(`every file read at ${commit} hashes to its line of spec/${MANIFEST} there`, (t) => {
     if (specBytes(files[0], commit) === null) {
-      t.skip(`no pox-smart-contract-litvm checkout holding ${commit} (set ${LITVM_ENV})`);
+      t.skip(notHeld(commit));
       return;
     }
     for (const name of files) {
       assert.ok(specBytes(name, commit), `spec/${name} is not readable at ${commit}`);
     }
   });
+
+  test(`git ignores the local copy of every file read at ${commit} and of its manifest`, () => {
+    for (const name of [MANIFEST, ...files]) {
+      const file = fromRoot(copyPath(name, commit));
+      assert.doesNotThrow(() => git('check-ignore', '-q', '--no-index', file), `${file} is not ignored`);
+    }
+  });
 }
+
+test('git tracks no file in the directories of the local copies but the repository\'s own', () => {
+  const tracked = git('ls-files', '--', ...Object.values(COPY_DIRS).map(fromRoot), 'test/spec').split('\n').filter(Boolean);
+  assert.deepEqual(tracked.filter((file) => !OWN_FILES.includes(file)), []);
+});

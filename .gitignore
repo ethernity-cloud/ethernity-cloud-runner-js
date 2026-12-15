@@ -10,6 +10,13 @@
 # testing
 /coverage
 
+# Local copies of pox-smart-contract-litvm spec/ files, written by
+# testing/litvmSpec.js and never committed: test/fixtures holds the files of
+# RESULT_V5_COMMIT with that commit's MANIFEST.sha256.
+/test/fixtures/*
+!/test/fixtures/standInChain.js
+/test/spec/
+
 # production
 /build
 
