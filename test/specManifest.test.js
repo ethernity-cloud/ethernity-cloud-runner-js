@@ -1,40 +1,38 @@
-// test/fixtures holds byte-identical copies of pox-smart-contract-litvm's
-// spec/result-v5.json and spec/MANIFEST.sha256 (the SHA-256 of every spec
-// fixture in the sha256sum text format, LF lines). Each copy must hash to its
-// manifest line and, where a litvm checkout is reachable
-// (POX_SMART_CONTRACT_LITVM, else the sibling ../pox-smart-contract-litvm),
-// the copies and the manifest must equal the source bytes.
+// The specification of pox-smart-contract-litvm this repository holds.
+// test/fixtures holds byte-identical copies of spec/result-v5.json and
+// spec/MANIFEST.sha256 at FIXTURES_COMMIT; test/spec holds spec/MANIFEST.sha256
+// at SPEC_COMMIT, the commit whose files the suite-2 tests read
+// (test/helpers/litvmSpec.js). Each manifest is LF-terminated sha256sum text;
+// each copy hashes to its line; each held file equals `git show
+// <commit>:spec/<file>` of a reachable checkout (spec/README.md "Pinning a
+// copy").
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { LITVM_ENV, SPEC_COMMIT, SPEC_MANIFEST, litvmCheckout, manifestEntries, sha256Hex, shownAt, specBytes } from './helpers/litvmSpec.js';
 
 const FIXTURES = fileURLToPath(new URL('./fixtures/', import.meta.url));
 const MANIFEST = 'MANIFEST.sha256';
 const COPIES = ['result-v5.json'];
-const LITVM_ENV = 'POX_SMART_CONTRACT_LITVM';
-const LITVM_DEFAULT = path.join(FIXTURES, '..', '..', '..', 'pox-smart-contract-litvm');
+// The commit of pox-smart-contract-litvm the copies in test/fixtures are taken from.
+const FIXTURES_COMMIT = '4ec996e';
+// The files of the specification the runner reads: the runners' row of
+// spec/README.md's table of consumers, and the files of the suite-2 forms
+// whose vectors name the runner.
+const RUNNER_FILES = [
+  'matching.md', 'matching-rank.json', 'ranking.json', 'claim-stands.json', 'result-fields.json', 'abi-selectors.json',
+  'reserved-prefixes.json', 'session-rows.json', 'runner-terms.json', 'ledger.json', 'output-seal.json',
+  'proof-tags.json', 'challenge-blob.json', 'challenge-line.json', 'challenge-binding.json', 'key-set.json',
+  'suite2-envelope.json', 'result-seal.json', 'capability-record.json'
+];
 
-const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
-
-const manifestEntries = () => {
-  const text = readFileSync(path.join(FIXTURES, MANIFEST), 'latin1');
-  assert.ok(!text.includes('\r'), 'manifest holds a CR');
-  assert.ok(text.endsWith('\n'), 'manifest does not end with LF');
-  const entries = {};
-  for (const line of text.split('\n')) {
-    if (line === '') continue;
-    const m = /^([0-9a-f]{64})  (\S+)$/.exec(line);
-    assert.ok(m, `manifest line is not "<sha256>  <name>": ${JSON.stringify(line)}`);
-    entries[m[2]] = m[1];
-  }
-  return entries;
-};
+const fixturesManifest = () => manifestEntries(readFileSync(path.join(FIXTURES, MANIFEST), 'latin1'));
+const specManifest = () => manifestEntries(readFileSync(SPEC_MANIFEST, 'latin1'));
 
 test('the manifest is LF-terminated sha256sum text naming every copy', () => {
-  const entries = manifestEntries();
+  const entries = fixturesManifest();
   const names = Object.keys(entries);
   assert.deepEqual(names, [...names].sort(), 'manifest names are not in bytewise order');
   for (const name of COPIES) {
@@ -43,21 +41,43 @@ test('the manifest is LF-terminated sha256sum text naming every copy', () => {
 });
 
 test('every fixture copy hashes to its manifest line', () => {
-  const entries = manifestEntries();
+  const entries = fixturesManifest();
   for (const name of COPIES) {
-    assert.equal(sha256(readFileSync(path.join(FIXTURES, name))), entries[name], `${name} does not hash to the manifest`);
+    assert.equal(sha256Hex(readFileSync(path.join(FIXTURES, name))), entries[name], `${name} does not hash to the manifest`);
   }
 });
 
-test('the copies equal the litvm spec bytes when a checkout is reachable', (t) => {
-  const spec = path.join(path.resolve(process.env[LITVM_ENV] || LITVM_DEFAULT), 'spec');
-  if (!existsSync(path.join(spec, MANIFEST))) {
-    t.skip(`no pox-smart-contract-litvm checkout at ${spec} (set ${LITVM_ENV})`);
+test('the copies equal the litvm spec bytes at their commit when a checkout is reachable', (t) => {
+  const checkout = litvmCheckout();
+  if (!checkout) {
+    t.skip(`no pox-smart-contract-litvm checkout (set ${LITVM_ENV})`);
     return;
   }
   for (const name of [MANIFEST, ...COPIES]) {
-    const ours = readFileSync(path.join(FIXTURES, name));
-    const theirs = readFileSync(path.join(spec, name));
-    assert.ok(ours.equals(theirs), `test/fixtures/${name} differs from ${path.join(spec, name)}`);
+    const theirs = shownAt(checkout, `spec/${name}`, FIXTURES_COMMIT);
+    assert.ok(theirs, `${checkout} holds no spec/${name} at ${FIXTURES_COMMIT}`);
+    assert.ok(readFileSync(path.join(FIXTURES, name)).equals(theirs), `test/fixtures/${name} differs from spec/${name} at ${FIXTURES_COMMIT}`);
+  }
+});
+
+test('the pinned manifest is LF-terminated sha256sum text naming every file the runner reads', () => {
+  const entries = specManifest();
+  const names = Object.keys(entries);
+  assert.deepEqual(names, [...names].sort(), 'manifest names are not in bytewise order');
+  for (const name of [...RUNNER_FILES, ...COPIES]) {
+    assert.ok(entries[name], `${name} is not in test/spec/MANIFEST.sha256`);
+  }
+});
+
+test('the pinned manifest and every file the runner reads equal the litvm spec at the pinned commit', (t) => {
+  const checkout = litvmCheckout();
+  const theirs = checkout ? shownAt(checkout, `spec/${MANIFEST}`, SPEC_COMMIT) : null;
+  if (!theirs) {
+    t.skip(`no pox-smart-contract-litvm checkout holding ${SPEC_COMMIT} (set ${LITVM_ENV})`);
+    return;
+  }
+  assert.ok(readFileSync(SPEC_MANIFEST).equals(theirs), `test/spec/${MANIFEST} differs from spec/${MANIFEST} at ${SPEC_COMMIT}`);
+  for (const name of RUNNER_FILES) {
+    assert.ok(specBytes(name), `spec/${name} is not readable at ${SPEC_COMMIT}`);
   }
 });
