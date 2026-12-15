@@ -97,7 +97,7 @@ export function contractRunners(walletContext) {
  *
  * When NO opts are given, the context is window.ethereum's (MetaMask).
  *
- * Returns { provider, signer, privateKey, usesWindowEthereum }.
+ * Returns { provider, signer, usesWindowEthereum }.
  */
 export function resolveWalletContext(networkAddress, opts = {}) {
   const { privateKey, signer, provider, rpcUrl } = opts;
@@ -114,7 +114,6 @@ export function resolveWalletContext(networkAddress, opts = {}) {
     return {
       provider: rpcProvider,
       signer: wallet,
-      privateKey,
       usesWindowEthereum: false
     };
   }
@@ -125,7 +124,6 @@ export function resolveWalletContext(networkAddress, opts = {}) {
     return {
       provider: resolvedProvider,
       signer: signer || (resolvedProvider && resolvedProvider.getSigner ? new ProviderAccountSigner(resolvedProvider) : null),
-      privateKey: null,
       usesWindowEthereum: false
     };
   }
@@ -136,7 +134,6 @@ export function resolveWalletContext(networkAddress, opts = {}) {
     return {
       provider: browserProvider,
       signer: new ProviderAccountSigner(browserProvider),
-      privateKey: null,
       usesWindowEthereum: true
     };
   }

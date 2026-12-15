@@ -17,8 +17,9 @@ import contractBloxberg from '../contract/abi/etnyAbi.js';
 import * as ipfs from '../ipfs.js';
 import { configureHeldCache } from '../heldCache.js';
 import { MemoryResultKeyStore, configureResultKeyStore, resultKeyName } from '../resultKeyStore.js';
-import { hexToBytes } from '../suite2Crypto.js';
+import { bytesToHex, hexToBytes } from '../suite2Crypto.js';
 import { KIND } from '../suite2Envelope.js';
+import { proofKey, resultTagMessage, tag } from '../proofTags.js';
 
 const POX = '0x5fc8d32690cc91d4c39d9d3abcbd16989f875707';
 const ACCOUNT = '0xF79648481c486406F0872401bDCfdA2d6152a6E1';
@@ -98,13 +99,17 @@ test('a CID\'s pointer: kind 2 and the SHA-256 of a raw block, kind 3 of a UnixF
 
 // The stored result of order 7 whose signer is the task wallet of `challenge`
 // and `enclaveChallenge`, its result string of task code `code` with field 2
-// `field2`.
-const storedResult = async ({ challenge, enclaveChallenge, code, field2 }) => {
+// `field2`, field 0 `version` and the tag under the challenge's proof key
+// (`tagOf` replaces it).
+const storedResult = async ({ challenge, enclaveChallenge, code, field2, version = 'v6t', tagOf = (tagHex) => tagHex }) => {
   const key = createHash('sha256').update(createHash('sha256').update(challenge + enclaveChallenge).digest('hex')).digest('hex');
-  const body = ['v6t', String(code), field2, enclaveChallenge, ...Array(16).fill('0')].join(':');
-  const result = `${body}:${'0'.repeat(64)}`;
+  const wallet = new ethers.Wallet(`0x${key}`);
+  const body = [version, String(code), field2, enclaveChallenge, ...Array(16).fill('0')].join(':');
+  const order = { chainId: 31337n, pox: POX, orderId: 7, taskWallet: wallet.address };
+  const tagHex = bytesToHex(await tag(await proofKey(challenge), await resultTagMessage(order, body)));
+  const result = `${body}:${tagOf(tagHex)}`;
   const iface = new ethers.Interface(contractBloxberg.abi);
-  const tx = await new ethers.Wallet(`0x${key}`).signTransaction({
+  const tx = await wallet.signTransaction({
     to: POX, chainId: 31337, nonce: 0, gasLimit: 1000000, gasPrice: 1000000, data: iface.encodeFunctionData('_addResultToOrder', [7, result])
   });
   return `v3:${tx}:bafkreiresultfile`;
@@ -155,6 +160,28 @@ test('the result of a suite-2 order opens with the result key of its request: re
   assert.equal(tampered.success, false);
   assert.equal(tampered.operatorFault, undefined);
   assert.match(tampered.message, /does not open \(aead\)/);
+  await keys.delete(resultKeyName({ chainId: 31337n, pox: POX, challengeDigest: DIGEST }));
+});
+
+test('a result whose tag or form fails is refused as a failed signer check is, and its file is not read', async (t) => {
+  const rs = specOrSkip(t, 'result-seal.json');
+  if (!rs) return;
+  const cb = specOrSkip(t, 'challenge-blob.json');
+  await keys.put(resultKeyName({ chainId: 31337n, pox: POX, challengeDigest: DIGEST }), { seed: hexToBytes(cb.vectors.resultKey.seed), challenge: cb.vectors.challenge });
+  const base = { challenge: cb.vectors.challenge, enclaveChallenge: cb.vectors.enclaveChallenge, code: 0, field2: rs.vectors.hello.field2 };
+  const cases = [
+    [await storedResult({ ...base, tagOf: (h) => `${h.slice(0, -1)}${h.endsWith('0') ? '1' : '0'}` }), /tag does not verify/],
+    [await storedResult({ ...base, tagOf: (h) => h.toUpperCase() }), /form is not that of suite 2/],
+    [await storedResult({ ...base, version: 'v6' }), /form is not that of suite 2/]
+  ];
+  for (const [stored, message] of cases) {
+    const reads = [];
+    const got = await resultRunner(stored, rs.vectors.hello.resultTxt, reads).getResultFromOrder();
+    assert.equal(got.success, false);
+    assert.equal(got.operatorFault, true);
+    assert.match(got.message, message);
+    assert.deepEqual(reads, []);
+  }
   await keys.delete(resultKeyName({ chainId: 31337n, pox: POX, challengeDigest: DIGEST }));
 });
 

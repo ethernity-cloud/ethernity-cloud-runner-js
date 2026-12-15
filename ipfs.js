@@ -274,6 +274,13 @@ export const cidPointer = (cid) => {
   return kind ? { kind, digest: Uint8Array.from(bytes.slice(4)) } : null;
 };
 
+// The CIDv1 of a pointer of kind 2 (codec raw) or 3 (codec dag-pb) and its
+// 32-byte sha2-256 digest, in lower-case base32; null for another kind.
+export const pointerCid = (kind, digest) => {
+  const codec = { 2: 0x55, 3: 0x70 }[kind];
+  return codec ? `b${base32Lower(concat([Uint8Array.of(0x01, codec, 0x12, 0x20), digest]))}` : null;
+};
+
 const toBytes = (data) => (data instanceof Uint8Array ? data : ethers.toUtf8Bytes(String(data)));
 
 // The HTTP status an ipfs-http-client error carries (ipfs-utils HTTPError), or

@@ -1,91 +1,67 @@
 // EthernityCloudSession.awaitOutput: the output answering one input, by the
-// row's ack, however many outputs for other inputs arrive around it (bloxberg
-// testnet order 2583: the answers to inputs 7 and 8 reached the chain ten
-// minutes late, after the client had given up on them, and waitOutputs
-// handed the first of them over as the answer to input 9). No chain, no
-// IPFS, no NaCl: the contract, the fetch and the decryption are stand-ins.
+// row's ack, however many outputs for other inputs arrive around it; a row
+// that answers no input (ack 0xffffffffffffffff) is delivered with ack -1.
+// The rows are output rows of version 2 tagged under the proof key of
+// spec/session-rows.json suite2Session and signed by its task wallet; the
+// chain is a stand-in (test/helpers/sessionChain.js).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import jsrsasign from 'jsrsasign';
 import { ethers } from 'ethers';
-import { EthernityCloudSession } from '../session.js';
-import { sha256 } from '../crypto.js';
+import { specOrSkip } from './helpers/litvmSpec.js';
+import { sessionChain, sessionOn } from './helpers/sessionChain.js';
+import { beBytes, concatBytes } from '../suite2Crypto.js';
+import { outputTagMessage, proofKey, tag } from '../proofTags.js';
+import { NO_INPUT_ACK, outputDigest } from '../sessionRows.js';
 
-const ORDER = 2583;
-// The CID of the payload answering input `ack`: content-derived in the
-// protocol, so one per answer here too.
-const cidOf = (ack) => `bafkreib${String(ack).padStart(51, 'a')}`;
-
-const certificate = () => {
-  const kp = jsrsasign.KEYUTIL.generateKeypair('EC', 'secp384r1');
-  const pem = new jsrsasign.KJUR.asn1.x509.Certificate({
-    version: 3, serial: { int: 1 }, issuer: { str: '/CN=trustedzone' }, subject: { str: '/CN=trustedzone' },
-    notbefore: '250101000000Z', notafter: '350101000000Z', sbjpubkey: kp.pubKeyObj, sigalg: 'SHA256withECDSA', cakey: kp.prvKeyObj
-  }).getPEM();
-  const attestation = (wallet) => {
-    const signature = new jsrsasign.KJUR.crypto.Signature({ alg: 'SHA256withECDSA' });
-    signature.init(kp.prvKeyObj);
-    signature.updateString(`etny-sw|${ORDER}|${wallet}`);
-    return `v1:${ORDER}:${wallet}:${signature.sign()}`;
-  };
-  return { pem, attestation };
-};
-
-// The 'ok' output row `seq` answering input `ack`, its payload "reply to <ack>".
-const outputRow = async (signer, seq, ack) => {
-  const payload = `reply to ${ack}`;
-  const shaHex = sha256(payload);
-  const sig = await signer.signMessage(`etny-so|${ORDER}|${seq}|${ack}|ok|0|${cidOf(ack)}|${shaHex}`);
-  return `v1:${seq}:${ORDER}:${ack}:ok:0:${cidOf(ack)}:${shaHex}:${sig}`;
-};
-
-// A session whose chain holds the attestation row and the rows `answer` adds
-// over time; the payload fetch serves each answer's bytes under its CID.
-const sessionWith = async () => {
-  const { pem, attestation } = certificate();
-  const task = ethers.Wallet.createRandom();
-  const rows = [['etny-sw', attestation(task.address)]];
-  const contract = {
-    _getMetadataCountForDPRequest: async () => rows.length,
-    _getMetadataValueForDPRequest: async (dpReq, i) => rows[i]
-  };
-  const runner = { protocolContract: { getContract: () => contract }, enclavePublicKey: pem, dispatchECEvent: () => {} };
-  const session = new EthernityCloudSession(runner, ORDER);
-  session.dpReq = 9;
-  session.doReq = 7;
-  const payloads = {};
-  session._fetchPayload = async (cid) => payloads[cid];
-  session._decryptPayload = (content) => ({ success: true, data: content });
-  const answer = async (seq, ack) => {
-    payloads[cidOf(ack)] = `reply to ${ack}`;
-    rows.push(['etny-so', await outputRow(task, seq, ack)]);
+// A session of suite2Session's start whose chain gains, through `answer`,
+// an ok row answering input `ack` at the next position.
+const sessionWith = async (t) => {
+  const sr = specOrSkip(t, 'session-rows.json');
+  if (!sr) return null;
+  const keyPem = specOrSkip(t, 'capability-record.json').trustedzoneKey.publicKeyPem;
+  const chain = sessionChain({ orderId: sr.orderId, pox: sr.pox, taskWallet: sr.session.taskWallet, attestation: sr.suite2Session.start.attestation });
+  chain.start();
+  const { session } = await sessionOn(chain, { orderId: sr.orderId, pox: sr.pox, keyPem, challenge: sr.suite2Session.challenge });
+  const key = await proofKey(sr.suite2Session.challenge);
+  const wallet = new ethers.Wallet(sr.session.taskWalletPrivateKey);
+  const order = { chainId: sr.chainId, pox: sr.pox, orderId: sr.orderId, taskWallet: sr.session.taskWallet };
+  const answer = async (ack) => {
+    const position = chain.state.outputPosition;
+    const fields = concatBytes(Uint8Array.of(0x02), beBytes(ack, 8), Uint8Array.of(0), beBytes(0, 4), Uint8Array.of(2), new Uint8Array(64));
+    const row = concatBytes(fields, await tag(key, outputTagMessage(order, position, fields)));
+    chain.output(row, await wallet.signMessage(ethers.getBytes(outputDigest({ ...order, position, row }))));
   };
   return { session, answer };
 };
 
-test('the answer to the input is returned, not an earlier input\'s late answer', async () => {
-  const { session, answer } = await sessionWith();
-  await answer(0, 7);
-  await answer(1, 8);
-  await answer(2, 9);
-  const msg = await session.awaitOutput(9, 1000, 1);
-  assert.equal(msg.ack, 9);
-  assert.equal(msg.data, 'reply to 9');
+test('the answer to the input is returned, not an earlier input\'s late answer', async (t) => {
+  const s = await sessionWith(t);
+  if (!s) return;
+  const { session, answer } = s;
+  await answer(7);
+  await answer(8);
+  await answer(9);
+  const got = await session.awaitOutput(9, 1000, 10);
+  assert.equal(got.ack, 9);
   assert.deepEqual(session.outputs.map((m) => m.ack), [7, 8, 9]);
 });
 
-test('an answer that arrived during an earlier wait is found without polling', async () => {
-  const { session, answer } = await sessionWith();
-  await answer(0, 7);
-  await answer(1, 8);
-  assert.equal((await session.awaitOutput(7, 1000, 1)).data, 'reply to 7');
-  session._contract()._getMetadataCountForDPRequest = async () => { throw new Error('no chain read expected'); };
-  assert.equal((await session.awaitOutput(8, 1000, 1)).data, 'reply to 8');
+test('an answer that arrived during an earlier wait is found without polling', async (t) => {
+  const s = await sessionWith(t);
+  if (!s) return;
+  const { session, answer } = s;
+  await answer(1);
+  await answer(2);
+  await session.awaitOutput(1, 1000, 10);
+  session.pollOutputs = async () => { throw new Error('polled'); };
+  assert.equal((await session.awaitOutput(2, 1000, 10)).ack, 2);
 });
 
-test('no answer within the timeout is null', async () => {
-  const { session, answer } = await sessionWith();
-  await answer(0, 0);
-  assert.equal(await session.awaitOutput(1, 20, 5), null);
-  assert.deepEqual(session.outputs.map((m) => m.ack), [0]);
+test('no answer within the timeout is null; a row answering no input has ack -1', async (t) => {
+  const s = await sessionWith(t);
+  if (!s) return;
+  const { session, answer } = s;
+  await answer(NO_INPUT_ACK);
+  assert.equal(await session.awaitOutput(0, 50, 10), null);
+  assert.deepEqual(session.outputs.map((m) => m.ack), [-1]);
 });

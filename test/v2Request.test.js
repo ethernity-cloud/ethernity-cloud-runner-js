@@ -13,6 +13,9 @@ import { ECAddress } from '../enums.js';
 import PolygonProtocolContract from '../contract/operation/polygonProtocolContract.js';
 import protocolContractPolygon from '../contract/abi/polygonProtocolAbi.js';
 import { GAS_HEADROOM_PERCENT } from '../utils.js';
+import { MemoryResultKeyStore, configureResultKeyStore, openResultKeyStore } from '../resultKeyStore.js';
+
+configureResultKeyStore({ store: new MemoryResultKeyStore() });
 
 const TOKEN = ECAddress.BLOXBERG.TESTNET_ADDRESS;
 const POX = ECAddress.BLOXBERG.TESTNET_PROTOCOL_ADDRESS;
@@ -200,9 +203,21 @@ const stubbedRun = async (adds, approvals) => {
   runner.initializeDefaultStorage = () => {};
   runner.initializeImageRegistry = async () => {};
   runner.initializeWeb3Connection = async () => {};
-  runner.getV3ImageMetadata = async () => 'image';
+  // The image string's step: the request's binding, its challenge digest and
+  // the challenge kept in the result key store.
+  runner.getV3ImageMetadata = async () => {
+    runner.binding = { chainId: 8995n, pox: POX, account: WALLET };
+    runner.challengeDigest = new Uint8Array(32).fill(3);
+    await openResultKeyStore().put(runner.resultKeyName(), { seed: new Uint8Array(32), challenge: 'ab'.repeat(32) });
+    return 'image';
+  };
   runner.getV3CodeMetadata = async () => 'code';
-  runner.getV3InputMedata = async () => (runner._sessionRequest ? 'v3s::input' : 'v3::input');
+  runner.getV3InputMedata = async () => (runner._sessionRequest ? 'v4s::input' : 'v4::input');
+  // A session not started yet.
+  runner.sessionContract = async () => ({
+    filters: { InputRow: () => ({}) },
+    sessionOf: async () => ({ taskWallet: ethers.ZeroAddress, startBlock: 0n })
+  });
   runner.findOrder = async () => { runner.orderId = 2107; };
   runner.waitforTaskToBeProcessed = async () => true;
   runner.getOrderResult = async () => { runner.result = 'ok'; };
@@ -215,12 +230,12 @@ test('run() with options.v2 posts the V2 request pinned to the node, approves th
   const runner = await stubbedRun(adds, approvals);
   await runner.run(RESOURCES, 'bbcas-e2e-js-20261024', "hello('v2')", NODE, 'etny-nodenithy-testnet', { v2: TERMS });
   assert.equal(await runner.getResult(), 'ok');
-  assert.deepEqual(adds, [['addDORequestV2', 'image', 'code', 'v3::input', NODE, RESOURCES, v2TermsOf(TERMS)]]);
+  assert.deepEqual(adds, [['addDORequestV2', 'image', 'code', 'v4::input', NODE, RESOURCES, v2TermsOf(TERMS)]]);
   assert.deepEqual(approvals, [[POX, ESCROW_TOKENS]]);
   assert.equal(runner.v2Terms, null);
 
   await runner.run(RESOURCES, 'bbcas-e2e-js-20261024', "hello('legacy')", NODE, 'etny-nodenithy-testnet');
-  assert.deepEqual(adds[1], ['_addDORequest', 'image', 'code', 'v3::input', NODE, RESOURCES]);
+  assert.deepEqual(adds[1], ['_addDORequest', 'image', 'code', 'v4::input', NODE, RESOURCES]);
   assert.deepEqual(approvals[1], [POX, '3']);
 });
 
@@ -249,7 +264,7 @@ test('a run approves the escrow again before resubmitting after an operator faul
   assert.equal(await runner.getResult(), 'ok');
   assert.equal(v2.attempts, 2);
   assert.deepEqual(adds.map((add) => add[0]), ['addDORequestV2', 'addDORequestV2']);
-  assert.deepEqual(adds[1].slice(1), ['image', 'code', 'v3::input', NODE, RESOURCES, v2TermsOf(TERMS)]);
+  assert.deepEqual(adds[1].slice(1), ['image', 'code', 'v4::input', NODE, RESOURCES, v2TermsOf(TERMS)]);
   assert.deepEqual(approvals, [[POX, ESCROW_TOKENS], [POX, ESCROW_TOKENS]]);
   assert.equal(runner.v2Terms, null);
 
@@ -274,7 +289,7 @@ test('run() with invalid V2 terms fails before any chain call', async () => {
   assert.equal(runner.v2Terms, null);
 });
 
-test('runSession() with options.v2 posts the v3s request through addDORequestV2 and returns the session handle', async () => {
+test('runSession() with options.v2 posts the session request through addDORequestV2 and returns the session handle', async () => {
   const adds = [];
   const approvals = [];
   const runner = await stubbedRun(adds, approvals);
@@ -282,12 +297,12 @@ test('runSession() with options.v2 posts the v3s request through addDORequestV2 
   assert.equal(session.orderId, 2107);
   assert.equal(session.doReq, 4349);
   assert.equal(session.durationHours, 1);
-  assert.deepEqual(adds, [['addDORequestV2', 'image', 'code', 'v3s::input', NODE, RESOURCES, v2TermsOf(TERMS)]]);
+  assert.deepEqual(adds, [['addDORequestV2', 'image', 'code', 'v4s::input', NODE, RESOURCES, v2TermsOf(TERMS)]]);
   assert.deepEqual(approvals, [[POX, ESCROW_TOKENS]]);
   assert.equal(runner.v2Terms, null);
 
   const legacy = await runner.runSession(RESOURCES, 'bbcas-e2e-js-20261024', 'ecld.onInput = sessionHandler', NODE, 'etny-nodenithy-testnet');
   assert.equal(legacy.orderId, 2107);
-  assert.deepEqual(adds[1], ['_addDORequest', 'image', 'code', 'v3s::input', NODE, RESOURCES]);
+  assert.deepEqual(adds[1], ['_addDORequest', 'image', 'code', 'v4s::input', NODE, RESOURCES]);
   assert.deepEqual(approvals[1], [POX, '3']);
 });

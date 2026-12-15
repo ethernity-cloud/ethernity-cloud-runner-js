@@ -25,7 +25,9 @@ import { openResultKeyStore, resultKeyName } from './resultKeyStore.js';
 export { configureResultKeyStore, openResultKeyStore, resultKeyName } from './resultKeyStore.js';
 export { KeySetRefusedError } from './keySet.js';
 import { inputString, payloadString, readSuitePrefix } from './suitePrefix.js';
-import { resolveWalletContext } from './walletContext.js';
+import { proofKey, v6tCheck } from './proofTags.js';
+import { contractRunners, resolveWalletContext } from './walletContext.js';
+import poxSessionAbi from './contract/abi/poxSessionAbi.js';
 import EtnyContract from './contract/operation/etnyContract.js';
 import EcldContract from './contract/operation/ecldContract.js';
 import ImageRegistryContract from './contract/operation/imageRegistryContract.js';
@@ -982,6 +984,13 @@ class EthernityCloudRunner extends EventTarget {
     return { chainId: BigInt(chainId), pox, account };
   }
 
+  // The PoX's session functions and events (contract/abi/poxSessionAbi.js)
+  // at the protocol contract's address, with the wallet's signer.
+  async sessionContract() {
+    const { provider, signer } = contractRunners(this.walletContext);
+    return new ethers.Contract(await this.protocolContract.getContract().getAddress(), poxSessionAbi, signer || provider);
+  }
+
   // The name of the result key of the run's request in the result key store.
   resultKeyName() {
     return resultKeyName({ chainId: this.binding.chainId, pox: this.binding.pox, challengeDigest: this.challengeDigest });
@@ -1296,6 +1305,7 @@ class EthernityCloudRunner extends EventTarget {
         to: result.to,
         chainId: result.chainId,
         orderId: result.orderId,
+        result: result.result,
         taskCode: arr[1],
         taskCodeString: taskStatusName(arr[1]),
         checksum: arr[2],
@@ -1386,6 +1396,21 @@ class EthernityCloudRunner extends EventTarget {
       const wallet = generateWallet(secrets.challenge, transactionResult.enclaveChallenge);
       if (!wallet || wallet !== transactionResult.from) {
         return { success: false, operatorFault: true, message: 'Integrity check failed, signer wallet address is wrong.' };
+      }
+
+      // The result string of suite 2 (result-fields.json v6t): field 0 ends
+      // in t and the last field is the tag under the order's proof key, over
+      // the order's head with the transaction's target and signer and the
+      // body's SHA-256. A result that fails is refused as a failed signer
+      // check is.
+      const tagWhy = await v6tCheck(transactionResult.result, await proofKey(secrets.challenge), {
+        chainId: this.binding.chainId,
+        pox: transactionResult.to,
+        orderId: this.orderId,
+        taskWallet: transactionResult.from
+      });
+      if (tagWhy) {
+        return { success: false, operatorFault: true, message: `Integrity check failed, the result's ${tagWhy === 'form' ? 'form is not that of suite 2' : 'tag does not verify under this request\'s proof key'}.` };
       }
 
       if (!opensResultTxt(transactionResult.taskCode)) {

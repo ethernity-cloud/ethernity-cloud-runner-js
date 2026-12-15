@@ -1,39 +1,35 @@
 import { ethers } from 'ethers';
 import * as ipfsClient from './ipfs.js';
-import { decryptWithPrivateKey, sha256, verifyCertificateSignature } from './crypto.js';
-import { delay, waitForReceipt, withGasHeadroom } from './utils.js';
+import { delay, queryFilterChunked, waitForReceipt, withGasHeadroom } from './utils.js';
 import { KIND } from './suite2Envelope.js';
+import { sha256, utf8Bytes } from './suite2Crypto.js';
+import { proofKey } from './proofTags.js';
+import { openResultKeyStore } from './resultKeyStore.js';
+import {
+  INPUT_ROW_BYTES, INPUT_ROW_VERSION, NO_INPUT_ACK, closeRow, inputRow, outputDigest, outputSigner, readOutputRow, startCheck
+} from './sessionRows.js';
 
 /**
  * Interactive session handle -- created by runner.runSession() /
- * attachSession(). Wraps one running session order:
+ * attachSession(). Wraps one running session order of suite 2 on the PoX 2.0
+ * (pox-smart-contract-litvm spec/session-rows.json):
  *
  *   const session = await runner.runSession(resources, enclave, code);
- *   const seq = await session.sendInput('hello');   // input via storage + etny-si row
- *   const [msg] = await session.waitOutputs(1);     // verified etny-so row
- *   const final = await session.close();            // close row -> summary
+ *   const seq = await session.sendInput('hello');   // an input row of version 2
+ *   const answer = await session.awaitOutput(seq);  // the output row answering it
+ *   const final = await session.close();            // the close row -> summary
  *
- * Trust model, mirrored from the enclave side: inputs are transactions from
- * THIS wallet (the contract only accepts the data owner) carrying the
- * ciphertext digest; every output row's signature is verified against the
- * task wallet the trustedzone attests in the session's 'etny-sw' row, signed
- * with the key of the certificate the Image Registry holds for it (the
- * certificate the challenge was sealed with) -- BEFORE its payload is
- * fetched, digest-checked, decrypted and delivered; liveness derives from
- * chain state alone.
+ * The session's start (SessionStarted) names the task wallet; its
+ * attestation is the trustedzone's DER signature of the start's statement,
+ * verified against the trustedzone's certificate, followed by the start's
+ * tag under the order's proof key. No row and no result of a session whose
+ * start fails is used. Each output row (OutputRow) is used only once it is
+ * 111 bytes of version 2, its tag verifies at its position and the task
+ * wallet signed its output digest. Each input the runner writes is a row of
+ * version 2 (addInput) that names the sealed input's pointer and carries its
+ * tag.
  */
 
-export const SESSION_INPUT_KEY = 'etny-si';
-export const SESSION_OUTPUT_KEY = 'etny-so';
-export const SESSION_WALLET_KEY = 'etny-sw';
-export const SESSION_WIRE_VERSION = 'v1';
-// An output row whose payload no endpoint serves yet, or serves under its CID
-// with other bytes, is read again on later polls for this long before it is
-// given up: the node pins the payload in the background and the gateway may
-// lag the row.
-export const PAYLOAD_RETRY_MS = 600000;
-// _verifyOutputRow's answer for such a row.
-const PAYLOAD_PENDING = Symbol('payload pending');
 export const MAX_SESSION_MESSAGES = 256;
 // Mirror of the enclave's input-acceptance margin (M3): sending inside this
 // window would only earn a signed 'late' notice, so refuse client-side.
@@ -41,7 +37,7 @@ export const SEND_CUTOFF_SECONDS = 600;
 
 export class SessionError extends Error {}
 
-// The session status byte of a v5 result (field 11), the fixture's
+// The session status of a result (field 11), result-v5.json's
 // constants.sessionStatusCodes: 0f (15) is an order without a session or a
 // status outside this table.
 export const SESSION_STATUS_NAMES = {
@@ -56,13 +52,15 @@ export const SESSION_STATUS_NAMES = {
 };
 
 // Codes carried by 'error' output rows (msg.code): task codes for payload
-// failures (5 = no ___etny_on_input___ handler defined, 1 = handler raised)
-// and session notices 50-54 (malformed row, out-of-order seq, undecryptable
-// input, securelock build without session support, a replayed input the
-// successor trustedzone could not serve after a handover). 0 for ok/late rows.
+// failures (5 = no ___etny_on_input___ handler defined, 1 = handler raised,
+// 7 = an input that begins with a reserved prefix) and session notices 50-54
+// (malformed row, out-of-order seq, an input that does not open, securelock
+// build without session support, a replayed input the successor trustedzone
+// could not serve after a handover). 0 for ok/late rows.
 export const SESSION_ERROR_CODE_NAMES = {
   1: 'handler-error',
   5: 'handler-not-defined',
+  7: 'input-reserved-prefix',
   50: 'input-malformed',
   51: 'input-out-of-order',
   52: 'input-undecryptable',
@@ -74,16 +72,17 @@ export class EthernityCloudSession {
   constructor(runner, orderId) {
     this.runner = runner;
     this.orderId = Number(orderId);
-    this.rowsSeen = 0;
     this.outputs = [];
     this.closed = false;
-    // The task wallet the trustedzone attested in the session's 'etny-sw' row:
-    // the signer every output row is checked against. null until that row has
-    // been read and verified.
-    this.attestedWallet = null;
-    // Row index -> when its payload was first found not readable; the row is
-    // retried until PAYLOAD_RETRY_MS after that.
-    this.payloadWaits = {};
+    // The verified start: { taskWallet }, null until SessionStarted has been
+    // read and verified; startRefusal names the test a start failed.
+    this.start = null;
+    this.startRefusal = null;
+    this.startBlock = null;
+    // The position of the next output row to read, and the block to read
+    // OutputRow logs from.
+    this.nextPosition = 0;
+    this.outputFrom = null;
     // The owner's signature that lodges this session's inputs with the intake
     // before their rows (_lodgeInput): undefined until asked for, null when
     // the wallet refused to sign.
@@ -96,74 +95,68 @@ export class EthernityCloudSession {
     // Retried: the order was placed moments ago (runner.readOrder).
     const order = await runner.readOrder(session.orderId);
     session.doReq = Number(order[2]);
-    session.dpReq = Number(order[3]);
     const doreq = await contract._getDORequest(session.doReq);
     session.durationHours = Number(doreq[5]);
     session.startedAt = Date.now();
     session.deadline = session.startedAt + session.durationHours * 3600 * 1000;
+    session.sessions = await runner.sessionContract();
+    const secrets = await openResultKeyStore().get(runner.resultKeyName());
+    if (!secrets) {
+      throw new SessionError(`the challenge of order ${session.orderId}'s request is not in the result key store (${openResultKeyStore().location()})`);
+    }
+    session.proofKey = await proofKey(secrets.challenge);
     session.inputSeq = await session._countMyInputs();
     return session;
   }
 
-  _contract() {
-    return this.runner.protocolContract.getContract();
+  // The order the session's tags name, with the task wallet of its start.
+  _order(taskWallet) {
+    const { chainId, pox } = this.runner.binding;
+    return { chainId, pox, orderId: this.orderId, taskWallet };
   }
 
-  /** Resume seq from chain state so a reattached session continues exactly
-      where the previous process stopped. */
+  _provider() {
+    return this.runner.protocolContract.getProvider();
+  }
+
+  /** The session's verified start, { taskWallet }, or null: not started yet,
+      or a start that failed its test (startRefusal names it), of which no row
+      and no result is used. */
+  async _readStart() {
+    if (this.start || this.startRefusal) return this.start;
+    const state = await this.sessions.sessionOf(this.orderId);
+    if (state.taskWallet === ethers.ZeroAddress) return null;
+    this.startBlock = Number(state.startBlock);
+    const logs = await queryFilterChunked(this.sessions, this.sessions.filters.SessionStarted(this.orderId), this.startBlock, this.startBlock);
+    if (logs.length === 0) return null;
+    const { taskWallet, attestation } = logs[0].args;
+    const why = await startCheck({
+      attestation: ethers.getBytes(attestation),
+      keyPem: this.runner.enclavePublicKey,
+      key: this.proofKey,
+      order: this._order(taskWallet)
+    });
+    if (why) {
+      this.startRefusal = why;
+      this.runner.dispatchECEvent(`Session ${this.orderId}: the start fails its ${why} test; no row and no result of this session is used`, 1);
+      return null;
+    }
+    this.start = { taskWallet };
+    this.outputFrom = this.startBlock;
+    this.runner.dispatchECEvent(`Session: task wallet attested by the trustedzone: ${taskWallet}`);
+    return this.start;
+  }
+
+  /** The seq of the next input: the input rows of version 2 this order's
+      requester wrote since its start. */
   async _countMyInputs() {
-    let count;
-    try {
-      count = Number(await this._contract()._getMetadataCountForRequest(this.doReq));
-    } catch (e) {
-      return 0;
-    }
-    let seq = 0;
-    for (let i = 0; i < count; i++) {
-      let key; let value;
-      try {
-        [key, value] = await this._contract()._getMetadataValueForRequest(this.doReq, i);
-      } catch (e) { break; }
-      if (key !== SESSION_INPUT_KEY) continue;
-      const parts = String(value || '').split(':');
-      if (parts.length === 5 && parts[0] === SESSION_WIRE_VERSION &&
-          Number(parts[2]) === this.orderId && Number.isFinite(Number(parts[1]))) {
-        seq = Math.max(seq, Number(parts[1]) + 1);
-      }
-    }
-    return seq;
-  }
-
-  /** The task wallet the output rows are signed with: attested by the
-      trustedzone in the session's 'etny-sw' row, signed with the key of the
-      certificate the Image Registry holds for it. null until that row has
-      been read and verified. */
-  _taskWallet() {
-    return this.attestedWallet;
-  }
-
-  /** Verify an 'etny-sw' row, 'v1:<orderId>:<taskWallet>:<sigDerHex>', against
-      the trustedzone's certificate (the one the challenge was sealed with) and
-      keep its wallet. A row that does not verify is ignored: a node cannot
-      name the signer of this session's outputs. */
-  _acceptWalletAttestation(value) {
-    const parts = value.split(':');
-    if (parts.length !== 4 || parts[0] !== SESSION_WIRE_VERSION || Number(parts[1]) !== this.orderId) return false;
-    const [, , wallet, sig] = parts;
-    const message = `${SESSION_WALLET_KEY}|${this.orderId}|${wallet}`;
-    if (!verifyCertificateSignature(this.runner.enclavePublicKey, message, sig)) {
-      this.runner.dispatchECEvent(
-        `Session: the task wallet attestation of ${wallet} does not verify against the trustedzone's certificate -- IGNORING`, 1);
-      return false;
-    }
-    if (this.attestedWallet !== null && this.attestedWallet.toLowerCase() !== wallet.toLowerCase()) {
-      this.runner.dispatchECEvent(
-        `Session: a second task wallet attestation (${wallet}) differs from the first (${this.attestedWallet}) -- IGNORING`, 1);
-      return false;
-    }
-    this.attestedWallet = wallet;
-    this.runner.dispatchECEvent(`Session: task wallet attested by the trustedzone: ${wallet}`);
-    return true;
+    if (!await this._readStart()) return 0;
+    const head = await this._provider().getBlockNumber();
+    const logs = await queryFilterChunked(this.sessions, this.sessions.filters.InputRow(this.orderId), this.startBlock, head);
+    return logs.filter((log) => {
+      const row = ethers.getBytes(log.args.row);
+      return row.length === INPUT_ROW_BYTES && row[0] === INPUT_ROW_VERSION;
+    }).length;
   }
 
   /* ------------------------------------------------------------------ status */
@@ -176,7 +169,7 @@ export class EthernityCloudSession {
     if (this.closed) return false;
     let status;
     try {
-      status = Number((await this._contract()._getOrder(this.orderId))[4]);
+      status = Number((await this.runner.protocolContract.getContract()._getOrder(this.orderId))[4]);
     } catch (e) { return false; }
     return status === 1 && Date.now() < this.deadline;
   }
@@ -184,7 +177,7 @@ export class EthernityCloudSession {
   async getStatus() {
     let status = -1;
     try {
-      status = Number((await this._contract()._getOrder(this.orderId))[4]);
+      status = Number((await this.runner.protocolContract.getContract()._getOrder(this.orderId))[4]);
     } catch (e) { /* unreadable */ }
     const acked = this.outputs.filter((o) => o.ack >= 0).map((o) => o.ack);
     return {
@@ -231,9 +224,14 @@ export class EthernityCloudSession {
     throw new SessionError(`input ${this.inputSeq} was not lodged with the intake (${refused[cid]}); not committed, send it again`);
   }
 
-  /** Encrypt for the enclave, deliver the ciphertext through the configured
-      storage (the bootnode's intake by default), commit the etny-si row.
-      Returns the input seq. Refuses when the session cannot answer any more. */
+  /** Seal the input to the trustedzone's suite-2 key naming this order (kind
+      0x04), deliver it through the configured storage (the bootnode's intake
+      by default), and write its input row of version 2: the seq, the order,
+      the SHA-256 of the input, the pointer of its sealed object (one raw
+      block, kind 2, up to 260,432 bytes of input; a UnixFS tree, kind 3,
+      above) and the row's tag. Returns the input's seq, the position of its
+      row and the ack of the output that answers it. Refuses when the session
+      cannot answer any more, or has not started. */
   async sendInput(data) {
     if (this.closed) throw new SessionError('session is closed');
     if (this.inputSeq >= MAX_SESSION_MESSAGES) {
@@ -247,17 +245,29 @@ export class EthernityCloudSession {
     if (!await this.isRunning()) {
       throw new SessionError('session order is no longer processing');
     }
-    // The input sealed for the enclave, its CID and digest through the
-    // configured storage; _sealArtefact throws when the storage does not take
-    // it, before any transaction.
-    const { cid, digest } = await this.runner._sealArtefact(String(data), KIND.sessionInput, this.orderId);
+    const start = await this._readStart();
+    if (!start) {
+      throw new SessionError(this.startRefusal ? `the session's start fails its ${this.startRefusal} test` : 'the session has not started yet');
+    }
+    // The input sealed for the enclave and its CID through the configured
+    // storage; _sealArtefact throws when the storage does not take it, before
+    // any transaction.
+    const { cid } = await this.runner._sealArtefact(String(data), KIND.sessionInput, this.orderId);
+    const pointer = ipfsClient.cidPointer(cid);
+    const row = await inputRow({
+      seq: this.inputSeq,
+      checksum: await sha256(utf8Bytes(String(data))),
+      kind: pointer.kind,
+      digest: pointer.digest,
+      key: this.proofKey,
+      order: this._order(start.taskWallet)
+    });
     // The bytes reach the intake before the row that names them, under the
     // owner's signature; an input is complete only once its row is on chain,
     // so a client that stops before that leaves no row without bytes.
     const lodged = await this._lodgeInput(cid);
-    const value = `${SESSION_WIRE_VERSION}:${this.inputSeq}:${this.orderId}:${cid}:${digest}`;
-    const tx = await withGasHeadroom(this._contract()._addMetadataToRequest, [this.doReq, SESSION_INPUT_KEY, value]);
-    await waitForReceipt(this.runner.protocolContract.getProvider(), tx.hash);
+    const tx = await withGasHeadroom(this.sessions.addInput, [this.orderId, row]);
+    await waitForReceipt(this._provider(), tx.hash);
     if (!lodged) await ipfsClient.flushPending(this.doReq, [cid]);
     // An input the held cache carried is referenced on chain now.
     await ipfsClient.releaseHeld([cid]);
@@ -269,120 +279,53 @@ export class EthernityCloudSession {
 
   /* ------------------------------------------------------------------ output */
 
-  /** Read new rows: the 'etny-sw' row attests the task wallet, each 'etny-so'
-      row is verified against it, its payload fetched, digest-checked and
-      decrypted. Returns only the NEW verified messages (also appended to
-      this.outputs). An output row before any attestation is discarded: its
-      signer cannot be checked. A verified row whose payload is not readable
-      yet is kept, and the rows after it with it, for the next poll, up to
-      PAYLOAD_RETRY_MS. */
+  /** Read new output rows: once the start is verified, each OutputRow from
+      the next position on is read by its length, its version and its tag at
+      its position, and its output digest must be signed by the task wallet.
+      Returns only the NEW verified messages (also appended to this.outputs),
+      each { seq, ack, status, code, cid, data }: ack is -1 for a row that
+      answers no input, cid the CID of the row's stored object (null for a row
+      with none). A row that fails is not used. */
   async pollOutputs() {
-    let count;
+    let start;
+    let logs;
+    let head;
     try {
-      count = Number(await this._contract()._getMetadataCountForDPRequest(this.dpReq));
+      start = await this._readStart();
+      if (!start) return [];
+      head = await this._provider().getBlockNumber();
+      logs = await queryFilterChunked(this.sessions, this.sessions.filters.OutputRow(this.orderId), this.outputFrom, head);
     } catch (e) { return []; }
+    const order = this._order(start.taskWallet);
     const fresh = [];
-    while (this.rowsSeen < count) {
-      const i = this.rowsSeen;
-      let key; let value;
-      try {
-        [key, value] = await this._contract()._getMetadataValueForDPRequest(this.dpReq, i);
-      } catch (e) { break; }
-      if (key === SESSION_WALLET_KEY) {
-        this._acceptWalletAttestation(String(value || ''));
-        this.rowsSeen = i + 1;
+    for (const log of logs) {
+      const position = Number(log.args.position);
+      if (position < this.nextPosition) continue;
+      this.nextPosition = position + 1;
+      const row = ethers.getBytes(log.args.row);
+      const read = await readOutputRow({ row, position, key: this.proofKey, order });
+      if (read.why) {
+        this.runner.dispatchECEvent(`Session output ${position}: the row fails its ${read.why} test -- not used`, 2);
         continue;
       }
-      if (key !== SESSION_OUTPUT_KEY) {
-        this.rowsSeen = i + 1;
+      const signer = outputSigner(outputDigest({ ...order, position, row }), log.args.signature);
+      if (!signer || signer.toLowerCase() !== start.taskWallet.toLowerCase()) {
+        this.runner.dispatchECEvent(`Session output ${position}: not signed by the task wallet ${start.taskWallet} -- not used`, 2);
         continue;
       }
-      if (this.attestedWallet === null) {
-        this.rowsSeen = i + 1;
-        this.runner.dispatchECEvent(
-          `Session: output row ${i} precedes the task wallet attestation; its signer cannot be checked -- DISCARDING`, 1);
-        continue;
-      }
-      let msg = await this._verifyOutputRow(String(value || ''));
-      if (msg === PAYLOAD_PENDING) {
-        if (!(i in this.payloadWaits)) this.payloadWaits[i] = Date.now();
-        const waited = Date.now() - this.payloadWaits[i];
-        if (waited < PAYLOAD_RETRY_MS) break;
-        this.runner.dispatchECEvent(
-          `Session output row ${i}: payload not readable in ${Math.round(waited / 1000)} s -- DISCARDING`, 1);
-        msg = null;
-      }
-      this.rowsSeen = i + 1;
-      delete this.payloadWaits[i];
-      if (msg !== null) {
-        this.outputs.push(msg);
-        fresh.push(msg);
-      }
+      const msg = {
+        seq: position,
+        ack: read.ack === NO_INPUT_ACK ? -1 : Number(read.ack),
+        status: read.status,
+        code: read.code,
+        cid: read.digest.some((b) => b !== 0) ? ipfsClient.pointerCid(read.kind, read.digest) : null,
+        data: null
+      };
+      this.outputs.push(msg);
+      fresh.push(msg);
     }
+    this.outputFrom = head + 1;
     return fresh;
-  }
-
-  async _verifyOutputRow(value) {
-    const parts = value.split(':');
-    if (parts.length !== 9 || parts[0] !== SESSION_WIRE_VERSION) return null;
-    const seq = Number(parts[1]);
-    const rowOrder = Number(parts[2]);
-    const ack = Number(parts[3]);
-    const code = Number(parts[5]);
-    const [status, cid, shaHex, sig] = [parts[4], parts[6], parts[7].toLowerCase(), parts[8]];
-    if (!Number.isFinite(seq) || !Number.isFinite(code) || rowOrder !== this.orderId) return null;
-    const message = `etny-so|${this.orderId}|${seq}|${ack}|${status}|${code}|${cid}|${shaHex}`;
-    let signer;
-    try {
-      signer = ethers.verifyMessage(message, sig);
-    } catch (e) {
-      this.runner.dispatchECEvent(`Session output ${seq}: bad signature encoding`, 2);
-      return null;
-    }
-    const taskWallet = this._taskWallet();
-    if (taskWallet === null || signer.toLowerCase() !== taskWallet.toLowerCase()) {
-      this.runner.dispatchECEvent(
-        `Session output ${seq}: signature by ${signer}, expected the attested task wallet ` +
-        `${taskWallet} -- DISCARDING (operator forgery?)`, 2);
-      return null;
-    }
-    const msg = { seq, ack, status, code, data: null };
-    if (!cid) return msg; // signed notice row without payload (late)
-    // 'ok' rows carry the reply; 'error' rows carry an encrypted explanation
-    // of why the input was not processed -- fetch both.
-    let content;
-    try {
-      content = await this._fetchPayload(cid);
-    } catch (e) {
-      this.runner.dispatchECEvent(`Session output ${seq}: payload not readable yet (${e.message})`, 2);
-      return PAYLOAD_PENDING;
-    }
-    if (sha256(content) !== shaHex) {
-      this.runner.dispatchECEvent(`Session output ${seq}: payload not served under its CID yet; retrying`, 2);
-      return PAYLOAD_PENDING;
-    }
-    const decrypted = await this._decryptPayload(content);
-    if (!decrypted.success) {
-      this.runner.dispatchECEvent(`Session output ${seq}: could not decrypt -- DISCARDING`, 2);
-      return null;
-    }
-    msg.data = decrypted.data;
-    return msg;
-  }
-
-  /** The bytes an output row's CID names, in one round over the endpoints;
-      throws when none served them. */
-  async _fetchPayload(cid) {
-    return ipfsClient.getFromIPFS(cid, Date.now());
-  }
-
-  /** The payload decrypted with this wallet's key: { success, data }. */
-  _decryptPayload(content) {
-    return decryptWithPrivateKey(
-      content,
-      this.runner.tokenContract.getCurrentWallet(),
-      this.runner.walletContext ? this.runner.walletContext.privateKey : null
-    );
   }
 
   /** The verified output answering input `seq` (the row whose ack is `seq`;
@@ -432,13 +375,12 @@ export class EthernityCloudSession {
 
   /* ------------------------------------------------------------------- close */
 
-  /** Commit the close row; optionally wait for settlement and return the
-      final task result (the session summary). */
+  /** Write the close row (0x02 and the order); optionally wait for
+      settlement and return the final task result (the session summary). */
   async close(wait = true, timeoutMs = 900000) {
     if (!this.closed) {
-      const value = `${SESSION_WIRE_VERSION}:close:${this.orderId}`;
-      const tx = await withGasHeadroom(this._contract()._addMetadataToRequest, [this.doReq, SESSION_INPUT_KEY, value]);
-      await waitForReceipt(this.runner.protocolContract.getProvider(), tx.hash);
+      const tx = await withGasHeadroom(this.sessions.addInput, [this.orderId, closeRow(this.orderId)]);
+      await waitForReceipt(this._provider(), tx.hash);
       this.closed = true;
       this.runner.dispatchECEvent(`Session close requested for order ${this.orderId}`);
     }
@@ -446,13 +388,17 @@ export class EthernityCloudSession {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       try {
-        const status = Number((await this._contract()._getOrder(this.orderId))[4]);
+        const status = Number((await this.runner.protocolContract.getContract()._getOrder(this.orderId))[4]);
         if (status !== 1) break;
       } catch (e) { /* transient read failure */ }
       await this.pollOutputs();
       await delay(5000);
     }
     await this.pollOutputs();
+    if (this.startRefusal) {
+      this.runner.dispatchECEvent(`Session final result not used: the session's start fails its ${this.startRefusal} test`, 2);
+      return null;
+    }
     try {
       this.runner.orderId = this.orderId;
       const result = await this.runner.getResultFromOrder();
