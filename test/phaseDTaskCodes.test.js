@@ -1,18 +1,18 @@
 // Phase D task codes and the result string v5: the handover and termination
 // outcomes 41-43 are named, the replay notice 54 is named, and every example
-// result of the shared fixture (test/fixtures/result-v5.json, a copy of
-// pox-smart-contract-litvm/spec/result-v5.json) parses through
-// parseTransactionBytes to its version, task code, checksum and challenge.
+// result of pox-smart-contract-litvm spec/result-v5.json at RESULT_V5_COMMIT
+// (testing/litvmSpec.js) parses through parseTransactionBytes to its
+// version, task code, checksum and challenge.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { ethers } from 'ethers';
 import EthernityCloudRunner from '../runner.js';
 import { ECOrderTaskStatus, OPERATOR_FAULT_CODES, isOperatorFaultCode, taskStatusName } from '../enums.js';
 import { SESSION_ERROR_CODE_NAMES } from '../session.js';
 import contractBloxberg from '../contract/abi/etnyAbi.js';
+import { RESULT_V5_COMMIT, specOrSkip } from '../testing/litvmSpec.js';
 
-const fixture = JSON.parse(readFileSync(new URL('./fixtures/result-v5.json', import.meta.url), 'utf8'));
+const resultV5 = (t) => specOrSkip(t, 'result-v5.json', RESULT_V5_COMMIT);
 const ORDER_ID = 1234;
 const POX = '0x549A6E06BB2084100148D50F51CF77a3436C3Ae7';
 const wallet = ethers.Wallet.createRandom();
@@ -52,7 +52,9 @@ test('the replay notice 54 is named among the session error codes', () => {
   assert.equal(SESSION_ERROR_CODE_NAMES[54], 'session-replay-unavailable');
 });
 
-test('the fixture holds the seven v5 examples with fifteen fields each', () => {
+test('the fixture holds the seven v5 examples with fifteen fields each', (t) => {
+  const fixture = resultV5(t);
+  if (!fixture) return;
   assert.equal(fixture.version, 'v5');
   assert.equal(fixture.fieldCount, 15);
   const examples = Object.values(fixture.examples);
@@ -66,7 +68,9 @@ test('the fixture holds the seven v5 examples with fifteen fields each', () => {
   );
 });
 
-test('parseTransactionBytes reads every v5 example to its version, task code, checksum and challenge', async () => {
+test('parseTransactionBytes reads every v5 example to its version, task code, checksum and challenge', async (t) => {
+  const fixture = resultV5(t);
+  if (!fixture) return;
   const runner = new EthernityCloudRunner('LOCAL');
   runner.protocolAbi = contractBloxberg.abi;
   for (const example of Object.values(fixture.examples)) {
@@ -86,7 +90,9 @@ test('parseTransactionBytes reads every v5 example to its version, task code, ch
   }
 });
 
-test('a transferred and a forced-transfer result are reported by name', async () => {
+test('a transferred and a forced-transfer result are reported by name', async (t) => {
+  const fixture = resultV5(t);
+  if (!fixture) return;
   const runner = new EthernityCloudRunner('LOCAL');
   runner.protocolAbi = contractBloxberg.abi;
   const byCode = {};
