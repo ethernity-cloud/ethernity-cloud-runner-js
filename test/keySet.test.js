@@ -110,8 +110,9 @@ test('every case of key-set.json vectors.unsafe.runner: no session name, key sto
     const reads = [];
     const { registry } = standIns(ks, { securelock: { ...c.securelock, session: 'x' }, trustedzone: { ...c.trustedzone, session: 'y' } }, reads);
     const keyStore = async () => { throw new Error('the key store is read on the -unsafe road'); };
-    const { message, ...outcome } = await outcomeOf({ registry, keyStore, securelockHash: SECURELOCK_HASH, trustedzoneHash: TRUSTEDZONE_HASH, unsafe: true });
-    assert.deepEqual(outcome, c.expected, c.name);
+    const got = await outcomeOf({ registry, keyStore, securelockHash: SECURELOCK_HASH, trustedzoneHash: TRUSTEDZONE_HASH, unsafe: true });
+    delete got.message;
+    assert.deepEqual(got, c.expected, c.name);
     assert.deepEqual(reads.map((r) => r[0]), ['imageKeySet', 'trustedZoneImageKeySet'], c.name);
   }
 });
@@ -146,7 +147,7 @@ test('the key store is the PoX\'s approvalsAddress(), its registry() and that re
     [POX]: { abi: POX_APPROVALS_ABI, answers: { approvalsAddress: () => APPROVALS } },
     [APPROVALS]: { abi: APPROVALS_REGISTRY_ABI, answers: { registry: () => VALIDATOR_REGISTRY } },
     [VALIDATOR_REGISTRY]: { abi: VALIDATOR_REGISTRY_KEY_STORE_ABI, answers: { keyStore: () => KEY_STORE } },
-    [KEY_STORE]: { abi: KEY_STORE_ABI, answers: { identityKey: (name) => [7, `0x${'ab'.repeat(32)}`, 5] } }
+    [KEY_STORE]: { abi: KEY_STORE_ABI, answers: { identityKey: () => [7, `0x${'ab'.repeat(32)}`, 5] } }
   });
   const store = await resolveKeyStore(POX, provider);
   const [version, key] = await store.identityKey('s/keyset/2');

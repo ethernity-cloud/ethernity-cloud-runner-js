@@ -2,14 +2,13 @@
 // contract (sessionOf, the SessionStarted, OutputRow and InputRow logs,
 // addInput) and a provider (the block number, the receipts of addInput), for
 // order `orderId` started at block `startBlock` with `taskWallet` and
-// `attestation`. The order's request runs on chain 31337 at `pox`, and its
-// challenge is kept in a memory result key store under `challengeDigest`.
+// `attestation`.
 import { ethers } from 'ethers';
 import { EthernityCloudSession } from '../../session.js';
 import { MemoryResultKeyStore, configureResultKeyStore, resultKeyName } from '../../resultKeyStore.js';
 import { proofKey } from '../../proofTags.js';
 
-export const sessionChain = ({ orderId, pox, taskWallet, attestation, startBlock = 100 }) => {
+export const sessionChain = ({ orderId, taskWallet, attestation, startBlock = 100 }) => {
   const logs = { SessionStarted: [], OutputRow: [], InputRow: [] };
   const state = { block: startBlock, started: false, inputPosition: 0, outputPosition: 0 };
   const log = (name, args) => logs[name].push({ blockNumber: state.block, args });
