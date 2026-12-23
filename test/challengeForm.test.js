@@ -91,7 +91,7 @@ globalThis.fetch = async (url, init = {}) => {
 const { default: EthernityCloudRunner } = await import('../runner.js');
 const ipfs = await import('../ipfs.js');
 const { configureHeldCache } = await import('../heldCache.js');
-const { MemoryResultKeyStore, configureResultKeyStore, resultKeyName } = await import('../resultKeyStore.js');
+const { KeyRing, MemoryResultKeyStore, configureResultKeyStore } = await import('../resultKeyStore.js');
 const S2 = await import('../suite2Crypto.js');
 const { HEADER_BYTES, KIND, sealInfo } = await import('../suite2Envelope.js');
 const { readChallengeText } = await import('../challengeBlob.js');
@@ -145,7 +145,7 @@ const keys = new MemoryResultKeyStore();
 before(async () => {
   heldDirectory = await mkdtemp(join(tmpdir(), 'etny-held-'));
   configureHeldCache({ directory: heldDirectory });
-  configureResultKeyStore({ store: keys });
+  configureResultKeyStore({ store: keys, seal: 'none' });
 });
 
 after(async () => {
@@ -227,8 +227,8 @@ test('each attempt of a run stores its challenge as one line in the stored form 
       const blob = readChallengeText(await openLine(line, S2.hexToBytes(trustedzone.seed)));
       assert.equal(blob.fields, 2);
       assert.equal(blob.clientChallenge, runner.challengeHash);
-      const kept = await keys.get(resultKeyName({ chainId: CHAIN_ID, pox: POX, challengeDigest: await S2.sha256(carried[0].bytes) }));
-      assert.equal(kept.challenge, runner.challengeHash);
+      const kept = await new KeyRing({ store: keys, seal: 'none', account: ACCOUNT }).find(cid);
+      assert.equal(kept.clientChallenge, runner.challengeHash);
       assert.equal(S2.bytesToHex(S2.xwingKeyPair(kept.seed).publicKey), S2.bytesToHex(blob.resultKey));
       assert.deepEqual(readSuitePrefix(requests[attempt][1]), { suite: 2, session: false });
       assert.deepEqual(readSuitePrefix(requests[attempt][2]), { suite: 2, session: false });

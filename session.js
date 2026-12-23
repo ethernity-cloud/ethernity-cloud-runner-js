@@ -116,11 +116,11 @@ export class EthernityCloudSession {
     session.startedAt = Date.now();
     session.deadline = session.startedAt + session.durationHours * 3600 * 1000;
     session.sessions = contract;
-    const secrets = await openResultKeyStore().get(runner.resultKeyName(session.record));
+    const secrets = await runner.keysOf(session.record);
     if (!secrets) {
       throw new SessionError(`the challenge of order ${session.orderId}'s request is not in the result key store (${openResultKeyStore().location()})`);
     }
-    session.proofKey = await proofKey(secrets.challenge);
+    session.proofKey = await proofKey(secrets.clientChallenge);
     session.resultSeed = secrets.seed;
     session.inputSeq = await session._countMyInputs();
     return session;

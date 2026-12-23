@@ -16,7 +16,7 @@ import EthernityCloudRunner from '../runner.js';
 import { OLDER_CALLS_ABI } from '../contract/abi/olderCallsAbi.js';
 import * as ipfs from '../ipfs.js';
 import { configureHeldCache } from '../heldCache.js';
-import { MemoryResultKeyStore, configureResultKeyStore, resultKeyName } from '../resultKeyStore.js';
+import { KeyRing, MemoryResultKeyStore } from '../resultKeyStore.js';
 import { bytesToHex, hexToBytes } from '../suite2Crypto.js';
 import { KIND } from '../suite2Envelope.js';
 import { proofKey, resultTagMessage, tag } from '../proofTags.js';
@@ -24,18 +24,21 @@ import { proofKey, resultTagMessage, tag } from '../proofTags.js';
 const POX = '0x5fc8d32690cc91d4c39d9d3abcbd16989f875707';
 const ACCOUNT = '0xF79648481c486406F0872401bDCfdA2d6152a6E1';
 const DIGEST = new Uint8Array(32).fill(0x11);
+// The challenge CID whose digest is DIGEST.
+const CID = ipfs.pointerCid(2, DIGEST);
 
 let directory = '';
-const keys = new MemoryResultKeyStore();
+// The key ring the results are opened with: the keys of ACCOUNT, not sealed.
+const store = new MemoryResultKeyStore();
+const ring = new KeyRing({ store, seal: 'none', account: ACCOUNT, holdsKey: true, sign: async () => { throw new Error('no signature is asked'); } });
+const keep = (seed, clientChallenge) => ring.keep(CID, { seed, clientChallenge });
 
 before(async () => {
   directory = await mkdtemp(join(tmpdir(), 'etny-held-'));
   configureHeldCache({ directory });
-  configureResultKeyStore({ store: keys });
 });
 
 after(async () => {
-  configureResultKeyStore();
   await rm(directory, { recursive: true, force: true });
 });
 
@@ -126,7 +129,7 @@ const resultRunner = (stored, resultTxt, reads) => {
     chainId: 31337n,
     pox: POX,
     account: ACCOUNT,
-    challenge: { line: null, cid: null, digest: DIGEST },
+    challenge: { line: null, cid: CID, digest: DIGEST },
     resultDeadline: Date.now() - 1,
     poxContract: {
       deployment: { pox: POX, token: '0x0000000000000000000000000000000000000002' },
@@ -137,6 +140,7 @@ const resultRunner = (stored, resultTxt, reads) => {
     reads.push(cid);
     return resultTxt;
   };
+  runner.keyRing = async () => ring;
   return { getResultFromOrder: () => runner.getResultFromOrder(record) };
 };
 
@@ -144,8 +148,7 @@ test('the result of a suite-2 order opens with the result key of its request: re
   const rs = specOrSkip(t, 'result-seal.json');
   if (!rs) return;
   const cb = specOrSkip(t, 'challenge-blob.json');
-  const entry = { seed: hexToBytes(cb.vectors.resultKey.seed), challenge: cb.vectors.challenge };
-  await keys.put(resultKeyName({ chainId: 31337n, pox: POX, challengeDigest: DIGEST }), entry);
+  await keep(hexToBytes(cb.vectors.resultKey.seed), cb.vectors.challenge);
   const stored = await storedResult({ challenge: cb.vectors.challenge, enclaveChallenge: cb.vectors.enclaveChallenge, code: 0, field2: rs.vectors.hello.field2 });
 
   const reads = [];
@@ -162,14 +165,14 @@ test('the result of a suite-2 order opens with the result key of its request: re
   assert.equal(tampered.success, false);
   assert.equal(tampered.operatorFault, undefined);
   assert.match(tampered.message, /does not open \(aead\)/);
-  await keys.delete(resultKeyName({ chainId: 31337n, pox: POX, challengeDigest: DIGEST }));
+  await store.delete(CID);
 });
 
 test('a result whose tag or form fails is refused as a failed signer check is, and its file is not read', async (t) => {
   const rs = specOrSkip(t, 'result-seal.json');
   if (!rs) return;
   const cb = specOrSkip(t, 'challenge-blob.json');
-  await keys.put(resultKeyName({ chainId: 31337n, pox: POX, challengeDigest: DIGEST }), { seed: hexToBytes(cb.vectors.resultKey.seed), challenge: cb.vectors.challenge });
+  await keep(hexToBytes(cb.vectors.resultKey.seed), cb.vectors.challenge);
   const base = { challenge: cb.vectors.challenge, enclaveChallenge: cb.vectors.enclaveChallenge, code: 0, field2: rs.vectors.hello.field2 };
   const cases = [
     [await storedResult({ ...base, tagOf: (h) => `${h.slice(0, -1)}${h.endsWith('0') ? '1' : '0'}` }), /tag does not verify/],
@@ -184,13 +187,13 @@ test('a result whose tag or form fails is refused as a failed signer check is, a
     assert.match(got.message, message);
     assert.deepEqual(reads, []);
   }
-  await keys.delete(resultKeyName({ chainId: 31337n, pox: POX, challengeDigest: DIGEST }));
+  await store.delete(CID);
 });
 
 test('an order under code 32 is the request\'s defect: no result file is read and nothing is resubmitted', async (t) => {
   const cb = specOrSkip(t, 'challenge-blob.json');
   if (!cb) return;
-  await keys.put(resultKeyName({ chainId: 31337n, pox: POX, challengeDigest: DIGEST }), { seed: hexToBytes(cb.vectors.resultKey.seed), challenge: cb.vectors.challenge });
+  await keep(hexToBytes(cb.vectors.resultKey.seed), cb.vectors.challenge);
   const stored = await storedResult({ challenge: cb.vectors.challenge, enclaveChallenge: cb.vectors.enclaveChallenge, code: 32, field2: 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855' });
   const reads = [];
   const got = await resultRunner(stored, '', reads).getResultFromOrder();
@@ -198,7 +201,7 @@ test('an order under code 32 is the request\'s defect: no result file is read an
   assert.equal(got.operatorFault, undefined);
   assert.match(got.message, /CONFIG_ERROR \(32\)/);
   assert.deepEqual(reads, []);
-  await keys.delete(resultKeyName({ chainId: 31337n, pox: POX, challengeDigest: DIGEST }));
+  await store.delete(CID);
 });
 
 test('a request whose result key is not in the store reads no result', async (t) => {

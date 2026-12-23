@@ -14,7 +14,7 @@ import { Storage } from '../ipfs.js';
 import { KIND } from '../suite2Envelope.js';
 import { hexToBytes, readBe } from '../suite2Crypto.js';
 import { EthernityCloudSession } from '../session.js';
-import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
+import { configureResultKeyStore } from '../resultKeyStore.js';
 import { configureHeldCache } from '../heldCache.js';
 import { specOrSkip } from './helpers/litvmSpec.js';
 

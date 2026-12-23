@@ -19,9 +19,9 @@ import { bytesToHex, utf8Bytes } from './suite2Crypto.js';
 import { KIND, challengeLine, challengeLineRefs, sealEnvelope } from './suite2Envelope.js';
 import { challengeBlob } from './challengeBlob.js';
 import { newResultKey, openResult } from './resultSeal.js';
-import { openResultKeyStore, resultKeyName } from './resultKeyStore.js';
+import { KeyRing, mayLose, openResultKeyStore, resultKeySeal } from './resultKeyStore.js';
 
-export { configureResultKeyStore, openResultKeyStore, resultKeyName } from './resultKeyStore.js';
+export { configureResultKeyStore, openResultKeyStore } from './resultKeyStore.js';
 export { KeySetRefusedError } from './keySet.js';
 import { inputString, payloadString, readSuitePrefix } from './suitePrefix.js';
 import { proofKey, v6tCheck } from './proofTags.js';
@@ -963,18 +963,48 @@ class EthernityCloudRunner extends EventTarget {
     return this.pox.getContract();
   }
 
-  // The name of the result key of `record`'s request in the result key store.
-  // eslint-disable-next-line class-methods-use-this
-  resultKeyName(record) {
-    return resultKeyName({ chainId: record.chainId, pox: record.pox, challengeDigest: record.challenge.digest });
+  // The key ring of the runner's wallet in the key store of the process
+  // (resultKeyStore.KeyRing): one ring a store and an account, which holds
+  // the wallet's signature in memory once it gave it.
+  async keyRing() {
+    const signer = this.pox.getSigner();
+    const account = (await signer.getAddress()).toLowerCase();
+    const store = openResultKeyStore();
+    const seal = resultKeySeal();
+    this.rings = this.rings || new Map();
+    const key = `${account}|${seal}`;
+    let ring = this.rings.get(key);
+    if (!ring || ring.store !== store) {
+      ring = new KeyRing({
+        store, seal, account, holdsKey: Boolean(signer.signingKey),
+        sign: (text) => signer.signMessage(text),
+        told: (text) => this.dispatchECEvent(text, ECLog.WARNING)
+      });
+      this.rings.set(key, ring);
+    }
+    return ring;
+  }
+
+  // The keys of `record`'s request: those the request holds in memory, else
+  // those the key ring finds by its challenge CID; null where none is kept.
+  async keysOf(record) {
+    if (record.clientChallenge && record.seed) return { clientChallenge: record.clientChallenge, seed: record.seed };
+    return (await this.keyRing()).find(record.challenge.cid);
+  }
+
+  // The not-sealed text of the entry of the request whose challenge CID is
+  // `challengeCid`, for a copy the customer keeps where it chooses.
+  async exportResultKey(challengeCid) {
+    return (await this.keyRing()).export(challengeCid);
   }
 
   // The image string of a suite-2 request, v3:<image>:<trustedzone>:<compose>:
   // <challenge CID>: with field 5 empty (challenge-blob.json). The challenge
   // is the blob of the record's client challenge and a new result key, sealed
   // to the trustedzone's suite-2 key as one line (kind 0x01); the result key
-  // and the challenge are kept in the result key store under the line's
-  // digest before the line is stored, and field 4 is the line's raw CIDv1.
+  // and the challenge are kept by the key ring under the line's CID before
+  // the line is stored, and field 4 is the line's raw CIDv1. Where the store
+  // can lose its keys the customer is told so first.
   async getV3ImageMetadata(record) {
     await this.requestBinding(record);
     const resultKey = newResultKey();
@@ -990,7 +1020,9 @@ class EthernityCloudRunner extends EventTarget {
     const { cid, digest } = await challengeLineRefs(line);
     record.seed = resultKey.seed;
     record.challenge = { line, cid, digest };
-    await openResultKeyStore().put(this.resultKeyName(record), { seed: resultKey.seed, challenge: record.clientChallenge });
+    const ring = await this.keyRing();
+    if (ring.store.losesKeys && ring.store.losesKeys()) this.dispatchECEvent(mayLose(ring.store.location()), ECLog.WARNING);
+    await ring.keep(cid, { clientChallenge: record.clientChallenge, seed: resultKey.seed });
     const stored = await record.storage.uploadToIPFS(line);
     if (stored !== cid) throw new Error(`the storage named the challenge line ${stored}, not ${cid}`);
     this.dispatchECEvent(`Sealed challenge: ${cid}`);
@@ -1360,7 +1392,8 @@ class EthernityCloudRunner extends EventTarget {
 
       // The request's challenge and result key, kept in the result key store
       // under the request's challenge line.
-      const secrets = await openResultKeyStore().get(this.resultKeyName(record));
+      const keys = await this.keysOf(record);
+      const secrets = keys && { challenge: keys.clientChallenge, seed: keys.seed };
       if (!secrets) {
         return { success: false, message: `The result key of this request is not in the result key store (${openResultKeyStore().location()}): the result cannot be read.` };
       }

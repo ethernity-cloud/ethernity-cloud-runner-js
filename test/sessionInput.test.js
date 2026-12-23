@@ -18,7 +18,7 @@ import { sessionChain } from './helpers/sessionChain.js';
 import EthernityCloudRunner from '../runner.js';
 import * as ipfs from '../ipfs.js';
 import { configureHeldCache } from '../heldCache.js';
-import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
+import { configureResultKeyStore } from '../resultKeyStore.js';
 import { bytesToHex, hexToBytes, readBe, sha256, utf8Bytes } from '../suite2Crypto.js';
 import { EthernityCloudSession } from '../session.js';
 import { inputTagMessage, proofKey, tagVerifies } from '../proofTags.js';
@@ -59,8 +59,6 @@ const inputSession = async (t) => {
   const keyPem = specOrSkip(t, 'capability-record.json').trustedzoneKey.publicKeyPem;
   const chain = sessionChain({ orderId: sr.orderId, pox: sr.pox, taskWallet: sr.session.taskWallet, attestation: sr.suite2Session.start.attestation });
   chain.start();
-  const store = new MemoryResultKeyStore();
-  configureResultKeyStore({ store });
   const runner = new EthernityCloudRunner('LOCAL');
   runner.dispatchECEvent = () => {};
   const record = {
@@ -72,9 +70,10 @@ const inputSession = async (t) => {
     orderId: sr.orderId,
     challenge: { line: null, cid: null, digest: new Uint8Array(32).fill(5) },
     trustedZone: { name: null, imageHash: null, certificate: keyPem, keySet: { publicKey: hexToBytes(ks.vectors.images.trustedzone.publicKey), keyVersion: 1 } },
-    poxContract: { getProvider: () => chain.provider, getContract: () => ({ _getOrder: async () => ['0x', '0x', 1n, 1n, 1n] }) }
+    poxContract: { getProvider: () => chain.provider, getContract: () => ({ _getOrder: async () => ['0x', '0x', 1n, 1n, 1n] }) },
+    clientChallenge: sr.suite2Session.challenge,
+    seed: new Uint8Array(32)
   };
-  await store.put(runner.resultKeyName(record), { seed: new Uint8Array(32), challenge: sr.suite2Session.challenge });
   const attach = async () => {
     const session = new EthernityCloudSession(runner, record);
     session.sessions = chain.contract;

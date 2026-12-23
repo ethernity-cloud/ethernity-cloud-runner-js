@@ -5,7 +5,8 @@
 // `attestation`.
 import { ethers } from 'ethers';
 import { EthernityCloudSession } from '../../session.js';
-import { MemoryResultKeyStore, configureResultKeyStore, resultKeyName } from '../../resultKeyStore.js';
+import { KeyRing, MemoryResultKeyStore } from '../../resultKeyStore.js';
+import { pointerCid } from '../../ipfs.js';
 import { proofKey } from '../../proofTags.js';
 
 export const sessionChain = ({ orderId, taskWallet, attestation, startBlock = 100 }) => {
@@ -57,15 +58,17 @@ export const sessionChain = ({ orderId, taskWallet, attestation, startBlock = 10
 // processing for an hour, and an object is served as `chain.objects` holds
 // it.
 export const sessionOn = async (chain, { orderId, pox, keyPem, challenge, seed = new Uint8Array(32), challengeDigest = new Uint8Array(32).fill(9) }) => {
-  const store = new MemoryResultKeyStore();
-  configureResultKeyStore({ store });
   const binding = { chainId: 31337n, pox, account: '0xF79648481c486406F0872401bDCfdA2d6152a6E1' };
-  await store.put(resultKeyName({ ...binding, challengeDigest }), { seed, challenge });
+  // The request's keys, kept not sealed under its challenge CID and found
+  // through the ring by that CID.
+  const cid = pointerCid(2, challengeDigest);
+  const ring = new KeyRing({ store: new MemoryResultKeyStore(), seal: 'none', account: binding.account, holdsKey: true, sign: async () => { throw new Error('no signature is asked'); } });
+  await ring.keep(cid, { clientChallenge: challenge, seed });
   const events = [];
   const record = {
     ...binding,
     orderId,
-    challenge: { line: null, cid: null, digest: challengeDigest },
+    challenge: { line: null, cid, digest: challengeDigest },
     secureLock: { name: null, imageHash: null, compose: null },
     trustedZone: { name: null, imageHash: null, keySet: null, certificate: keyPem },
     storage: null,
@@ -76,7 +79,7 @@ export const sessionOn = async (chain, { orderId, pox, keyPem, challenge, seed =
   };
   const runner = {
     dispatchECEvent: (message) => events.push(message),
-    resultKeyName: (r) => resultKeyName({ chainId: r.chainId, pox: r.pox, challengeDigest: r.challenge.digest })
+    keysOf: (r) => ring.find(r.challenge.cid)
   };
   const session = new EthernityCloudSession(runner, record);
   session.sessions = chain.contract;
@@ -86,6 +89,5 @@ export const sessionOn = async (chain, { orderId, pox, keyPem, challenge, seed =
   session.deadline = Date.now() + 3600 * 1000;
   session.doReq = 1;
   session.inputSeq = await session._countMyInputs();
-  configureResultKeyStore();
   return { session, runner, events };
 };
