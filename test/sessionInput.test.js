@@ -37,8 +37,12 @@ before(async () => {
     delivered[cid] = Uint8Array.from(init.body);
     return new Response('{}', { status: 200 });
   };
-  ipfs.initializeIntake('bloxberg_testnet', INTAKE);
 });
+
+// The storage of the sessions under test: the intake, its deliveries
+// recorded in `delivered`.
+const storage = new ipfs.Storage();
+storage.initializeIntake('bloxberg_testnet', INTAKE);
 
 after(async () => {
   globalThis.fetch = networkFetch;
@@ -59,14 +63,20 @@ const inputSession = async (t) => {
   configureResultKeyStore({ store });
   const runner = new EthernityCloudRunner('LOCAL');
   runner.dispatchECEvent = () => {};
-  runner.enclavePublicKey = keyPem;
-  runner.enclaveKeySet = { publicKey: hexToBytes(ks.vectors.images.trustedzone.publicKey), keyVersion: 1 };
-  runner.binding = { chainId: 31337n, pox: sr.pox, account: '0xF79648481c486406F0872401bDCfdA2d6152a6E1' };
-  runner.challengeDigest = new Uint8Array(32).fill(5);
-  runner.protocolContract = { getProvider: () => chain.provider, getContract: () => ({ _getOrder: async () => ['0x', '0x', 1n, 1n, 1n] }) };
-  await store.put(runner.resultKeyName(), { seed: new Uint8Array(32), challenge: sr.suite2Session.challenge });
+  const record = {
+    ...runner.newRecord({ session: true }),
+    storage,
+    chainId: 31337n,
+    pox: sr.pox,
+    account: '0xF79648481c486406F0872401bDCfdA2d6152a6E1',
+    orderId: sr.orderId,
+    challenge: { line: null, cid: null, digest: new Uint8Array(32).fill(5) },
+    trustedZone: { name: null, imageHash: null, certificate: keyPem, keySet: { publicKey: hexToBytes(ks.vectors.images.trustedzone.publicKey), keyVersion: 1 } },
+    poxContract: { getProvider: () => chain.provider, getContract: () => ({ _getOrder: async () => ['0x', '0x', 1n, 1n, 1n] }) }
+  };
+  await store.put(runner.resultKeyName(record), { seed: new Uint8Array(32), challenge: sr.suite2Session.challenge });
   const attach = async () => {
-    const session = new EthernityCloudSession(runner, sr.orderId);
+    const session = new EthernityCloudSession(runner, record);
     session.sessions = chain.contract;
     session.proofKey = await proofKey(sr.suite2Session.challenge);
     session.deadline = Date.now() + 3600 * 1000;

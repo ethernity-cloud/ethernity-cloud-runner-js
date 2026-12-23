@@ -62,18 +62,23 @@ export const sessionOn = async (chain, { orderId, pox, keyPem, challenge, seed =
   const binding = { chainId: 31337n, pox, account: '0xF79648481c486406F0872401bDCfdA2d6152a6E1' };
   await store.put(resultKeyName({ ...binding, challengeDigest }), { seed, challenge });
   const events = [];
-  const runner = {
-    binding,
-    challengeDigest,
-    enclavePublicKey: keyPem,
-    dispatchECEvent: (message) => events.push(message),
-    resultKeyName: () => resultKeyName({ ...binding, challengeDigest }),
-    protocolContract: {
+  const record = {
+    ...binding,
+    orderId,
+    challenge: { line: null, cid: null, digest: challengeDigest },
+    secureLock: { name: null, imageHash: null, compose: null },
+    trustedZone: { name: null, imageHash: null, keySet: null, certificate: keyPem },
+    storage: null,
+    poxContract: {
       getProvider: () => chain.provider,
       getContract: () => ({ _getOrder: async () => [binding.account, '0x', 1n, 1n, 1n] })
     }
   };
-  const session = new EthernityCloudSession(runner, orderId);
+  const runner = {
+    dispatchECEvent: (message) => events.push(message),
+    resultKeyName: (r) => resultKeyName({ chainId: r.chainId, pox: r.pox, challengeDigest: r.challenge.digest })
+  };
+  const session = new EthernityCloudSession(runner, record);
   session.sessions = chain.contract;
   session.proofKey = await proofKey(challenge);
   session.resultSeed = seed;

@@ -322,36 +322,17 @@ class EthernityCloudRunner extends EventTarget {
     this.initializeContracts();
   }
 
+  // What the runner holds of its last run: its status, progress, log, error,
+  // result and task code, the name of its securelock (under which
+  // _applyEnvelope keeps the enclave's wallet for the esr* calls) and, in
+  // LOCAL mode, the input runLocal posts; and the storage its requests' files
+  // go to. Every value a request is sealed for and followed by lives in the
+  // record of that request (newRecord).
   resetState() {
-    this.nodeAddress = '';
-    this.requestedNodeAddress = '';
-    this.challengeHash = '';
-    this.challengeIPFSHash = '';
-    this.challengeDigest = null;
-    this.binding = null;
-    this.orderId = -1;
-    this.order = null;
-    this.ordersOffset = -1;
-    this.doHash = null;
-    this.doRequest = -1;
-    this.scriptHash = '';
-    this.fileSetHash = '';
     this.inputData = null;
     this.resultTaskCode = null;
     this.resultTaskCodeName = null;
-    this.taskHasBeenPickedForApproval = false;
-    this.getResultFromOrderRepeats = 1;
-    this.orderDeadline = undefined;
-    this.resultDeadline = undefined;
     this.secureLockEnclave = null;
-    this.runTrustedZoneImage = null;
-    this.resources = null;
-    this.enclaveImageIPFSHash = '';
-    this.enclavePublicKey = '';
-    this.enclaveDockerComposeIPFSHash = '';
-    this.trustedZoneImageIPFSHash = '';
-    this.enclaveKeySet = null;
-    this.imageRegistryContract = null;
     this.status = ECStatus.DEFAULT;
     this.progress = ECEvent.INIT;
     this.lastError = null;
@@ -359,7 +340,45 @@ class EthernityCloudRunner extends EventTarget {
     this.result = null;
     this.logLevel = ECLog.INFO;
     this.running = false;
-    this.v2Terms = null;
+    this.storage = null;
+  }
+
+  // The record of one request: an attempt of run() or a session's
+  // submission, empty at its start. The gate fills the PoX's contracts, the
+  // images and their key sets; the request fills its binding (chain id, PoX,
+  // account), its secrets, its challenge, its files, its add and its order.
+  // `base` gives what the caller asked for: the resources and terms, the
+  // securelock's and the trustedzone's names, the node asked for, the input,
+  // whether it is a session's.
+  newRecord({ resources = null, terms = null, secureLock = null, trustedZone = null, node = '', inputData = null, session = false } = {}) {
+    return {
+      storage: this.storage,
+      poxContract: this.pox || null,
+      resources,
+      terms,
+      session,
+      inputData,
+      chainId: null,
+      pox: null,
+      account: null,
+      contracts: null,
+      requestedNode: node,
+      node,
+      secureLock: { name: secureLock, imageHash: null, compose: null },
+      trustedZone: { name: trustedZone, imageHash: null, keySet: null, certificate: null },
+      clientChallenge: null,
+      seed: null,
+      challenge: null,
+      codeCid: null,
+      inputCid: null,
+      addHash: null,
+      countBefore: null,
+      doRequestId: null,
+      orderId: null,
+      order: null,
+      orderDeadline: null,
+      resultDeadline: null
+    };
   }
 
   logAppend(message, logLevel = ECLog.INFO) {
@@ -386,30 +405,24 @@ class EthernityCloudRunner extends EventTarget {
   // the token, the wallet and the provider's message
   // (tokenBalance.readTokenBalance), is thrown as it is: a wallet whose
   // balance cannot be read is never reported as empty.
-  async checkWalletBalance() {
+  async checkWalletBalance(record) {
     this.dispatchECEvent('Checking wallet balance....');
     const wallet = await this.tokenContract.getSigner().getAddress();
     const balance = await retryRead(() => this.tokenContract.getBalance(wallet), {
       onError: (error, attempt) =>
         this.dispatchECEvent(`Wallet balance read failed (try ${attempt} of ${READ_ATTEMPTS}), retrying: ${error.message}`, ECLog.WARNING)
     });
-    if (this.v2Terms) {
+    if (record.terms) {
       // A V2 request's escrow is a wei figure, compared in wei.
-      if (ethers.parseEther(String(balance)) < this.v2Terms.escrowWei) {
-        throw new Error(`Insufficient wallet balance (${balance} tokens for an escrow of ${ethers.formatEther(this.v2Terms.escrowWei)})`);
+      if (ethers.parseEther(String(balance)) < record.terms.escrowWei) {
+        throw new Error(`Insufficient wallet balance (${balance} tokens for an escrow of ${ethers.formatEther(record.terms.escrowWei)})`);
       }
       return;
     }
-    const escrow = requestEscrow(this.resources);
+    const escrow = requestEscrow(record.resources);
     if (parseInt(balance, 10) < escrow) {
       throw new Error(`Insufficient wallet balance (${balance}/${escrow})`);
     }
-  }
-
-  // The request terms of this run: the V2 terms of options.v2 (v2TermsOf),
-  // or null for a legacy request.
-  selectRequestTerms(v2) {
-    this.v2Terms = v2TermsOf(v2);
   }
 
   // The out-of-service message of this run's protocol contract, or null. A
@@ -484,51 +497,44 @@ class EthernityCloudRunner extends EventTarget {
       throw new Error('Invalid node operator address');
     }
     // The node the caller asked for, '' for any: every DO request of this
-    // run, a resubmission included, is pinned to it. nodeAddress is the node
-    // of the current order, set from the order once it is approved.
-    this.requestedNodeAddress = node;
-    this.nodeAddress = node;
+    // run, a resubmission included, is pinned to it.
+    return node;
   }
 
-  async initializeImageRegistry(secureLockEnclave) {
+  async initializeImageRegistry(record) {
     this.dispatchECEvent('Checking image registry...');
-    this.secureLockEnclave = secureLockEnclave;
-    // Resolve the Image Registry address from the network descriptor so the
-    // ECLD-family networks (Amoy/IoTeX/Sepolia/LitVM) hit their own registry
-    // rather than falling through the legacy 2-network switch. Bloxberg keeps
-    // the same address for pynithy/nodenithy, so PYNITHY is a safe default.
     const registryAddress =
       (this.networkConfig && this.networkConfig.imageRegistry &&
         this.networkConfig.imageRegistry.PYNITHY) || undefined;
-    this.imageRegistryContract = new ImageRegistryContract(
+    const imageRegistry = new ImageRegistryContract(
       this.networkAddress,
-      this.resolveTrustedZoneImage(),
+      record.trustedZone.name,
       this.walletContext,
       registryAddress
     );
-    await this.getEnclaveDetails();
-    await this.readEnclaveKeySet();
+    await this.getEnclaveDetails(record, imageRegistry);
+    await this.readEnclaveKeySet(record, imageRegistry);
   }
 
   // The gate of a request (keySet.readKeySets): the suite-2 key sets of the
   // securelock image and of the trustedzone image, read in the Image
   // Registry and, on a network that is not -unsafe, held to the validators'
-  // records in the key store the PoX's approvals contract names. Sets
-  // enclaveKeySet, { publicKey, keyVersion } of the trustedzone, which every
-  // seal of the run is made to; throws keySet.KeySetRefusedError, naming each
-  // refused image and why, before anything is sealed or sent.
-  async readEnclaveKeySet() {
+  // records in the key store the PoX's approvals contract names. Records the
+  // trustedzone's { publicKey, keyVersion }, which every seal of the request
+  // is made to; throws keySet.KeySetRefusedError, naming each refused image
+  // and why, before anything is sealed or sent.
+  async readEnclaveKeySet(record, imageRegistry) {
     this.dispatchECEvent('Checking the suite-2 key sets of the images...');
-    const provider = this.imageRegistryContract.getProvider();
-    const registry = new ethers.Contract(await this.imageRegistryContract.getContract().getAddress(), REGISTRY_KEY_SET_ABI, provider);
-    this.enclaveKeySet = await readKeySets({
+    const provider = imageRegistry.getProvider();
+    const registry = new ethers.Contract(await imageRegistry.getContract().getAddress(), REGISTRY_KEY_SET_ABI, provider);
+    record.trustedZone.keySet = await readKeySets({
       registry,
       keyStore: () => resolveKeyStore(this.pox.requireDeployment().pox, provider),
-      securelockHash: this.enclaveImageIPFSHash,
-      trustedzoneHash: this.trustedZoneImageIPFSHash,
+      securelockHash: record.secureLock.imageHash,
+      trustedzoneHash: record.trustedZone.imageHash,
       unsafe: this.isUnsafe()
     });
-    this.dispatchECEvent(`Suite-2 key sets accepted; sealing to the trustedzone's key version ${this.enclaveKeySet.keyVersion}`);
+    this.dispatchECEvent(`Suite-2 key sets accepted; sealing to the trustedzone's key version ${record.trustedZone.keySet.keyVersion}`);
   }
 
   async initializeWeb3Connection() {
@@ -538,19 +544,14 @@ class EthernityCloudRunner extends EventTarget {
     }
   }
 
-  async checkAllowance() {
+  async checkAllowance(record) {
     // The PoX pulls the DO request's escrow from the wallet with
     // transferFrom, so the wallet's allowance for it on the token is raised
     // to the escrow first when it is below it.
     this.dispatchECEvent('Checking allowance on the current wallet...');
-    // The escrow is the exact amount the PoX pulls: a V2 request's escrowWei
-    // at addDORequestV2, a legacy request's taskPrice x validators x duration
-    // tokens at _addDORequest (requestEscrow). The step is the same code on
-    // every network that takes it (tokenAllowance.checkAndSetAllowance),
-    // reporting through the events.
-    const escrow = this.v2Terms ? ethers.formatEther(this.v2Terms.escrowWei) : String(requestEscrow(this.resources));
+    const escrow = record.terms ? ethers.formatEther(record.terms.escrowWei) : String(requestEscrow(record.resources));
     const covered = await this.tokenContract.checkAndSetAllowance(
-      this.networkConfig.protocolAddress,
+      this.pox.requireDeployment().pox,
       escrow,
       (message) => this.dispatchECEvent(message)
     );
@@ -560,48 +561,45 @@ class EthernityCloudRunner extends EventTarget {
     this.dispatchECEvent('Allowance check completed.');
   }
 
-  async processTask(code) {
-    // Failures caused by the submitted code are final results and are never
-    // retried. Failures attributable to the node operator (order timeout,
-    // unusable operator output, an OPERATOR_FAULT_CODES task code) are retried
-    // by submitting a NEW DO request: the contract flips a DO request to
-    // BOOKED at first order placement with no reset path, so the request
-    // itself cannot be reused; the failed order's escrow is refunded by the
-    // validator.
+  // The run of a task: an attempt after another while the one before failed
+  // on the node operator's side (order timeout, unusable operator output, an
+  // OPERATOR_FAULT_CODES task code), up to the run's maxRetries; failures
+  // caused by the submitted code are final. Each attempt is a new request
+  // with a record of its own (newRecord of `base`), empty at its start: the
+  // gate is read again for it, and nothing of an attempt before is there to
+  // be used.
+  async processTask(code, base) {
     const maxRetries = Number.isInteger(this.maxTaskRetries) ? this.maxTaskRetries : 2;
     const retryDelayMs = Number.isInteger(this.taskRetryDelayMs) ? this.taskRetryDelayMs : 30000;
     for (let attempt = 0; ; attempt++) {
       try {
-        return await this.processTaskAttempt(code);
+        return await this.processTaskAttempt(this.newRecord(base), code);
       } catch (e) {
         if (!e.operatorFault || attempt >= maxRetries) throw e;
         this.dispatchECEvent(
           `Operator-side failure: ${e.message}. Resubmitting as a new request (retry ${attempt + 1}/${maxRetries})...`,
           ECLog.WARNING
         );
-        await this.cleanup();
-        // The PoX pulled the failed request's escrow, the whole allowance
-        // checkAllowance set, so the resubmission raises it to the escrow
-        // again.
-        await this.checkAllowance();
         await delay(retryDelayMs);
       }
     }
   }
 
-  async processTaskAttempt(code) {
-    this.nodeAddress = this.requestedNodeAddress;
-    this.challengeHash = generateClientChallenge();
-    const imageMetadata = await this.getV3ImageMetadata(this.challengeHash);
-    const codeMetadata = await this.getV3CodeMetadata(code);
-    const inputMetadata = await this.getV3InputMedata();
-    await this.createDORequest(imageMetadata, codeMetadata, inputMetadata);
-    await this.findOrder();
-    if (!this.requestedNodeAddress) {
-      await this.approveOrder();
+  // One attempt of a task, its request recorded in `record`.
+  async processTaskAttempt(record, code) {
+    await this.initializeImageRegistry(record);
+    await this.checkAllowance(record);
+    record.clientChallenge = generateClientChallenge();
+    const imageMetadata = await this.getV3ImageMetadata(record);
+    const codeMetadata = await this.getV3CodeMetadata(record, code);
+    const inputMetadata = await this.getV3InputMedata(record);
+    await this.createDORequest(record, imageMetadata, codeMetadata, inputMetadata);
+    await this.findOrder(record);
+    if (!record.requestedNode) {
+      await this.approveOrder(record);
     }
-    await this.waitforTaskToBeProcessed();
-    await this.getOrderResult();
+    await this.waitforTaskToBeProcessed(record);
+    await this.getOrderResult(record);
     return this.result != null;
   }
 
@@ -650,8 +648,7 @@ class EthernityCloudRunner extends EventTarget {
   // network's (the entry's pynithy trustedzone). An -unsafe trustedzone runs
   // without a CAS, and runs only on an -unsafe network, which runs no other.
   selectTrustedZone(trustedZoneEnclave) {
-    this.runTrustedZoneImage = trustedZoneEnclave || null;
-    const name = this.resolveTrustedZoneImage();
+    const name = this.resolveTrustedZoneImage(trustedZoneEnclave);
     const unsafeZone = name.endsWith(UNSAFE_TRUSTEDZONE_SUFFIX);
     if (unsafeZone && !this.isUnsafe()) {
       const key = this.entry.networkKey;
@@ -665,25 +662,31 @@ class EthernityCloudRunner extends EventTarget {
         `${this.entry.name} runs only -unsafe trustedzones, and ${name} is provisioned by a CAS: ` +
         `run it on setNetwork('${this.entry.networkKey}', '${this.entry.type.slice(0, -UNSAFE_NETWORK_SUFFIX.length)}')`);
     }
+    return name;
   }
 
-  resolveTrustedZoneImage() {
-    return this.runTrustedZoneImage || this.entry.trustedZone;
+  // The trustedzone `trustedZoneEnclave` names, else the network's.
+  resolveTrustedZoneImage(trustedZoneEnclave = null) {
+    return trustedZoneEnclave || this.entry.trustedZone;
   }
 
-  async getEnclaveDetails() {
-    const details = await this.imageRegistryContract.getEnclaveDetailsV3(
-      this.secureLockEnclave,
-      VERSION,
-      this.resolveTrustedZoneImage()
-    );
-    if (details) {
-      [this.enclaveImageIPFSHash, this.enclavePublicKey, this.enclaveDockerComposeIPFSHash, this.trustedZoneImageIPFSHash] = details;
-      this.dispatchECEvent(`ENCLAVE_IMAGE_IPFS_HASH:${this.enclaveImageIPFSHash}`, ECLog.DEBUG);
-      this.dispatchECEvent(`TRUSTEDZONE_IMAGE_IPFS_HASH:${this.trustedZoneImageIPFSHash}`, ECLog.DEBUG);
-      this.dispatchECEvent(`ENCLAVE_PUBLIC_KEY:${this.enclavePublicKey}`, ECLog.DEBUG);
-      this.dispatchECEvent(`ENCLAVE_DOCKER_COMPOSE_IPFS_HASH:${this.enclaveDockerComposeIPFSHash}`, ECLog.DEBUG);
+  // The newest certified images of the request's securelock and trustedzone,
+  // recorded in `record`: a read that fails fills nothing and ends the
+  // attempt.
+  async getEnclaveDetails(record, imageRegistry) {
+    const details = await imageRegistry.getEnclaveDetailsV3(record.secureLock.name, VERSION, record.trustedZone.name);
+    if (!details) {
+      throw new Error(`The image registry did not give the newest certified images of ${record.secureLock.name} and ${record.trustedZone.name} at ${VERSION}. Nothing was sent.`);
     }
+    const [imageHash, certificate, compose, trustedZoneHash] = details;
+    record.secureLock.imageHash = imageHash;
+    record.secureLock.compose = compose;
+    record.trustedZone.certificate = certificate;
+    record.trustedZone.imageHash = trustedZoneHash;
+    this.dispatchECEvent(`ENCLAVE_IMAGE_IPFS_HASH:${imageHash}`, ECLog.DEBUG);
+    this.dispatchECEvent(`TRUSTEDZONE_IMAGE_IPFS_HASH:${trustedZoneHash}`, ECLog.DEBUG);
+    this.dispatchECEvent(`ENCLAVE_PUBLIC_KEY:${certificate}`, ECLog.DEBUG);
+    this.dispatchECEvent(`ENCLAVE_DOCKER_COMPOSE_IPFS_HASH:${compose}`, ECLog.DEBUG);
   }
 
   getTokensFromFaucet = async () => {
@@ -753,57 +756,57 @@ class EthernityCloudRunner extends EventTarget {
     }
   }
 
-  async approveOrder() {
+  async approveOrder(record) {
     while (true) {
       try {
-        this.dispatchECEvent(`Approving task ${this.orderId}`);
+        this.dispatchECEvent(`Approving task ${record.orderId}`);
 
-        const tx = await this.protocolContract.approveOrder(this.orderId);
+        const tx = await this.protocolContract.approveOrder(record.orderId);
         this.dispatchECEvent(`${tx.hash} is pending...`)
         await this.waitForTransactionToBeProcessed(tx, '_orderApprovedEV');
-        this.dispatchECEvent(`Task ${this.orderId} approved successfully!`);
+        this.dispatchECEvent(`Task ${record.orderId} approved successfully!`);
         break;
       }
       catch (e) {
-        this.dispatchECEvent(`Failed to approve task ${this.orderId}: ${e.message}`,ECLog.WARNING);
+        this.dispatchECEvent(`Failed to approve task ${record.orderId}: ${e.message}`,ECLog.WARNING);
         await delay(1000);
       }
     }
     while (true) {
       try {
-        const order = await this.protocolContract.getOrder(this.orderId);
-        this.nodeAddress = order.dproc;
+        const order = await this.protocolContract.getOrder(record.orderId);
+        record.node = order.dproc;
         break;
       }
       catch (e) {
-        this.dispatchECEvent(`Failed to get nodeAddress for task ${this.orderId}: ${e.message}`,ECLog.WARNING);
+        this.dispatchECEvent(`Failed to get nodeAddress for task ${record.orderId}: ${e.message}`,ECLog.WARNING);
         await delay(1000);
       }
     }
     return true;
   }
 
-  waitforTaskToBeProcessed = async () => {
+  waitforTaskToBeProcessed = async (record) => {
     this.progress = ECEvent.IN_PROGRESS
-    this.dispatchECEvent(`Operator ${this.nodeAddress} is processing task ${this.orderId}`);
+    this.dispatchECEvent(`Operator ${record.node} is processing task ${record.orderId}`);
     // An honest node holds an order at most its duration plus the node agent's
     // own result wait (~62 min); past that the operator is hung or offline and
     // the order will never leave PROCESSING on its own.
-    const durationHours = (this.resources && this.resources.duration) || 1;
+    const durationHours = (record.resources && record.resources.duration) || 1;
     const deadline = Date.now() + (durationHours * 3600 + 900) * 1000;
     // The result read is bounded by the same deadline (getResultFromOrder).
-    this.orderDeadline = deadline;
-    const protocolContract = this.protocolContract.getContract();
-    const orderId = parseInt(this.orderId);
+    record.orderDeadline = deadline;
+    const protocolContract = record.poxContract.getContract();
+    const orderId = parseInt(record.orderId);
 
     // The node's start, checked when its DP request advertises the started
     // row: the row must name this order within ORDER_START_WINDOW_BLOCKS.
-    const dpRequest = Number(this.order && this.order.dpRequest);
+    const dpRequest = Number(record.order && record.order.dpRequest);
     let startWindowEnd = null;
     try {
       const dpMeta = await protocolContract._getDPRequestMetadata(dpRequest);
       if (startedRowAdvertised(dpMeta.metadata4 ?? dpMeta[4])) {
-        startWindowEnd = (await this.protocolContract.getProvider().getBlockNumber()) + ORDER_START_WINDOW_BLOCKS;
+        startWindowEnd = (await record.poxContract.getProvider().getBlockNumber()) + ORDER_START_WINDOW_BLOCKS;
       }
     } catch (e) {
       this.dispatchECEvent(`DP request ${dpRequest} not readable (${e.message}); the start of order ${orderId} is not checked`, ECLog.DEBUG);
@@ -815,7 +818,7 @@ class EthernityCloudRunner extends EventTarget {
     // match the order number in the handler.
     let stopWatching = () => {};
     const viaEvent = new Promise((resolve) => {
-      stopWatching = watchEvent(protocolContract, this.protocolContract.getProvider(), '_orderClosedEV', (orderNumber) => {
+      stopWatching = watchEvent(protocolContract, record.poxContract.getProvider(), '_orderClosedEV', (orderNumber) => {
         if (parseInt(orderNumber) === orderId) {
           this.dispatchECEvent(`_orderClosedEV: order ${orderId} closed`, ECLog.DEBUG);
           resolve(true);
@@ -830,30 +833,30 @@ class EthernityCloudRunner extends EventTarget {
     const viaPoll = (async () => {
       while (!stopPolling) {
         if (Date.now() > deadline) {
-          const err = new Error(`Order ${this.orderId} was not completed within its duration (operator hung or offline)`);
+          const err = new Error(`Order ${record.orderId} was not completed within its duration (operator hung or offline)`);
           err.operatorFault = true;
           throw err;
         }
         try {
           if (!started) {
-            const block = await this.protocolContract.getProvider().getBlockNumber();
-            const verdict = orderStartVerdict(await this.dpRequestRows(dpRequest), orderId, block, startWindowEnd);
+            const block = await record.poxContract.getProvider().getBlockNumber();
+            const verdict = orderStartVerdict(await this.dpRequestRows(record, dpRequest), orderId, block, startWindowEnd);
             if (verdict === 'started') {
               started = true;
               this.dispatchECEvent(`Order ${orderId} started on its node`, ECLog.DEBUG);
             } else if (verdict === 'late') {
-              const err = new Error(`Order ${this.orderId} was not started by its node within ${ORDER_START_WINDOW_BLOCKS} blocks (operator gone)`);
+              const err = new Error(`Order ${record.orderId} was not started by its node within ${ORDER_START_WINDOW_BLOCKS} blocks (operator gone)`);
               err.operatorFault = true;
               throw err;
             }
           }
-          const order = await this.protocolContract.getOrder(this.orderId);
+          const order = await protocolContract._getOrder(record.orderId);
           this.dispatchECEvent(`Order:` + inspect(order), ECLog.DEBUG);
           if (parseInt(order.status) == 1) {
-            this.dispatchECEvent(`Task ${this.orderId} (request ${this.doRequest}) is still processing...`, ECLog.DEBUG);
+            this.dispatchECEvent(`Task ${record.orderId} (request ${record.doRequestId}) is still processing...`, ECLog.DEBUG);
             await delay(15000);
           } else {
-            this.dispatchECEvent(`Task ${this.orderId} status is ${order.status}, continuing`, ECLog.DEBUG);
+            this.dispatchECEvent(`Task ${record.orderId} status is ${order.status}, continuing`, ECLog.DEBUG);
             return true;
           }
         }
@@ -877,9 +880,9 @@ class EthernityCloudRunner extends EventTarget {
     }
   }
 
-  getOrderResult = async () => {
-    this.dispatchECEvent(`Task ${this.orderId} was successfully processed.`);
-    const parsedOrderResult = await this.getResultFromOrder();
+  getOrderResult = async (record) => {
+    this.dispatchECEvent(`Task ${record.orderId} was successfully processed.`);
+    const parsedOrderResult = await this.getResultFromOrder(record);
     if (parsedOrderResult.success === false) {
       const err = new Error(parsedOrderResult.message);
       if (parsedOrderResult.operatorFault) {
@@ -911,14 +914,15 @@ class EthernityCloudRunner extends EventTarget {
     }
   }
 
-  // The chain id, the PoX and the account of the run's requests: the
-  // values every payload and input seal names (suite2-envelope.json binding,
-  // D304), the account the one that signs and sends the request.
-  async requestBinding() {
-    const pox = await this.protocolContract.getContract().getAddress();
-    const { chainId } = await this.protocolContract.getProvider().getNetwork();
-    const account = await this.tokenContract.getSigner().getAddress();
-    return { chainId: BigInt(chainId), pox, account };
+  // The chain id, the PoX and the account of a request, recorded in
+  // `record`: the values every payload and input seal names
+  // (suite2-envelope.json binding), the account the one that signs and sends
+  // the request.
+  async requestBinding(record) {
+    const pox = await record.poxContract.getContract().getAddress();
+    const { chainId } = await record.poxContract.getProvider().getNetwork();
+    const account = await record.poxContract.getSigner().getAddress();
+    Object.assign(record, { chainId: BigInt(chainId), pox, account });
   }
 
   // The PoX's session functions and events (contract/abi/poxAbi.js), with
@@ -927,114 +931,114 @@ class EthernityCloudRunner extends EventTarget {
     return this.pox.getContract();
   }
 
-  // The name of the result key of the run's request in the result key store.
-  resultKeyName() {
-    return resultKeyName({ chainId: this.binding.chainId, pox: this.binding.pox, challengeDigest: this.challengeDigest });
+  // The name of the result key of `record`'s request in the result key store.
+  // eslint-disable-next-line class-methods-use-this
+  resultKeyName(record) {
+    return resultKeyName({ chainId: record.chainId, pox: record.pox, challengeDigest: record.challenge.digest });
   }
 
   // The image string of a suite-2 request, v3:<image>:<trustedzone>:<compose>:
   // <challenge CID>: with field 5 empty (challenge-blob.json). The challenge
-  // is the blob of `challengeHash` and a new result key, sealed to the
-  // trustedzone's suite-2 key as one line (kind 0x01); the result key and the
-  // challenge are kept in the result key store under the line's digest
-  // before the line is stored, and field 4 is the line's raw CIDv1.
-  async getV3ImageMetadata(challengeHash) {
-    this.binding = await this.requestBinding();
+  // is the blob of the record's client challenge and a new result key, sealed
+  // to the trustedzone's suite-2 key as one line (kind 0x01); the result key
+  // and the challenge are kept in the result key store under the line's
+  // digest before the line is stored, and field 4 is the line's raw CIDv1.
+  async getV3ImageMetadata(record) {
+    await this.requestBinding(record);
     const resultKey = newResultKey();
     const envelope = await sealEnvelope({
       kind: KIND.challenge,
-      publicKey: this.enclaveKeySet.publicKey,
-      keyVersion: this.enclaveKeySet.keyVersion,
-      chainId: this.binding.chainId,
-      pox: this.binding.pox,
-      plaintext: utf8Bytes(challengeBlob(challengeHash, resultKey.publicKey))
+      publicKey: record.trustedZone.keySet.publicKey,
+      keyVersion: record.trustedZone.keySet.keyVersion,
+      chainId: record.chainId,
+      pox: record.pox,
+      plaintext: utf8Bytes(challengeBlob(record.clientChallenge, resultKey.publicKey))
     });
     const line = challengeLine(envelope);
     const { cid, digest } = await challengeLineRefs(line);
-    this.challengeDigest = digest;
-    await openResultKeyStore().put(this.resultKeyName(), { seed: resultKey.seed, challenge: challengeHash });
-    const stored = await ipfsClient.uploadToIPFS(line);
+    record.seed = resultKey.seed;
+    record.challenge = { line, cid, digest };
+    await openResultKeyStore().put(this.resultKeyName(record), { seed: resultKey.seed, challenge: record.clientChallenge });
+    const stored = await record.storage.uploadToIPFS(line);
     if (stored !== cid) throw new Error(`the storage named the challenge line ${stored}, not ${cid}`);
-    this.challengeIPFSHash = cid;
-    this.dispatchECEvent(`Sealed challenge: ${this.challengeIPFSHash}`);
-    return `${VERSION}:${this.enclaveImageIPFSHash}:${this.resolveTrustedZoneImage()}:${this.enclaveDockerComposeIPFSHash}:${cid}:`;
+    this.dispatchECEvent(`Sealed challenge: ${cid}`);
+    return `${VERSION}:${record.secureLock.imageHash}:${record.trustedZone.name}:${record.secureLock.compose}:${cid}:`;
   }
 
   // The payload string, v4:<CID>:<SHA-256 of the code>, the code sealed as a
   // payload (kind 0x02).
-  async getV3CodeMetadata(code) {
+  async getV3CodeMetadata(record, code) {
     const scriptChecksum = sha256(code);
-    this.scriptHash = (await this._sealArtefact(code, KIND.payload)).cid;
-    this.dispatchECEvent(`Sealed code: ${this.scriptHash}`);
-    return payloadString(this.scriptHash, scriptChecksum);
+    record.codeCid = (await this._sealArtefact(record, code, KIND.payload)).cid;
+    this.dispatchECEvent(`Sealed code: ${record.codeCid}`);
+    return payloadString(record.codeCid, scriptChecksum);
   }
 
   // The input string: v4s::<SHA-256 of nothing> for a session, which takes
   // its inputs as rows; v4::<SHA-256 of nothing> for a task without an input
   // dataset; else v4:<CID>:<SHA-256 of the input>, the dataset sealed as an
   // input (kind 0x03). ZERO_CHECKSUM is the SHA-256 of the empty input.
-  async getV3InputMedata() {
-    if (this._sessionRequest || !this.inputData) {
-      this.fileSetHash = '';
-      return inputString({ checksum: ZERO_CHECKSUM, session: !!this._sessionRequest });
+  async getV3InputMedata(record) {
+    if (record.session || !record.inputData) {
+      record.inputCid = '';
+      return inputString({ checksum: ZERO_CHECKSUM, session: record.session });
     }
-    const inputChecksum = sha256(this.inputData);
-    this.fileSetHash = (await this._sealArtefact(this.inputData, KIND.input)).cid;
-    this.dispatchECEvent(`Sealed input: ${this.fileSetHash}`);
-    return inputString({ cid: this.fileSetHash, checksum: inputChecksum });
+    const inputChecksum = sha256(record.inputData);
+    record.inputCid = (await this._sealArtefact(record, record.inputData, KIND.input)).cid;
+    this.dispatchECEvent(`Sealed input: ${record.inputCid}`);
+    return inputString({ cid: record.inputCid, checksum: inputChecksum });
   }
 
 
-  createDORequest = async (imageMetadata, codeMetadata, inputMetadata) => {
+  createDORequest = async (record, imageMetadata, codeMetadata, inputMetadata) => {
     try {
-      this.ordersOffset = Number(await this.protocolContract.getContract()._getOrdersCount());
+      record.countBefore = Number(await this.protocolContract.getContract()._getOrdersCount());
 
       this.progress = ECEvent.SENDING;
 
       this.dispatchECEvent(`Submitting transaction for DO request`);
-      // add here call to SC(smart contract)
       // Metadata4 is the node the request is pinned to, the one the caller
-      // asked for (requestedNodeAddress) and empty for any node; the zero
-      // address there would pin it to 0x0, which no node can place. A request
-      // resubmitted after an operator fault is pinned the same way, not to
-      // the node that failed the previous one. A run with V2 terms posts
-      // through addDORequestV2 (PoX 2.0), the legacy request otherwise.
-      const tx = this.v2Terms
+      // asked for and empty for any node; the zero address there would pin it
+      // to 0x0, which no node can place. A request resubmitted after an
+      // operator fault is pinned the same way, not to the node that failed
+      // the previous one. A run with V2 terms posts through addDORequestV2
+      // (PoX 2.0), the legacy request otherwise.
+      const tx = record.terms
         ? await this.protocolContract.addDORequestV2(
           imageMetadata,
           codeMetadata,
           inputMetadata,
-          normalizeNodeAddress(this.requestedNodeAddress),
-          this.resources,
-          this.v2Terms,
+          normalizeNodeAddress(record.requestedNode),
+          record.resources,
+          record.terms,
         )
         : await this.protocolContract.addDORequest(
           imageMetadata,
           codeMetadata,
           inputMetadata,
-          normalizeNodeAddress(this.requestedNodeAddress),
-          this.resources,
+          normalizeNodeAddress(record.requestedNode),
+          record.resources,
         );
 
-      this.doHash = tx.hash;
+      record.addHash = tx.hash;
 
-      this.dispatchECEvent(`${this.doHash} is pending...`);
+      this.dispatchECEvent(`${record.addHash} is pending...`);
 
       const isProcessed = await this.waitForTransactionToBeProcessed(tx, '_addDORequestEV');
-      this.dispatchECEvent(`${this.doHash} confirmed!`);
+      this.dispatchECEvent(`${record.addHash} confirmed!`);
 
-      const [ txFrom, requestId ] = isProcessed.result;
-      this.doRequest = requestId;
+      const [, requestId] = isProcessed.result;
+      record.doRequestId = requestId;
 
-      this.dispatchECEvent(`Request ${this.doRequest} was created successfully.`);
+      this.dispatchECEvent(`Request ${record.doRequestId} was created successfully.`);
       // With the intake, the artefacts this request names (its challenge,
       // code and input dataset, if any) are delivered now that the request is
       // on chain.
-      const artefacts = [this.challengeIPFSHash, this.scriptHash];
-      if (this.fileSetHash) artefacts.push(this.fileSetHash);
-      await ipfsClient.flushPending(this.doRequest, artefacts);
+      const artefacts = [record.challenge.cid, record.codeCid];
+      if (record.inputCid) artefacts.push(record.inputCid);
+      await record.storage.flushPending(record.doRequestId, artefacts);
       // An artefact the held cache carried is referenced on chain now.
-      await ipfsClient.releaseHeld(artefacts);
+      await record.storage.releaseHeld(artefacts);
 
       return true;
     } catch (e) {
@@ -1044,11 +1048,11 @@ class EthernityCloudRunner extends EventTarget {
     }
   }
 
-  findOrder = async () => {
+  findOrder = async (record) => {
     this.progress = ECEvent.CREATED;
     this.dispatchECEvent(`Waiting for Ethernity CLOUD network... `);
     const protocolContract = this.protocolContract.getContract();
-    const doReq = parseInt(this.doRequest);
+    const doReq = parseInt(record.doRequestId);
 
     // EVENT-FIRST: watch _orderPlacedEV(_orderNumber, _doRequestId,
     // _dpRequestId) and resolve within a few seconds of OUR request's order
@@ -1099,7 +1103,7 @@ class EthernityCloudRunner extends EventTarget {
         try {
           const ordersCount = Number(await protocolContract._getOrdersCount());
           this.dispatchECEvent(`Orders count: ${ordersCount}`, ECLog.DEBUG);
-          for (let i = ordersCount - 1; i >= this.ordersOffset; i--) {
+          for (let i = ordersCount - 1; i >= record.countBefore; i--) {
             if (stopPolling) return -1;
             const order = await protocolContract._getOrder(i);
             if (parseInt(order.doRequest) === doReq) {
@@ -1130,10 +1134,10 @@ class EthernityCloudRunner extends EventTarget {
       if (orderId === ORDER_WAIT_TIMED_OUT) {
         stopPolling = true;
         stopWatching();
-        orderId = await this.cancelUnclaimedRequest(doReq, waitSeconds);
+        orderId = await this.cancelUnclaimedRequest(doReq, waitSeconds, record.countBefore);
       }
-      this.orderId = orderId;
-      this.order = await this.readOrder(orderId);
+      record.orderId = orderId;
+      record.order = await this.readOrder(record, orderId);
       this.progress = ECEvent.ORDER_PLACED;
       this.dispatchECEvent(`Connected! (order ${orderId}, request ${doReq})`);
       return true;
@@ -1148,8 +1152,8 @@ class EthernityCloudRunner extends EventTarget {
   // ORDER_READ_RETRY_MS while the RPC reverts the read: the order was placed
   // moments ago and the replica answering may not have its block yet. The
   // last error is thrown when the time is up.
-  async readOrder(orderId) {
-    const protocolContract = this.protocolContract.getContract();
+  async readOrder(record, orderId) {
+    const protocolContract = record.poxContract.getContract();
     const deadline = Date.now() + ORDER_READ_RETRY_MS;
     for (;;) {
       try {
@@ -1163,8 +1167,9 @@ class EthernityCloudRunner extends EventTarget {
   }
 
   // The [key, value] metadata rows of a DP request.
-  async dpRequestRows(dpRequest) {
-    const contract = this.protocolContract.getContract();
+  // eslint-disable-next-line class-methods-use-this
+  async dpRequestRows(record, dpRequest) {
+    const contract = record.poxContract.getContract();
     const count = Number(await contract._getMetadataCountForDPRequest(dpRequest));
     const rows = [];
     for (let i = 0; i < count; i++) {
@@ -1178,7 +1183,7 @@ class EthernityCloudRunner extends EventTarget {
   // escrow, and fail the task with ECError.NO_NODE. The contract refuses the
   // cancel once a node has booked the request; the order that node placed is
   // then returned and the task goes on with it.
-  async cancelUnclaimedRequest(doReq, waitSeconds) {
+  async cancelUnclaimedRequest(doReq, waitSeconds, from = 0) {
     this.dispatchECEvent(`No node took request ${doReq} within ${waitSeconds} s; cancelling it`, ECLog.WARNING);
     let cancelError;
     try {
@@ -1196,7 +1201,7 @@ class EthernityCloudRunner extends EventTarget {
       if (e.code === ECError.NO_NODE) throw e;
       cancelError = e;
     }
-    const orderId = await this.orderForRequest(doReq);
+    const orderId = await this.orderForRequest(doReq, from);
     if (orderId >= 0) {
       this.dispatchECEvent(`Request ${doReq} was booked meanwhile (order ${orderId}); continuing with it`);
       return orderId;
@@ -1204,12 +1209,12 @@ class EthernityCloudRunner extends EventTarget {
     throw new Error(`No node took request ${doReq} within ${waitSeconds} s and it could not be cancelled: ${cancelError.shortMessage || cancelError.message}`);
   }
 
-  // The order placed on a DO request, or -1, scanning the orders placed since
-  // the request was created.
-  async orderForRequest(doReq) {
+  // The order placed on a DO request, or -1, scanning the orders from `from`,
+  // the count read before the request was created.
+  async orderForRequest(doReq, from = 0) {
     const protocolContract = this.protocolContract.getContract();
     const count = Number(await protocolContract._getOrdersCount());
-    for (let i = count - 1; i >= Math.max(0, this.ordersOffset); i--) {
+    for (let i = count - 1; i >= Math.max(0, from); i--) {
       const order = await protocolContract._getOrder(i);
       if (parseInt(order.doRequest) === doReq) return i;
     }
@@ -1260,17 +1265,17 @@ class EthernityCloudRunner extends EventTarget {
   // bound_to): a genuine enclave signature over another order, contract or
   // chain proves nothing about this order. A chain id of 0 is a pre-EIP-155
   // signature.
-  async resultBindingError(transactionResult) {
-    if (BigInt(transactionResult.orderId) !== BigInt(this.orderId)) {
+  // eslint-disable-next-line class-methods-use-this
+  resultBindingError(record, transactionResult) {
+    if (BigInt(transactionResult.orderId) !== BigInt(record.orderId)) {
       return `the result transaction is for order ${transactionResult.orderId}`;
     }
-    const protocol = this.protocolContract.getContract().target;
+    const protocol = record.pox;
     if (!transactionResult.to || transactionResult.to.toLowerCase() !== protocol.toLowerCase()) {
       return `the result transaction is addressed to ${transactionResult.to || 'no contract'}, not ${protocol}`;
     }
-    const { chainId } = await this.protocolContract.getProvider().getNetwork();
     const signedFor = BigInt(transactionResult.chainId);
-    if (signedFor !== 0n && signedFor !== chainId) {
+    if (signedFor !== 0n && signedFor !== BigInt(record.chainId)) {
       return `the result transaction is signed for chain ${signedFor}`;
     }
     return null;
@@ -1279,19 +1284,21 @@ class EthernityCloudRunner extends EventTarget {
   // The result is read until the order's deadline, which waitforTaskToBeProcessed
   // set, and for at least two minutes after the order closed: a result pinned
   // at close may take that long to reach the endpoint read from.
-  resultReadDeadline() {
-    return Math.max(this.orderDeadline || 0, Date.now() + 120000);
+  // eslint-disable-next-line class-methods-use-this
+  resultReadDeadline(record) {
+    return Math.max(record.orderDeadline || 0, Date.now() + 120000);
   }
 
-  async getResultFromOrder() {
-    if (this.resultDeadline === undefined) {
-      this.resultDeadline = this.resultReadDeadline();
+  // The result of `record`'s order, read through the PoX the request went
+  // through and opened with the keys of the request.
+  async getResultFromOrder(record) {
+    if (!record.resultDeadline) {
+      record.resultDeadline = this.resultReadDeadline(record);
     }
     try {
-      // get the result of the order using the `etnyContract` object
       this.progress = ECEvent.DOWNLOADING;
       this.dispatchECEvent(`Downloading result...`);
-      const orderResult = await this.protocolContract.getResultFromOrder(this.orderId);
+      const orderResult = await record.poxContract.getContract()._getResultFromOrder(record.orderId);
 
       // parse the order result
       const parsedOrderResult = this.parseOrderResult(orderResult);
@@ -1304,7 +1311,7 @@ class EthernityCloudRunner extends EventTarget {
       // parse the transaction bytes of the order result
       const transactionResult = this.parseTransactionBytes(parsedOrderResult.transactionBytes);
 
-      const bindingError = await this.resultBindingError(transactionResult);
+      const bindingError = this.resultBindingError(record, transactionResult);
       if (bindingError) {
         return { success: false, operatorFault: true, message: `Integrity check failed, ${bindingError}.` };
       }
@@ -1321,7 +1328,7 @@ class EthernityCloudRunner extends EventTarget {
 
       // The request's challenge and result key, kept in the result key store
       // under the request's challenge line.
-      const secrets = await openResultKeyStore().get(this.resultKeyName());
+      const secrets = await openResultKeyStore().get(this.resultKeyName(record));
       if (!secrets) {
         return { success: false, message: `The result key of this request is not in the result key store (${openResultKeyStore().location()}): the result cannot be read.` };
       }
@@ -1340,9 +1347,9 @@ class EthernityCloudRunner extends EventTarget {
       // body's SHA-256. A result that fails is refused as a failed signer
       // check is.
       const tagWhy = await v6tCheck(transactionResult.result, await proofKey(secrets.challenge), {
-        chainId: this.binding.chainId,
+        chainId: record.chainId,
         pox: transactionResult.to,
-        orderId: this.orderId,
+        orderId: record.orderId,
         taskWallet: transactionResult.from
       });
       if (tagWhy) {
@@ -1359,13 +1366,13 @@ class EthernityCloudRunner extends EventTarget {
       // result.txt, the hex of an ECR2 envelope to the request's result key,
       // read by result-seal.json's tests: a result that does not open is
       // reported as such and is not resubmitted.
-      const ipfsResult = await this.readResultFile(parsedOrderResult.resultIPFSHash);
+      const ipfsResult = await this.readResultFile(record, parsedOrderResult.resultIPFSHash);
       this.dispatchECEvent(`Validating proof...`);
       const opened = await openResult(String(ipfsResult), {
-        orderId: this.orderId,
+        orderId: record.orderId,
         seed: secrets.seed,
-        chainId: this.binding.chainId,
-        pox: this.binding.pox,
+        chainId: record.chainId,
+        pox: record.pox,
         field2: transactionResult.checksum
       });
       if (opened.why !== null) {
@@ -1374,12 +1381,12 @@ class EthernityCloudRunner extends EventTarget {
 
       return {
         success: true,
-        contractAddress: this.tokenContract.contractAddress(),
-        inputTransactionHash: this.doHash,
-        orderId: this.orderId,
-        imageHash: `${this.enclaveImageIPFSHash}:${this.secureLockEnclave}`,
-        scriptHash: this.scriptHash,
-        fileSetHash: this.fileSetHash,
+        contractAddress: record.poxContract.deployment ? record.poxContract.deployment.token : null,
+        inputTransactionHash: record.addHash,
+        orderId: record.orderId,
+        imageHash: `${record.secureLock.imageHash}:${record.secureLock.name}`,
+        scriptHash: record.codeCid,
+        fileSetHash: record.inputCid,
         resultHash: parsedOrderResult.resultIPFSHash,
         resultTaskCode: transactionResult.taskCodeString,
         resultTaskCodeInt: Number(transactionResult.taskCode),
@@ -1399,20 +1406,20 @@ class EthernityCloudRunner extends EventTarget {
       // A chain read or a decryption that threw: asked again until the same
       // deadline the IPFS read runs on, then given up as a result that could
       // not be read, which is not the operator's doing.
-      if (Date.now() >= this.resultDeadline) {
+      if (Date.now() >= record.resultDeadline) {
         return { success: false, message: `The result could not be read before the order's deadline: ${ex.message}` };
       }
       await delay(5000);
-      this.getResultFromOrderRepeats += 1;
       // eslint-disable-next-line no-return-await
-      return await this.getResultFromOrder();
+      return await this.getResultFromOrder(record);
     }
   }
 
   // The text of the stored result's file `cid` (result.txt), read through the
-  // storage until the result's deadline.
-  async readResultFile(cid) {
-    return ipfsClient.getFromIPFS(cid, this.resultDeadline);
+  // request's storage until the result's deadline.
+  // eslint-disable-next-line class-methods-use-this
+  async readResultFile(record, cid) {
+    return record.storage.getFromIPFS(cid, record.resultDeadline);
   }
 
   async getResult() {
@@ -1506,10 +1513,16 @@ class EthernityCloudRunner extends EventTarget {
     force = false,
     trustMinVersion = null,
     walletContext = null,
+    secureLockEnclave = null,
+    nodeAddress = '',
+    trustedZoneEnclave = null,
+    resources = null,
+    options = {},
   } = {}) {
     if (!key) throw new Error('esrRead requires a key');
     this._esrWalletMemo = this._esrWalletMemo || {};
-    let wallet = enclaveWallet || this._esrWalletMemo[this.secureLockEnclave || ''];
+    const enclave = secureLockEnclave || this.secureLockEnclave;
+    let wallet = enclaveWallet || this._esrWalletMemo[enclave || ''];
 
     let checkedOnChain = false;
     const cache = this._getStateCache();
@@ -1517,7 +1530,7 @@ class EthernityCloudRunner extends EventTarget {
       const entry = cache.get(wallet, key);
       if (entry) {
         try {
-          const esr = new ESRContract(registryAddress, walletContext);
+          const esr = new ESRContract(registryAddress, walletContext || this.walletContext);
           const onchain = await esr.getState(wallet, key);
           checkedOnChain = true;
           // Prefer cid equality (content-addressed); fall back to version.
@@ -1547,12 +1560,11 @@ class EthernityCloudRunner extends EventTarget {
     }
 
     // Miss / stale / forced: run one state-fetch task, cache from its envelope.
-    // The task is submitted as run() submits one: on the resolved network, with
-    // the configured storage or the default.
+    // The task goes by run()'s own road, on the securelock, the node, the
+    // trustedzone, the resources and the options the caller gives.
     const code = readCode || `esrFetch('${key}')`;
-    await this.resolveNetworkContext();
-    this.initializeDefaultStorage();
-    await this.processTask(code);
+    if (!enclave) throw new Error('esrRead needs secureLockEnclave (no previous run to inherit from)');
+    await this.run(resources, enclave, code, nodeAddress, trustedZoneEnclave, options);
     const structured = this.getStructuredResult();
     const esrAtt = (structured && structured.esr) || null;
     if (!esrAtt) {
@@ -1683,26 +1695,6 @@ class EthernityCloudRunner extends EventTarget {
     return { wallet, version: Number(onchain.version || 0), cid: onchain.cid || null };
   }
 
-  reset = () => {
-    this.orderId = -1;
-    this.doHash = null;
-    this.doRequest = -1;
-    this.challengeIPFSHash = '';
-    this.scriptHash = '';
-    this.fileSetHash = '';
-    this.interval = null;
-    this.getResultFromOrderRepeats = 1;
-    this.orderDeadline = undefined;
-    this.resultDeadline = undefined;
-    this.taskHasBeenPickedForApproval = false;
-  };
-
-  cleanup = async () => {
-    this.reset();
-    const contract = this.protocolContract.getContract();
-    await contract.removeAllListeners();
-  };
-
   // Why the read of a node's DP requests failed, for the event and the error:
   // the out-of-service message when the PoX's storage does not list it as an
   // allowed caller (outOfServiceMessage); for any other failure the
@@ -1746,51 +1738,53 @@ class EthernityCloudRunner extends EventTarget {
   // request it is sealed for, the kind of its envelope and, for a session
   // input, its order, beside the SHA-256 of its plaintext and of the key it is
   // sealed to.
-  heldKey(plaintext, kind, orderId) {
-    const { account, chainId, pox } = this.binding;
+  // eslint-disable-next-line class-methods-use-this
+  heldKey(record, plaintext, kind, orderId) {
+    const { account, chainId, pox } = record;
     return [
-      account.toLowerCase(), chainId, pox.toLowerCase(), bytesToHex(this.challengeDigest), kind,
-      kind === KIND.sessionInput ? orderId : '', sha256(String(plaintext)), sha256(bytesToHex(this.enclaveKeySet.publicKey))
+      account.toLowerCase(), chainId, pox.toLowerCase(), bytesToHex(record.challenge.digest), kind,
+      kind === KIND.sessionInput ? orderId : '', sha256(String(plaintext)), sha256(bytesToHex(record.trustedZone.keySet.publicKey))
     ].join('|');
   }
 
   // The CID and digest (SHA-256 of the stored bytes) of an artefact sealed to
   // the trustedzone's suite-2 key as an envelope of `kind` (a payload or an
   // input bound to the request's account, chain, PoX and challenge; a session
-  // input naming `orderId`), through the configured storage. An artefact the
-  // intake does not take (ipfs.INTAKE_MAX_BYTES) is held in the runner's held
-  // cache under heldKey, reported as a warning event and thrown as
-  // ipfs.StorageLimitError before any transaction names it; once an IPFS
+  // input naming `orderId`), through the storage of `record`'s request. An
+  // artefact the intake does not take (ipfs.INTAKE_MAX_BYTES) is held in the
+  // runner's held cache under heldKey, reported as a warning event and thrown
+  // as ipfs.StorageLimitError before any transaction names it; once an IPFS
   // endpoint of the application's own has uploaded it (initializeStorage, or
   // here when one is set), the same plaintext for the same request resolves to
   // the held envelope's CID without a new seal, which new randomness would
   // give a new CID.
-  async _sealArtefact(plaintext, kind, orderId = 0) {
-    const key = this.heldKey(plaintext, kind, orderId);
-    const held = await ipfsClient.heldEntry(key);
+  async _sealArtefact(record, plaintext, kind, orderId = 0) {
+    const { storage } = record;
+    const key = this.heldKey(record, plaintext, kind, orderId);
+    const held = await storage.heldEntry(key);
     if (held) {
       if (held.uploaded) return { cid: held.cid, digest: held.digest };
-      if (ipfsClient.intakeNetwork() === null && ipfsClient.isInitialized()) {
-        const { uploaded } = await ipfsClient.uploadHeld();
+      if (storage.intakeNetwork() === null && storage.isInitialized()) {
+        const { uploaded } = await storage.uploadHeld();
         if (uploaded.includes(held.cid)) return { cid: held.cid, digest: held.digest };
       }
-      const refused = new ipfsClient.StorageLimitError(held.cid, held.size, ipfsClient.intakeLimit(), ipfsClient.heldLocation());
+      const refused = new ipfsClient.StorageLimitError(held.cid, held.size, storage.intakeLimit(), storage.heldLocation());
       this.dispatchECEvent(refused.message, 2);
       throw refused;
     }
     const envelope = await sealEnvelope({
       kind,
-      publicKey: this.enclaveKeySet.publicKey,
-      keyVersion: this.enclaveKeySet.keyVersion,
+      publicKey: record.trustedZone.keySet.publicKey,
+      keyVersion: record.trustedZone.keySet.keyVersion,
       orderId,
-      chainId: this.binding.chainId,
-      pox: this.binding.pox,
+      chainId: record.chainId,
+      pox: record.pox,
       plaintext: utf8Bytes(String(plaintext)),
-      account: this.binding.account,
-      challengeDigest: this.challengeDigest
+      account: record.account,
+      challengeDigest: record.challenge.digest
     });
     try {
-      return await ipfsClient.uploadArtefact(envelope, key);
+      return await storage.uploadArtefact(envelope, key);
     } catch (e) {
       if (e instanceof ipfsClient.StorageLimitError) this.dispatchECEvent(e.message, 2);
       throw e;
@@ -1798,12 +1792,15 @@ class EthernityCloudRunner extends EventTarget {
   }
 
   // Upload and read through a Kubo RPC API of the application's own (or the
-  // public API with a writer token). The blobs the intake did not take and the
+  // public API with a writer token): the runner's storage from now on, which
+  // each request it makes names. The blobs the intake did not take and the
   // runner holds in its local cache are uploaded through it at once; resolves
   // to their outcome, { uploaded: [cid], failed: { cid: reason } }.
   async initializeStorage(ipfsAddress, protocol, port, token) {
-    ipfsClient.initialize(ipfsAddress, protocol, port, token);
-    const outcome = await ipfsClient.uploadHeld();
+    const storage = new ipfsClient.Storage();
+    storage.initialize(ipfsAddress, protocol, port, token);
+    this.storage = storage;
+    const outcome = await storage.uploadHeld();
     for (const cid of outcome.uploaded) this.dispatchECEvent(`Held blob ${cid} uploaded to the IPFS endpoint`);
     for (const [cid, reason] of Object.entries(outcome.failed)) {
       this.dispatchECEvent(`Held blob ${cid} was not taken by the IPFS endpoint: ${reason}`, 2);
@@ -1820,7 +1817,9 @@ class EthernityCloudRunner extends EventTarget {
     if (!network) {
       throw new Error('initializePublicIntake: this network has no payload intake route');
     }
-    ipfsClient.initializeIntake(network, baseUrl);
+    const storage = new ipfsClient.Storage();
+    storage.initializeIntake(network, baseUrl);
+    this.storage = storage;
   }
 
   // The storage a run uses when the application configured none before run():
@@ -1833,7 +1832,7 @@ class EthernityCloudRunner extends EventTarget {
   // before run() takes precedence. Called once the network context is
   // resolved, which the intake's network name needs.
   initializeDefaultStorage() {
-    if (ipfsClient.isInitialized()) return;
+    if (this.storage) return;
     const cfg = this.networkConfig;
     if (!(cfg && cfg.agentNetwork)) {
       const network = cfg ? cfg.name : 'This network';
@@ -1887,18 +1886,14 @@ class EthernityCloudRunner extends EventTarget {
       throw new TypeError('options.inputData must be a string');
     }
     if (this.localMode) {
-      this.resources = resources;
       this.inputData = inputData;
       this.lastError = null;
       return this.runLocal(code);
     }
-    // SERIALIZE concurrent run() calls on this instance. Task state
-    // (doRequest, orderId, order, result, ...) lives on the instance, so two
-    // interleaved runs would track the SAME order, fail each other's
-    // integrity checks against the wrong result, and collide on the wallet's
-    // transaction nonce (TRANSACTION_REPLACED). Each extra call queues and
-    // gets its own order, in submission order. For truly parallel tasks use
-    // one runner instance per task (or per wallet).
+    // SERIALIZE concurrent run() calls on this instance: the status, the log
+    // and the result a run reports are the runner's, and each call queues
+    // and gets its own request, in submission order. For truly parallel tasks
+    // use one runner instance per task (or per wallet).
     const previous = this._runQueue || Promise.resolve();
     let release;
     this._runQueue = new Promise((r) => { release = r; });
@@ -1909,11 +1904,9 @@ class EthernityCloudRunner extends EventTarget {
     await previous.catch(() => {});
     this._runInFlight = true;
     try {
-      this.inputData = inputData;
       this.lastError = null;
-      return await this._runExclusive(resources, secureLockEnclave, code, nodeAddress, trustedZoneEnclave, options);
+      return await this._runExclusive(resources, secureLockEnclave, code, nodeAddress, trustedZoneEnclave, { ...options, inputData });
     } finally {
-      this.v2Terms = null;
       this._runInFlight = false;
       release();
     }
@@ -1937,39 +1930,23 @@ class EthernityCloudRunner extends EventTarget {
     await previous.catch(() => {});
     this._runInFlight = true;
     try {
-      this.resources = resources;
-      this.inputData = null;
-      await this.resolveNetworkContext();
-      this.selectRequestTerms(options.v2);
-      this.initializeDefaultStorage();
-      this.selectTrustedZone(trustedZoneEnclave);
-      await this.checkWalletBalance();
-      await this.verifyProtocol();
-      await this.verifyNodeAddress(nodeAddress);
-      await this.initializeImageRegistry(secureLockEnclave);
-      await this.initializeWeb3Connection();
-      await this.checkAllowance();
-      this.challengeHash = generateClientChallenge();
-      const imageMetadata = await this.getV3ImageMetadata(this.challengeHash);
-      const codeMetadata = await this.getV3CodeMetadata(code);
-      this._sessionRequest = true;
-      let inputMetadata;
-      try {
-        inputMetadata = await this.getV3InputMedata();
-      } finally {
-        this._sessionRequest = false;
+      const record = await this._submission(resources, secureLockEnclave, nodeAddress, trustedZoneEnclave, options, true);
+      await this.initializeImageRegistry(record);
+      await this.checkAllowance(record);
+      record.clientChallenge = generateClientChallenge();
+      const imageMetadata = await this.getV3ImageMetadata(record);
+      const codeMetadata = await this.getV3CodeMetadata(record, code);
+      const inputMetadata = await this.getV3InputMedata(record);
+      await this.createDORequest(record, imageMetadata, codeMetadata, inputMetadata);
+      await this.findOrder(record);
+      if (!record.requestedNode) {
+        await this.approveOrder(record);
       }
-      await this.createDORequest(imageMetadata, codeMetadata, inputMetadata);
-      await this.findOrder();
-      if (!this.requestedNodeAddress) {
-        await this.approveOrder();
-      }
-      this.dispatchECEvent(`Session order ${this.orderId} is processing`);
-      return await EthernityCloudSession.create(this, this.orderId);
+      this.dispatchECEvent(`Session order ${record.orderId} is processing`);
+      return await EthernityCloudSession.create(this, record);
     } catch (error) {
       this.handleError(error);
     } finally {
-      this.v2Terms = null;
       this._runInFlight = false;
       release();
     }
@@ -1985,9 +1962,9 @@ class EthernityCloudRunner extends EventTarget {
   async attachSession(orderId, secureLockEnclave = null) {
     await this.resolveNetworkContext();
     this.initializeDefaultStorage();
-    const contract = this.protocolContract.getContract();
+    const contract = this.pox.getContract();
     const order = await contract._getOrder(orderId);
-    const wallet = this.tokenContract.getCurrentWallet();
+    const wallet = await this.pox.getSigner().getAddress();
     if (String(order[0]).toLowerCase() !== String(wallet).toLowerCase()) {
       throw new Error('Order does not belong to this wallet');
     }
@@ -1996,19 +1973,23 @@ class EthernityCloudRunner extends EventTarget {
     if (suite !== 2 || !session) {
       throw new Error('Order is not an interactive session of suite 2');
     }
-    const pointer = ipfsClient.cidPointer(String(meta[1] || '').split(':')[4]);
+    const challengeCid = String(meta[1] || '').split(':')[4];
+    const pointer = ipfsClient.cidPointer(challengeCid);
     if (!pointer || pointer.kind !== 2) {
       throw new Error('The order\'s image string names no challenge line');
     }
-    this.binding = await this.requestBinding();
-    this.challengeDigest = pointer.digest;
+    // The trustedzone the order was placed with: field 2 of its image
+    // metadata (v3:image:trustedzone:compose:challenge:key).
+    const record = this.newRecord({ secureLock: secureLockEnclave, trustedZone: String(meta[1] || '').split(':')[2] || null, session: true });
+    await this.requestBinding(record);
+    record.challenge = { line: null, cid: challengeCid, digest: pointer.digest };
+    record.orderId = Number(orderId);
+    record.doRequestId = Number(order[2]);
     if (secureLockEnclave) {
-      // The trustedzone the order was placed with: field 2 of its image
-      // metadata (v3:image:trustedzone:compose:challenge:key).
-      this.selectTrustedZone(String(meta[1] || '').split(':')[2] || null);
-      await this.initializeImageRegistry(secureLockEnclave);
+      this.selectTrustedZone(record.trustedZone.name);
+      await this.initializeImageRegistry(record);
     }
-    return EthernityCloudSession.create(this, Number(orderId));
+    return EthernityCloudSession.create(this, record);
   }
 
   /**
@@ -2017,8 +1998,8 @@ class EthernityCloudRunner extends EventTarget {
    */
   async listSessions() {
     await this.resolveNetworkContext();
-    const contract = this.protocolContract.getContract();
-    const wallet = this.tokenContract.getCurrentWallet();
+    const contract = this.pox.getContract();
+    const wallet = await this.pox.getSigner().getAddress();
     const sessions = [];
     let myOrders;
     try {
@@ -2039,27 +2020,38 @@ class EthernityCloudRunner extends EventTarget {
     return sessions;
   }
 
+  // What a run and a session's submission read and check before their
+  // request, and the record their request starts from: the network, the
+  // terms, the storage, the trustedzone, the wallet's balance, the PoX, the
+  // node asked for and the wallet's connection.
+  async _submission(resources, secureLockEnclave, nodeAddress, trustedZoneEnclave, options, session) {
+    // Disambiguate the shared word of the IoTeX and the LitVM testnets from
+    // the live provider before any contract call depends on the PoX address.
+    await this.resolveNetworkContext();
+    const terms = v2TermsOf(options.v2);
+    this.initializeDefaultStorage();
+    const trustedZone = this.selectTrustedZone(trustedZoneEnclave);
+    this.secureLockEnclave = secureLockEnclave;
+    const base = { resources, terms, secureLock: secureLockEnclave, trustedZone, inputData: options.inputData || null, session };
+    await this.checkWalletBalance(base);
+    await this.verifyProtocol();
+    const node = await this.verifyNodeAddress(nodeAddress);
+    await this.initializeWeb3Connection();
+    return this.newRecord({ ...base, node });
+  }
+
   async _runExclusive(resources, secureLockEnclave, code, nodeAddress, trustedZoneEnclave, options) {
     try {
-      this.resources = resources;
       // Operator-side failures are resubmitted as a new DO request up to
       // maxRetries times; failures caused by the submitted code never retry.
       this.maxTaskRetries = Number.isInteger(options.maxRetries) ? options.maxRetries : 2;
       this.taskRetryDelayMs = Number.isInteger(options.retryDelayMs) ? options.retryDelayMs : 30000;
       this.orderWaitSeconds = Number.isFinite(options.orderWaitSeconds) ? options.orderWaitSeconds : DEFAULT_ORDER_WAIT_SECONDS;
-      // Disambiguate shared-token ECLD testnets (IoTeX/Sepolia/LitVM) from the
-      // live provider before any contract call depends on the PoX address.
-      await this.resolveNetworkContext();
-      this.selectRequestTerms(options.v2);
-      this.initializeDefaultStorage();
-      this.selectTrustedZone(trustedZoneEnclave);
-      await this.checkWalletBalance();
-      await this.verifyProtocol();
-      await this.verifyNodeAddress(nodeAddress);
-      await this.initializeImageRegistry(secureLockEnclave);
-      await this.initializeWeb3Connection();
-      await this.checkAllowance();
-      await this.processTask(code);
+      const record = await this._submission(resources, secureLockEnclave, nodeAddress, trustedZoneEnclave, options, false);
+      await this.processTask(code, {
+        resources, terms: record.terms, secureLock: secureLockEnclave, trustedZone: record.trustedZone.name,
+        node: record.requestedNode, inputData: record.inputData, session: false
+      });
     } catch (error) {
       this.handleError(error);
     }

@@ -10,10 +10,19 @@ import http from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import {
-  initialize, initializeIntake, uploadToIPFS, uploadArtefact, uploadHeld, heldBlobs, heldEntry, heldBlob, releaseHeld,
-  cidv1Raw, INTAKE_MAX_BYTES, StorageLimitError
-} from '../ipfs.js';
+import { Storage, cidv1Raw, INTAKE_MAX_BYTES, StorageLimitError } from '../ipfs.js';
+
+// The storage under test, its endpoint set by each test.
+const storage = new Storage();
+const initialize = (...args) => storage.initialize(...args);
+const initializeIntake = (...args) => storage.initializeIntake(...args);
+const uploadToIPFS = (...args) => storage.uploadToIPFS(...args);
+const uploadArtefact = (...args) => storage.uploadArtefact(...args);
+const uploadHeld = () => storage.uploadHeld();
+const heldBlobs = () => storage.heldBlobs();
+const heldEntry = (key) => storage.heldEntry(key);
+const heldBlob = (cid) => storage.heldBlob(cid);
+const releaseHeld = (cids) => storage.releaseHeld(cids);
 import { configureHeldCache } from '../heldCache.js';
 
 const requests = [];

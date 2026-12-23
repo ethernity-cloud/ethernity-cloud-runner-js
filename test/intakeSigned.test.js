@@ -7,10 +7,16 @@
 import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import {
-  initialize, initializeIntake, uploadToIPFS, flushPending, deliverSigned, intakeNetwork,
-  ownerSignatureMessage, OWNER_SIGNATURE_HEADER, INTAKE_UNSIGNED_PATH
-} from '../ipfs.js';
+import { Storage, ownerSignatureMessage, OWNER_SIGNATURE_HEADER, INTAKE_UNSIGNED_PATH } from '../ipfs.js';
+
+// The storage under test, its endpoint set by each test.
+const storage = new Storage();
+const initialize = (...args) => storage.initialize(...args);
+const initializeIntake = (...args) => storage.initializeIntake(...args);
+const uploadToIPFS = (...args) => storage.uploadToIPFS(...args);
+const flushPending = (...args) => storage.flushPending(...args);
+const deliverSigned = (...args) => storage.deliverSigned(...args);
+const intakeNetwork = () => storage.intakeNetwork();
 
 const requests = [];
 let answer = () => ({ status: 200, body: '{}' });

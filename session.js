@@ -75,9 +75,16 @@ export const SESSION_ERROR_CODE_NAMES = {
 };
 
 export class EthernityCloudSession {
-  constructor(runner, orderId) {
+  // The handle of the session of `record`'s request (runner.newRecord),
+  // copied here: the chain, the PoX and the account of the request, its
+  // challenge, its trustedzone's certificate and key set, the storage its
+  // files went to and the PoX it went through. It reads no field of
+  // `runner`; it calls the runner's _sealArtefact, getResultFromOrder,
+  // readOrder and dispatchECEvent with its record.
+  constructor(runner, record) {
     this.runner = runner;
-    this.orderId = Number(orderId);
+    this.record = { ...record, secureLock: { ...record.secureLock }, trustedZone: { ...record.trustedZone } };
+    this.orderId = Number(record.orderId);
     this.outputs = [];
     this.closed = false;
     // The verified start: { taskWallet }, null until SessionStarted has been
@@ -98,18 +105,18 @@ export class EthernityCloudSession {
     this.ownerSignature = undefined;
   }
 
-  static async create(runner, orderId) {
-    const session = new EthernityCloudSession(runner, orderId);
-    const contract = runner.protocolContract.getContract();
+  static async create(runner, record) {
+    const session = new EthernityCloudSession(runner, record);
+    const contract = session.record.poxContract.getContract();
     // Retried: the order was placed moments ago (runner.readOrder).
-    const order = await runner.readOrder(session.orderId);
+    const order = await runner.readOrder(session.record, session.orderId);
     session.doReq = Number(order[2]);
     const doreq = await contract._getDORequest(session.doReq);
     session.durationHours = Number(doreq[5]);
     session.startedAt = Date.now();
     session.deadline = session.startedAt + session.durationHours * 3600 * 1000;
-    session.sessions = await runner.sessionContract();
-    const secrets = await openResultKeyStore().get(runner.resultKeyName());
+    session.sessions = contract;
+    const secrets = await openResultKeyStore().get(runner.resultKeyName(session.record));
     if (!secrets) {
       throw new SessionError(`the challenge of order ${session.orderId}'s request is not in the result key store (${openResultKeyStore().location()})`);
     }
@@ -121,12 +128,12 @@ export class EthernityCloudSession {
 
   // The order the session's tags name, with the task wallet of its start.
   _order(taskWallet) {
-    const { chainId, pox } = this.runner.binding;
+    const { chainId, pox } = this.record;
     return { chainId, pox, orderId: this.orderId, taskWallet };
   }
 
   _provider() {
-    return this.runner.protocolContract.getProvider();
+    return this.record.poxContract.getProvider();
   }
 
   /** The session's verified start, { taskWallet }, or null: not started yet,
@@ -142,7 +149,7 @@ export class EthernityCloudSession {
     const { taskWallet, attestation } = logs[0].args;
     const why = await startCheck({
       attestation: ethers.getBytes(attestation),
-      keyPem: this.runner.enclavePublicKey,
+      keyPem: this.record.trustedZone.certificate,
       key: this.proofKey,
       order: this._order(taskWallet)
     });
@@ -179,7 +186,7 @@ export class EthernityCloudSession {
     if (this.closed) return false;
     let status;
     try {
-      status = Number((await this.runner.protocolContract.getContract()._getOrder(this.orderId))[4]);
+      status = Number((await this.record.poxContract.getContract()._getOrder(this.orderId))[4]);
     } catch (e) { return false; }
     return status === 1 && Date.now() < this.deadline;
   }
@@ -187,7 +194,7 @@ export class EthernityCloudSession {
   async getStatus() {
     let status = -1;
     try {
-      status = Number((await this.runner.protocolContract.getContract()._getOrder(this.orderId))[4]);
+      status = Number((await this.record.poxContract.getContract()._getOrder(this.orderId))[4]);
     } catch (e) { /* unreadable */ }
     const acked = this.outputs.filter((o) => o.ack >= 0).map((o) => o.ack);
     return {
@@ -213,11 +220,12 @@ export class EthernityCloudSession {
       not committed without its bytes in place, and the input can be sent
       again. */
   async _lodgeInput(cid) {
-    const network = ipfsClient.intakeNetwork();
-    if (network === null || !this.runner.walletContext) return false;
+    const { storage, poxContract } = this.record;
+    const network = storage ? storage.intakeNetwork() : null;
+    if (network === null || !poxContract.walletContext) return false;
     if (this.ownerSignature === undefined) {
       try {
-        this.ownerSignature = await this.runner.walletContext.signMessage(ipfsClient.ownerSignatureMessage(network, this.doReq));
+        this.ownerSignature = await poxContract.walletContext.signMessage(ipfsClient.ownerSignatureMessage(network, this.doReq));
       } catch (e) {
         this.ownerSignature = null;
         this.runner.dispatchECEvent(
@@ -225,7 +233,7 @@ export class EthernityCloudSession {
       }
     }
     if (!this.ownerSignature) return false;
-    const { delivered, refused } = await ipfsClient.deliverSigned(this.doReq, [cid], this.ownerSignature);
+    const { delivered, refused } = await storage.deliverSigned(this.doReq, [cid], this.ownerSignature);
     if (delivered.includes(cid)) return true;
     if (String(refused[cid]).includes(ipfsClient.INTAKE_UNSIGNED_PATH)) {
       this.runner.dispatchECEvent(`Session input ${this.inputSeq}: the intake takes no lodged bytes; delivered after its row`, 2);
@@ -262,7 +270,7 @@ export class EthernityCloudSession {
     // The input sealed for the enclave and its CID through the configured
     // storage; _sealArtefact throws when the storage does not take it, before
     // any transaction.
-    const { cid } = await this.runner._sealArtefact(String(data), KIND.sessionInput, this.orderId);
+    const { cid } = await this.runner._sealArtefact(this.record, String(data), KIND.sessionInput, this.orderId);
     const pointer = ipfsClient.cidPointer(cid);
     const row = await inputRow({
       seq: this.inputSeq,
@@ -278,9 +286,9 @@ export class EthernityCloudSession {
     const lodged = await this._lodgeInput(cid);
     const tx = await withGasHeadroom(this.sessions.addInput, [this.orderId, row]);
     await waitForReceipt(this._provider(), tx.hash);
-    if (!lodged) await ipfsClient.flushPending(this.doReq, [cid]);
+    if (!lodged) await this.record.storage.flushPending(this.doReq, [cid]);
     // An input the held cache carried is referenced on chain now.
-    await ipfsClient.releaseHeld([cid]);
+    await this.record.storage.releaseHeld([cid]);
     const seq = this.inputSeq;
     this.inputSeq += 1;
     this.runner.dispatchECEvent(`Session input ${seq} committed (${cid})`);
@@ -293,7 +301,7 @@ export class EthernityCloudSession {
       when none served them. */
   async _fetchObject(cid) {
     try {
-      return utf8Bytes(await ipfsClient.getFromIPFS(cid, Date.now()));
+      return utf8Bytes(await this.record.storage.getFromIPFS(cid, Date.now()));
     } catch (e) {
       return null;
     }
@@ -430,7 +438,7 @@ export class EthernityCloudSession {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
       try {
-        const status = Number((await this.runner.protocolContract.getContract()._getOrder(this.orderId))[4]);
+        const status = Number((await this.record.poxContract.getContract()._getOrder(this.orderId))[4]);
         if (status !== 1) break;
       } catch (e) { /* transient read failure */ }
       await this.pollOutputs();
@@ -442,9 +450,7 @@ export class EthernityCloudSession {
       return null;
     }
     try {
-      this.runner.orderId = this.orderId;
-      const result = await this.runner.getResultFromOrder();
-      return result;
+      return await this.runner.getResultFromOrder({ ...this.record, orderId: this.orderId });
     } catch (e) {
       this.runner.dispatchECEvent(`Session final result not readable: ${e.message}`, 2);
       return null;

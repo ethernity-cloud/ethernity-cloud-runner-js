@@ -120,21 +120,24 @@ const storedResult = async ({ challenge, enclaveChallenge, code, field2, version
 const resultRunner = (stored, resultTxt, reads) => {
   const runner = new EthernityCloudRunner('LOCAL');
   runner.dispatchECEvent = () => {};
-  runner.orderId = 7;
-  runner.binding = { chainId: 31337n, pox: POX, account: ACCOUNT };
-  runner.challengeDigest = DIGEST;
-  runner.resultDeadline = Date.now() - 1;
-  runner.tokenContract = { contractAddress: () => '0x0000000000000000000000000000000000000002' };
-  runner.protocolContract = {
-    getResultFromOrder: async () => stored,
-    getContract: () => ({ target: POX }),
-    getProvider: () => ({ getNetwork: async () => ({ chainId: 31337n }) })
+  const record = {
+    ...runner.newRecord(),
+    orderId: 7,
+    chainId: 31337n,
+    pox: POX,
+    account: ACCOUNT,
+    challenge: { line: null, cid: null, digest: DIGEST },
+    resultDeadline: Date.now() - 1,
+    poxContract: {
+      deployment: { pox: POX, token: '0x0000000000000000000000000000000000000002' },
+      getContract: () => ({ _getResultFromOrder: async () => stored })
+    }
   };
-  runner.readResultFile = async (cid) => {
+  runner.readResultFile = async (r, cid) => {
     reads.push(cid);
     return resultTxt;
   };
-  return runner;
+  return { getResultFromOrder: () => runner.getResultFromOrder(record) };
 };
 
 test('the result of a suite-2 order opens with the result key of its request: result-seal.json hello', async (t) => {

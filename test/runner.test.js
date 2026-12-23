@@ -2,7 +2,6 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import EthernityCloudRunner from '../runner.js';
 import { ECAddress, ECError } from '../enums.js';
-import { isInitialized } from '../ipfs.js';
 
 // A provider that answers the chain id and nothing else: the runner reads it
 // to resolve the network and makes no other call before the storage is chosen.
@@ -14,7 +13,7 @@ test('a network without an intake route refuses to run with no storage configure
   const runner = new EthernityCloudRunner(ECAddress.IOTEX.TESTNET_ADDRESS, { provider: providerOn(4690) }, 4690);
   await runner.resolveNetworkContext();
   assert.equal(runner.networkConfig.agentNetwork, null);
-  assert.equal(isInitialized(), false);
+  assert.equal(runner.storage, null);
   assert.throws(
     () => runner.initializeDefaultStorage(),
     (e) => {
@@ -24,7 +23,7 @@ test('a network without an intake route refuses to run with no storage configure
       return true;
     }
   );
-  assert.equal(isInitialized(), false);
+  assert.equal(runner.storage, null);
 });
 
 test('a network with an agent network name gets the intake by default', async () => {
@@ -36,14 +35,17 @@ test('a network with an agent network name gets the intake by default', async ()
     await runner.resolveNetworkContext();
     assert.equal(runner.networkConfig.agentNetwork, agentNetwork);
     runner.initializeDefaultStorage();
-    assert.equal(isInitialized(), true);
+    assert.equal(runner.storage.intakeNetwork(), agentNetwork);
   }
 });
 
 test('a storage configured before run() takes precedence on every network', async () => {
   const runner = new EthernityCloudRunner(ECAddress.IOTEX.TESTNET_ADDRESS, { provider: providerOn(4690) }, 4690);
   await runner.resolveNetworkContext();
+  await runner.initializeStorage('http://127.0.0.1:9');
+  const { storage } = runner;
   assert.doesNotThrow(() => runner.initializeDefaultStorage());
+  assert.equal(runner.storage, storage);
 });
 
 // cancelUnclaimedRequest, on a stand-in for the runner: the protocol contract

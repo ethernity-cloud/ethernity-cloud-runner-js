@@ -63,7 +63,6 @@ test('inputData must be a string', async () => {
 // getOrderResult runs as written.
 const chainResult = (taskCode, taskCodeName, value) => {
   const runner = new EthernityCloudRunner('LOCAL');
-  runner.orderId = 12;
   runner.getResultFromOrder = async () => ({
     success: true, resultTaskCode: taskCodeName, resultTaskCodeInt: taskCode, result: value
   });
@@ -72,7 +71,7 @@ const chainResult = (taskCode, taskCodeName, value) => {
 
 test('an order result with task code 0 succeeds', async () => {
   const runner = chainResult(0, 'SUCCESS', 'ok');
-  await runner.getOrderResult();
+  await runner.getOrderResult({ ...runner.newRecord(), orderId: 12 });
   assert.equal(runner.getStatus(), ECStatus.SUCCESS);
   assert.equal(await runner.getResult(), 'ok');
 });
@@ -80,7 +79,7 @@ test('an order result with task code 0 succeeds', async () => {
 test('an order result with a non-zero task code is an error that keeps the report', async () => {
   const report = "BASE_EXCEPTION: RuntimeError('ESR is not enabled')\nTraceback ...";
   const runner = chainResult(4, 'BASE_EXCEPTION', report);
-  await runner.getOrderResult();
+  await runner.getOrderResult({ ...runner.newRecord(), orderId: 12 });
   assert.equal(runner.getStatus(), ECStatus.ERROR);
   assert.match(runner.getLastError(), /BASE_EXCEPTION \(4\)/);
   assert.equal(await runner.getResult(), report);
@@ -89,25 +88,30 @@ test('an order result with a non-zero task code is an error that keeps the repor
 test('an input dataset is stored sealed as an input of suite 2 and named with its sha256', async (t) => {
   const ks = specOrSkip(t, 'key-set.json');
   if (!ks) return;
-  ipfsClient.initializeIntake('bloxberg_testnet');
+  const storage = new ipfsClient.Storage();
+  storage.initializeIntake('bloxberg_testnet');
   const runner = new EthernityCloudRunner('LOCAL');
-  runner.enclaveKeySet = { publicKey: hexToBytes(ks.vectors.images.trustedzone.publicKey), keyVersion: 1 };
-  runner.binding = { chainId: 31337n, pox: '0x5fc8d32690cc91d4c39d9d3abcbd16989f875707', account: '0xF79648481c486406F0872401bDCfdA2d6152a6E1' };
-  runner.challengeDigest = new Uint8Array(32).fill(7);
-  runner.inputData = 'the dataset';
-  const metadata = await runner.getV3InputMedata();
-  assert.equal(metadata, `v4:${runner.fileSetHash}:${sha256('the dataset')}`);
+  const record = {
+    ...runner.newRecord({ inputData: 'the dataset' }),
+    storage,
+    chainId: 31337n,
+    pox: '0x5fc8d32690cc91d4c39d9d3abcbd16989f875707',
+    account: '0xF79648481c486406F0872401bDCfdA2d6152a6E1',
+    challenge: { line: null, cid: null, digest: new Uint8Array(32).fill(7) },
+    trustedZone: { name: null, imageHash: null, certificate: null, keySet: { publicKey: hexToBytes(ks.vectors.images.trustedzone.publicKey), keyVersion: 1 } }
+  };
+  const metadata = await runner.getV3InputMedata(record);
+  assert.equal(metadata, `v4:${record.inputCid}:${sha256('the dataset')}`);
   assert.deepEqual(readSuitePrefix(metadata), { suite: 2, session: false });
-  assert.match(runner.fileSetHash, /^bafkrei[a-z2-7]{52}$/);
+  assert.match(record.inputCid, /^bafkrei[a-z2-7]{52}$/);
 });
 
 test('no input, or a session, is the empty input metadata of suite 2', async () => {
   const runner = new EthernityCloudRunner('LOCAL');
-  runner.inputData = null;
-  assert.equal(await runner.getV3InputMedata(), `v4::${ZERO_CHECKSUM}`);
-  runner.inputData = 'ignored by a session';
-  runner._sessionRequest = true;
-  assert.equal(await runner.getV3InputMedata(), `v4s::${ZERO_CHECKSUM}`);
-  assert.deepEqual(readSuitePrefix(await runner.getV3InputMedata()), { suite: 2, session: true });
-  assert.equal(runner.fileSetHash, '');
+  const task = runner.newRecord();
+  assert.equal(await runner.getV3InputMedata(task), `v4::${ZERO_CHECKSUM}`);
+  const session = runner.newRecord({ inputData: 'ignored by a session', session: true });
+  assert.equal(await runner.getV3InputMedata(session), `v4s::${ZERO_CHECKSUM}`);
+  assert.deepEqual(readSuitePrefix(await runner.getV3InputMedata(session)), { suite: 2, session: true });
+  assert.equal(session.inputCid, '');
 });
