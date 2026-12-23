@@ -1,0 +1,539 @@
+// One transaction for one purpose.
+//
+// A send is { what, build, effect, depth }: `what`, the text of its purpose;
+// `build()`, the call that serves it ({ to, data }); `effect(block)`, whether
+// the purpose stands on chain at that block: a value other than null and
+// false where it does (the add's is its request's id), false where it does
+// not, and chainReads.NotHeld, or any other error of a read, where the reads
+// decide nothing; `depth`, the blocks below the head (or 'finalized') at
+// which the wallet's count and the effect are judged where no receipt
+// decides (0: the head). Sender.send takes it to its end:
+//
+// 1. The gas is estimated. An estimate that reverts is refused only where
+//    the call reverts at the head read before it too (SendRefused with the
+//    revert's reason); an estimate a replica behind answered says nothing,
+//    and it is made again at the next poll.
+// 2. Where the program holds the key (a signer with a signingKey), the nonce
+//    is chosen under a lock of the process for each chain and account: the
+//    larger of the wallet's pending count and one past the highest nonce of a
+//    send open there, so the runners of one program on one wallet take two
+//    nonces. The transaction is signed, and its hash and bytes kept, before
+//    the bytes are handed over with provider.send. Another signer (a browser
+//    wallet) gives a hash or an error: through sendUncheckedTransaction where
+//    it has it; an error whose info.sendTransactionHash is set is a hash. Its
+//    nonce is read from eth_getTransactionByHash once a node answers; until
+//    then the receipt and the effect alone decide.
+// 3. Not taken, and only then an error of the send (SendRefused): the
+//    wallet's own refusal (ACTION_REJECTED), an estimate that reverts at the
+//    head too, the fee ceiling (FeeCeilingError), a hand-over no node
+//    received (a refused connection, a name that does not resolve, an HTTP
+//    429), a node's answer to the first hand-over that names its own
+//    refusal. Answers that the nonce is used or the transaction known
+//    (NOT_REFUSED) are no refusal: the node may have mined these very bytes.
+//    A nonce held in the pool by another transaction of the wallet
+//    (NONCE_HELD) is passed over: the call is signed at the next nonce,
+//    NEXT_NONCE_ATTEMPTS times at most.
+// 4. Settling, every POLL_SECONDS: the receipt of any of the send's hashes
+//    decides first, status 1 landed, status 0 reverted (SendReverted, the
+//    reason read by replaying the call at its block). Without one, at the
+//    block the send is judged at: the wallet's count there at or below the
+//    nonce is pending, and the kept bytes are handed over again every
+//    REHAND_SECONDS; above the nonce, the effect decides: landed (a wallet
+//    that sped the transaction up gave it another hash), or lost, and only
+//    then the purpose is sent again, as a new transaction; another signer's
+//    lost send is not sent again: the customer replaced or cancelled it in
+//    the wallet. Where the wallet gave neither a hash nor a refusal, the
+//    effect alone is looked for over UNSEEN_SECONDS of chain time and the
+//    send's depth. A read that fails, or that a replica answers for a block
+//    it does not hold, decides nothing.
+// 5. The wait has no end of its own: after RECEIPT_NOTICE_SECONDS without a
+//    receipt T2 is told, and while the newest block's number has not moved
+//    for STILL_SECONDS of the steady clock T1, each once a minute. Where the
+//    program holds the key, the fees follow EIP-1559 and the newest base fee
+//    is above the open send's maxFeePerGas, the call is signed again at the
+//    same nonce at that base fee's fee, at least 12.5 % above the last,
+//    within the ceiling; a receipt of any of its hashes lands the send. The
+//    wait ends where the run ends (`ended()`): an Error whose code is
+//    ECError.CLOSED, naming the hash handed over.
+import { ethers } from 'ethers';
+import { ChainReads, Clock } from './chainReads.js';
+import { ECError } from './enums.js';
+import { providerMessage } from './utils.js';
+
+export const POLL_SECONDS = 5;
+export const REHAND_SECONDS = 30;
+export const RECEIPT_NOTICE_SECONDS = 60;
+export const STILL_SECONDS = 180;
+export const NOTICE_EVERY_SECONDS = 60;
+export const NEXT_NONCE_ATTEMPTS = 20;
+export const HANDOVER_ATTEMPTS = 5;
+export const HANDOVER_RETRY_SECONDS = 1;
+// The chain time a wallet that gave neither a hash nor a refusal is watched
+// for the send's effect.
+export const UNSEEN_SECONDS = 120;
+// What a node answers, in lower case, to bytes it may have mined: no refusal.
+export const NOT_REFUSED = ['nonce too low', 'nonce is too low', 'oldnonce', 'already known', 'already imported', 'known transaction'];
+// What a node answers, in lower case, to a nonce another transaction holds in its pool.
+export const NONCE_HELD = ['replacement transaction underpriced', 'same nonce in the queue'];
+// The least step of a fee signed again at the same nonce: 12.5 %, as 9 / 8.
+const FEE_STEP = [9n, 8n];
+// The gas of a send: the estimate and a quarter on top, for the state moving before its block.
+const GAS_MARGIN = [5n, 4n];
+// The environment variable that names the fee ceiling, a positive whole
+// number of gwei, where setMaxFeePerGas gave none.
+export const MAX_FEE_PER_GAS_ENV = 'ECLD_MAX_FEE_PER_GAS';
+
+export const T1 = (s, n) => `The chain has made no block for ${s} s (the newest is ${n}). Nothing is sent again; the run goes on with the next block.`;
+export const T2 = (what, hash, s) => `${what}: transaction ${hash} has no receipt after ${s} s; it is waited for and not sent a second time.`;
+
+// A send no node took: nothing of it is on chain.
+export class SendRefused extends Error {
+  constructor(what, reason) {
+    super(`${what}: the transaction was not taken (${reason}). Nothing was sent.`);
+    this.name = 'SendRefused';
+    this.what = what;
+    this.reason = reason;
+  }
+}
+
+// A send mined reverted.
+export class SendReverted extends Error {
+  constructor(what, reason, transactionHash) {
+    super(`${what}: transaction ${transactionHash} was mined and reverted (${reason}).`);
+    this.name = 'SendReverted';
+    this.what = what;
+    this.reason = reason;
+    this.transactionHash = transactionHash;
+  }
+}
+
+// A fee above the ceiling of a key the program holds: the send is not made.
+export class FeeCeilingError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'FeeCeilingError';
+  }
+}
+
+// The error of a send or a wait that close() ended: its code is
+// ECError.CLOSED; it names the hash handed over, where one was.
+export const runEnded = (transactionHash = null) => {
+  const sent = transactionHash ? ` Transaction ${transactionHash} was handed over and may be mined.` : '';
+  return Object.assign(new Error(`The run has ended: nothing more is sent.${sent}`), { code: ECError.CLOSED, transactionHash });
+};
+
+// The nonces of the sends open in this process, by chain id and account, and
+// the chain of promises under which one is chosen.
+const OPEN = new Map();
+let nonceLock = Promise.resolve();
+const underNonceLock = (fn) => {
+  const run = nonceLock.then(fn);
+  nonceLock = run.catch(() => {});
+  return run;
+};
+
+const lower = (error) => String(providerMessage(error)).toLowerCase();
+const names = (message, texts) => texts.some((text) => message.includes(text));
+const codeOf = (error) => error && (error.code || (error.cause && error.cause.code) || (error.error && error.error.code));
+
+// Whether a hand-over's error shows that no node took it: a connection
+// refused, a name that does not resolve, an HTTP 429. Every other error may
+// follow the node's receipt of the request.
+export const untaken = (error) => {
+  const code = codeOf(error);
+  if (code === 'ECONNREFUSED' || code === 'ENOTFOUND') return true;
+  const status = error && ((error.response && error.response.statusCode) || error.status);
+  if (status === 429) return true;
+  return Boolean(error && error.info && String(error.info.responseStatus || '').startsWith('429'));
+};
+
+// `wei` in gwei as exact decimal text, without trailing zeros.
+const gwei = (wei) => {
+  const whole = wei / 10n ** 9n;
+  const fraction = (wei % 10n ** 9n).toString().padStart(9, '0').replace(/0+$/, '');
+  return fraction ? `${whole}.${fraction}` : `${whole}`;
+};
+
+export class Sender {
+  // The sends of a runner on network `entry` through `provider` and
+  // `signer`, told through `told(text)`; `ended()` answers whether the run
+  // has ended, `clock` gives the steady clock and the waits, and
+  // `maxFeePerGasGwei()` the ceiling setMaxFeePerGas gave, null for none.
+  constructor({ provider, signer, entry, told = () => {}, ended = () => false, clock = new Clock(), maxFeePerGasGwei = () => null }) {
+    this.provider = provider;
+    this.signer = signer;
+    this.entry = entry;
+    this.told = told;
+    this.ended = ended;
+    this.clock = clock;
+    this.maxFeePerGasGwei = maxFeePerGasGwei;
+    this.reads = new ChainReads(provider, clock, ended);
+    // Whether the program holds the key: it signs and hands the bytes over.
+    this.held = Boolean(signer && signer.signingKey);
+  }
+
+  async account() {
+    if (!this.address) this.address = await this.signer.getAddress();
+    return this.address;
+  }
+
+  ensureRunning(transactionHash = null) {
+    if (this.ended()) throw runEnded(transactionHash);
+  }
+
+  // `send` to its end: { receipt, effect, transactionHash }, or
+  // SendRefused, SendReverted, FeeCeilingError, the error of runEnded. A
+  // purpose judged lost is sent again as a new transaction,
+  // NEXT_NONCE_ATTEMPTS times at most.
+  async send(send) {
+    for (let attempt = 0; attempt < NEXT_NONCE_ATTEMPTS; attempt += 1) {
+      const opened = this.held ? await this.open(send) : await this.openUnsigned(send);
+      let landed;
+      try {
+        landed = await this.settle(send, opened);
+      } finally {
+        this.close(opened);
+      }
+      if (landed) return landed;
+    }
+    throw new SendRefused(send.what, `it was lost ${NEXT_NONCE_ATTEMPTS} times`);
+  }
+
+  // The fee ceiling of a type-2 send, in wei, and what set it.
+  feeCeiling() {
+    const given = this.maxFeePerGasGwei();
+    if (given != null) return [BigInt(given) * 10n ** 9n, 'set with setMaxFeePerGas'];
+    const value = typeof process !== 'undefined' && process.env ? process.env[MAX_FEE_PER_GAS_ENV] : undefined;
+    if (value) {
+      const whole = /^[0-9]{1,30}$/.test(value) ? BigInt(value) : 0n;
+      if (whole === 0n) {
+        throw new FeeCeilingError(`The environment variable ${MAX_FEE_PER_GAS_ENV} is ${JSON.stringify(value)}, which is not a positive whole number of gwei, so the transaction was not sent. Set it to the fee ceiling in whole gwei, or unset it to send within the network's default.`);
+      }
+      return [whole * 10n ** 9n, `set by the environment variable ${MAX_FEE_PER_GAS_ENV}`];
+    }
+    return [BigInt(this.entry.maxFeePerGasGwei) * 10n ** 9n, "the network's default"];
+  }
+
+  // The fee fields of a send of a key the program holds: on a network whose
+  // entry says EIP-1559 type 2, the priority fee and a maxFeePerGas of the
+  // base fee and a tenth of it, plus the priority fee, refused above the
+  // ceiling (FeeCeilingError); elsewhere the entry's gas price.
+  async feeFields(baseFee = null) {
+    if (!this.entry.eip1559) return { type: 0, gasPrice: this.entry.gasPriceWei };
+    const [ceiling, source] = this.feeCeiling();
+    const base = baseFee ?? (await this.reads.head()).baseFee ?? 0n;
+    const priority = BigInt(this.entry.priorityFeeGwei) * 10n ** 9n;
+    const maxFeePerGas = (base * 11n) / 10n + priority;
+    if (maxFeePerGas > ceiling) {
+      throw new FeeCeilingError(`The network's base fee is ${gwei(base)} gwei; the maxFeePerGas computed for the transaction, ${gwei(maxFeePerGas)} gwei (the base fee plus 10 %, plus the priority fee of ${gwei(priority)} gwei), is above the fee ceiling of ${gwei(ceiling)} gwei (${source}), so the transaction was not sent. To send at this fee, raise the ceiling with setMaxFeePerGas(gwei) or, where that was not called, with the environment variable ${MAX_FEE_PER_GAS_ENV} (a whole number of gwei).`);
+    }
+    return { type: 2, maxFeePerGas, maxPriorityFeePerGas: priority };
+  }
+
+  // The gas of `call`: its estimate and GAS_MARGIN on top. An estimate that
+  // reverts where the call reverts at the head too is SendRefused; one whose
+  // call does not is made again at the next poll.
+  async estimate(send, call) {
+    const from = await this.account();
+    for (;;) {
+      this.ensureRunning();
+      let head = null;
+      try {
+        head = (await this.reads.head()).number;
+        const estimate = await this.provider.estimateGas({ from, ...call });
+        return (estimate * GAS_MARGIN[0]) / GAS_MARGIN[1];
+      } catch (estimated) {
+        if (estimated.code === 'CALL_EXCEPTION' && head !== null) {
+          try {
+            await this.provider.call({ from, ...call, blockTag: head });
+          } catch (reverted) {
+            if (reverted.code === 'CALL_EXCEPTION') throw new SendRefused(send.what, providerMessage(reverted));
+          }
+        }
+      }
+      await this.clock.sleep(POLL_SECONDS);
+    }
+  }
+
+  key() {
+    return `${this.entry.chainId}|${String(this.address).toLowerCase()}`;
+  }
+
+  // The largest of the pending count, `least` and one past the highest
+  // nonce of a send open in this process on the chain and the account, kept
+  // open.
+  chooseNonce(least) {
+    return underNonceLock(async () => {
+      const pending = await this.reads.count(await this.account(), 'pending');
+      const held = OPEN.get(this.key()) || new Set();
+      OPEN.set(this.key(), held);
+      const nonce = Math.max(pending, least, ...[...held].map((n) => n + 1));
+      held.add(nonce);
+      return nonce;
+    });
+  }
+
+  close(opened) {
+    if (opened.nonce !== null && this.held) {
+      const held = OPEN.get(this.key());
+      if (held) held.delete(opened.nonce);
+    }
+  }
+
+  // Signs `call` at the open send's nonce and gas with `fee`, kept in
+  // opened.signed as [hash, bytes, maxFeePerGas or null].
+  async sign(call, opened, fee) {
+    const raw = await this.signer.signTransaction({ ...call, nonce: opened.nonce, gasLimit: opened.gas, chainId: this.entry.chainId, ...fee });
+    const entry = [ethers.keccak256(raw), raw, fee.maxFeePerGas ?? null];
+    opened.signed.push(entry);
+    return entry;
+  }
+
+  // The send signed at a nonce of its own and handed over.
+  async open(send) {
+    const call = await send.build();
+    const gas = await this.estimate(send, call);
+    const fee = await this.feeFields();
+    let least = 0;
+    for (let attempt = 0; attempt < NEXT_NONCE_ATTEMPTS; attempt += 1) {
+      this.ensureRunning();
+      const opened = { nonce: await this.chooseNonce(least), gas, call, signed: [], handedAt: null, rehandedAt: null, unseen: false };
+      const [hash, raw] = await this.sign(call, opened, fee);
+      let taken;
+      try {
+        taken = await this.handOver(send, hash, raw, true);
+      } catch (error) {
+        this.close(opened);
+        throw error;
+      }
+      if (taken) {
+        opened.handedAt = this.clock.now();
+        opened.rehandedAt = opened.handedAt;
+        return opened;
+      }
+      this.close(opened);
+      least = opened.nonce + 1;
+    }
+    throw new SendRefused(send.what, `another transaction held each of ${NEXT_NONCE_ATTEMPTS} nonces`);
+  }
+
+  // Hands `raw` to the node: true once a node may hold it, false where
+  // another transaction holds its nonce (NONCE_HELD). SendRefused where no
+  // node received it or the first hand-over is refused; a later hand-over
+  // decides nothing.
+  async handOver(send, hash, raw, first) {
+    let untakenError = null;
+    for (let attempt = 0; attempt < HANDOVER_ATTEMPTS; attempt += 1) {
+      this.ensureRunning(first ? null : hash);
+      try {
+        await this.provider.send('eth_sendRawTransaction', [raw]);
+        return true;
+      } catch (error) {
+        if (untaken(error)) {
+          untakenError = error;
+        } else {
+          const message = lower(error);
+          if (names(message, NOT_REFUSED)) return true;
+          if (names(message, NONCE_HELD)) return false;
+          if (!first) return true;
+          if (error.error || (error.info && error.info.error)) throw new SendRefused(send.what, providerMessage(error));
+          return true;
+        }
+      }
+      if (!first) return true;
+      await this.clock.sleep(HANDOVER_RETRY_SECONDS);
+    }
+    throw new SendRefused(send.what, `no node received it (${providerMessage(untakenError)})`);
+  }
+
+  // The send of another signer, which signs and hands it over itself: its
+  // hash, or a hash its error carries, or neither (opened.unseen).
+  async openUnsigned(send) {
+    const call = await send.build();
+    const gas = await this.estimate(send, call);
+    this.ensureRunning();
+    const tx = { from: await this.account(), ...call, gasLimit: gas };
+    let hash = null;
+    try {
+      hash = typeof this.signer.sendUncheckedTransaction === 'function'
+        ? await this.signer.sendUncheckedTransaction(tx)
+        : (await this.signer.sendTransaction(tx)).hash;
+    } catch (error) {
+      if (error && error.code === 'ACTION_REJECTED') throw new SendRefused(send.what, 'the wallet refused it');
+      if (untaken(error)) throw new SendRefused(send.what, `no node received it (${providerMessage(error)})`);
+      hash = (error && error.info && error.info.sendTransactionHash) || null;
+    }
+    const opened = { nonce: null, gas, call, signed: hash ? [[hash, null, null]] : [], handedAt: this.clock.now(), rehandedAt: null, unseen: !hash };
+    if (opened.unseen) {
+      const head = await this.reads.head();
+      opened.unseenFrom = head;
+    }
+    return opened;
+  }
+
+  async receiptOf(opened) {
+    for (const [hash] of [...opened.signed].reverse()) {
+      let receipt = null;
+      try {
+        receipt = await this.reads.receipt(hash);
+      } catch (error) {
+        receipt = null;
+      }
+      if (receipt) return [hash, receipt];
+    }
+    return null;
+  }
+
+  // The reason a mined send reverted, read by replaying its call at its block.
+  async reason(send, receipt) {
+    try {
+      await this.provider.call({ from: await this.account(), ...(await send.build()), blockTag: Number(BigInt(receipt.blockNumber)) });
+    } catch (reverted) {
+      if (reverted.code === 'CALL_EXCEPTION') return providerMessage(reverted);
+      return `its reason was not read: ${providerMessage(reverted)}`;
+    }
+    return 'the replayed call does not revert';
+  }
+
+  lastHash(opened) {
+    return opened.signed.length ? opened.signed[opened.signed.length - 1][0] : null;
+  }
+
+  // { receipt, effect, transactionHash } where the purpose stands, null where
+  // it is lost.
+  async settle(send, opened) {
+    let newest = null;
+    let movedAt = this.clock.now();
+    let toldStill = null;
+    let toldWaiting = null;
+    for (;;) {
+      this.ensureRunning(this.lastHash(opened));
+      const found = await this.receiptOf(opened);
+      if (found) {
+        const [hash, receipt] = found;
+        if (Number(BigInt(receipt.status)) === 1) return { receipt, effect: null, transactionHash: hash };
+        throw new SendReverted(send.what, await this.reason(send, receipt), hash);
+      }
+      const now = this.clock.now();
+      let head = null;
+      try {
+        head = await this.reads.head();
+      } catch (error) {
+        head = null;
+      }
+      if (head && head.number !== newest) {
+        newest = head.number;
+        movedAt = now;
+      }
+      if (opened.signed.length && now - opened.handedAt >= RECEIPT_NOTICE_SECONDS && (toldWaiting === null || now - toldWaiting >= NOTICE_EVERY_SECONDS)) {
+        this.told(T2(send.what, this.lastHash(opened), Math.floor(now - opened.handedAt)));
+        toldWaiting = now;
+      }
+      if (newest !== null && now - movedAt >= STILL_SECONDS && (toldStill === null || now - toldStill >= NOTICE_EVERY_SECONDS)) {
+        this.told(T1(Math.floor(now - movedAt), newest));
+        toldStill = now;
+      }
+      if (head) {
+        const judged = await this.judge(send, opened, head);
+        if (judged === 'lost') return null;
+        if (judged) return judged;
+      }
+      await this.clock.sleep(POLL_SECONDS);
+    }
+  }
+
+  // At the block the send is judged at: the landing where the effect stands
+  // with the count past the nonce, 'lost' where it does not, null where the
+  // send is pending or nothing is decided; a pending send of a key the
+  // program holds is handed over again or signed again at a higher fee.
+  async judge(send, opened, head) {
+    let block;
+    try {
+      block = send.depth ? await this.reads.judged(send.depth) : head.number;
+    } catch (error) {
+      return null;
+    }
+    if (opened.unseen) return this.judgeUnseen(send, opened, head, block);
+    if (opened.nonce === null) {
+      try {
+        const tx = await this.provider.send('eth_getTransactionByHash', [this.lastHash(opened)]);
+        if (tx) opened.nonce = Number(BigInt(tx.nonce));
+      } catch (error) {
+        opened.nonce = null;
+      }
+    }
+    let count = null;
+    if (opened.nonce !== null) {
+      try {
+        count = await this.reads.count(await this.account(), block);
+      } catch (error) {
+        return null;
+      }
+      if (count <= opened.nonce) {
+        if (this.held) await this.keepHanding(send, opened, head);
+        return null;
+      }
+    }
+    let effect;
+    try {
+      effect = await send.effect(block);
+    } catch (error) {
+      return null;
+    }
+    if (effect === null || effect === undefined) return null;
+    if (effect === false) {
+      if (count === null) return null;
+      if (!this.held) {
+        throw new Error(`${send.what}: transaction ${this.lastHash(opened)} was replaced or cancelled in the wallet and is not sent again: look at the wallet's list of transactions and at listRequests() before another run.`);
+      }
+      return 'lost';
+    }
+    return { receipt: null, effect, transactionHash: this.lastHash(opened) };
+  }
+
+  // A wallet that gave neither a hash nor a refusal: its effect at the
+  // judged block lands the send; once UNSEEN_SECONDS of chain time have
+  // passed and the judged block has reached the head the send began at,
+  // without the effect, the run ends.
+  async judgeUnseen(send, opened, head, block) {
+    let effect;
+    try {
+      effect = await send.effect(block);
+    } catch (error) {
+      return null;
+    }
+    if (effect !== null && effect !== undefined && effect !== false) return { receipt: null, effect, transactionHash: null };
+    if (head.timestamp >= opened.unseenFrom.timestamp + UNSEEN_SECONDS && block >= opened.unseenFrom.number) {
+      throw new Error(`${send.what}: the wallet gave neither a transaction hash nor a refusal, and nothing of it stands on chain after ${UNSEEN_SECONDS} s: look at the wallet's list of transactions and at listRequests() before another run.`);
+    }
+    return null;
+  }
+
+  async keepHanding(send, opened, head) {
+    const now = this.clock.now();
+    const lastFee = opened.signed[opened.signed.length - 1][2];
+    if (lastFee !== null && head.baseFee !== null && head.baseFee > lastFee) {
+      let fee = null;
+      try {
+        fee = await this.feeFields(head.baseFee);
+      } catch (error) {
+        if (!(error instanceof FeeCeilingError)) throw error;
+      }
+      if (fee) {
+        const least = (lastFee * FEE_STEP[0] + FEE_STEP[1] - 1n) / FEE_STEP[1];
+        if (fee.maxFeePerGas < least) fee.maxFeePerGas = least;
+        if (fee.maxFeePerGas <= this.feeCeiling()[0]) {
+          const [hash, raw] = await this.sign(opened.call, opened, fee);
+          await this.handOver(send, hash, raw, false);
+          opened.rehandedAt = now;
+          return;
+        }
+      }
+    }
+    if (now - opened.rehandedAt >= REHAND_SECONDS) {
+      const [hash, raw] = opened.signed[opened.signed.length - 1];
+      await this.handOver(send, hash, raw, false);
+      opened.rehandedAt = now;
+    }
+  }
+}

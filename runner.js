@@ -50,6 +50,8 @@ import {
 } from './enums.js';
 import PoxContract, { deploymentOf } from './contract/operation/poxContract.js';
 import { OLDER_CALLS_ABI } from './contract/abi/olderCallsAbi.js';
+import { ChainReads, Clock } from './chainReads.js';
+import { Sender } from './sends.js';
 import PolygonProtocolContract from './contract/operation/polygonProtocolContract.js';
 import { requestEscrow } from './contract/operation/requestTerms.js';
 import { REGISTRY_KEY_SET_ABI, readKeySets, resolveKeyStore } from './keySet.js';
@@ -236,8 +238,48 @@ class EthernityCloudRunner extends EventTarget {
     // retain the raw walletOptions on the instance so the private key isn't
     // exposed as an extra, easily-serialisable field on the runner.
     this.walletContext = resolveWalletContext(this.entry ? this.entry.rpcUrl : undefined, walletOptions || {});
+    // The steady clock of the runner's waits; close() ends its sends and
+    // waits; the fee ceiling setMaxFeePerGas gave, in gwei, null for none.
+    this.clock = new Clock();
+    this.closed = false;
+    this.maxFeePerGas = null;
     this.resetState();
     this.initializeContracts();
+  }
+
+  // The sends of the runner (sends.Sender) through its PoX contract's
+  // provider and signer, told at WARNING; ended once close() was called.
+  sender() {
+    return new Sender({
+      provider: this.pox.getProvider(),
+      signer: this.pox.getSigner(),
+      entry: this.entry,
+      told: (text) => this.dispatchECEvent(text, ECLog.WARNING),
+      ended: () => this.closed,
+      clock: this.clock,
+      maxFeePerGasGwei: () => this.maxFeePerGas
+    });
+  }
+
+  // The reads of the runner's chain (chainReads.ChainReads), ended once
+  // close() was called.
+  chainReads() {
+    return new ChainReads(this.pox.getProvider(), this.clock, () => this.closed);
+  }
+
+  // Ends the runner's sends and waits: no further transaction is sent, and
+  // every wait ends with an Error whose code is ECError.CLOSED.
+  close() {
+    this.closed = true;
+  }
+
+  // The fee ceiling of a send of a key the program holds on a network whose
+  // fees follow EIP-1559, in whole gwei (sends.Sender.feeCeiling).
+  setMaxFeePerGas(gwei) {
+    if (!Number.isSafeInteger(gwei) || gwei < 1) {
+      throw new TypeError(`setMaxFeePerGas takes a positive whole number of gwei, not ${gwei}`);
+    }
+    this.maxFeePerGas = gwei;
   }
 
   // LOCAL mode task flow: same events as a real run, executed by the local

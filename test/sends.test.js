@@ -1,0 +1,475 @@
+// sends.Sender and chainReads over a stand-in chain (test/helpers/chainStandIn.js)
+// with two replicas, a pool and blocks the test's clock makes every five
+// seconds: each case ends with the number of requests on the chain. The add
+// is the purpose of most cases: its effect is chainReads.requestOf, the
+// request of the wallet whose image string names the challenge, judged
+// eight blocks below the head. A wallet that holds its key (an ethers
+// Wallet) is signed for by the runner; a browser wallet signs and hands
+// over itself.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { ethers } from 'ethers';
+import { Chain, Replica, TestClock } from './helpers/chainStandIn.js';
+import { poxModel, tokenModel } from './helpers/poxModels.js';
+import { POX_ABI } from '../contract/abi/poxAbi.js';
+import { TOKEN_ABI } from '../contract/abi/tokenAbi.js';
+import { ChainReads, Highest, NotHeld, requestOf } from '../chainReads.js';
+import { SendRefused, SendReverted, Sender, T1, T2, FeeCeilingError } from '../sends.js';
+import { ECError, networkEntry } from '../enums.js';
+import { cidv1Raw } from '../ipfs.js';
+import EthernityCloudRunner from '../runner.js';
+
+const KEY = `0x${'11'.repeat(32)}`;
+const WALLET = new ethers.Wallet(KEY).address;
+const POX = '0x692De5b4AB4f782a97CCBf795903824710D4DB71';
+const TOKEN = '0x02882F03097fE8cD31afbdFbB5D72a498B41112c';
+const NODE = `0x${'22'.repeat(20)}`;
+const CID = cidv1Raw(ethers.toUtf8Bytes('the challenge line of the request'));
+const OTHER_CID = cidv1Raw(ethers.toUtf8Bytes('the challenge line of another request'));
+const RESOURCES = [1, 1, 1, 1, 1, 1, 0];
+const pox = new ethers.Interface(POX_ABI);
+const tokenIface = new ethers.Interface(TOKEN_ABI);
+
+// A chain with the token and the PoX, the wallet funded and the PoX
+// approved, its blocks every five seconds; a Sender of the wallet on
+// `network` through it, told into `told`.
+const world = ({ entry = networkEntry('BLOXBERG', 'TESTNET'), chainId = 8995, baseFee = null, signer = null, address = POX, tokenAddress = TOKEN } = {}) => {
+  const clock = new TestClock();
+  const chain = new Chain(clock, chainId, baseFee);
+  const token = chain.deploy(tokenAddress, tokenModel());
+  token.state.balances[WALLET.toLowerCase()] = 10n ** 21n;
+  token.state.allowances[`${WALLET.toLowerCase()}|${address.toLowerCase()}`] = 10n ** 21n;
+  chain.deploy(address, poxModel({ address, token: tokenAddress }));
+  chain.mine();
+  const provider = chain.provider();
+  const told = [];
+  const w = { clock, chain, provider, told, entry, address, tokenAddress };
+  w.signer = signer ? signer(w) : new ethers.Wallet(KEY, provider);
+  w.sender = new Sender({ provider, signer: w.signer, entry, told: (t) => told.push(t), clock });
+  w.contract = new ethers.Contract(address, POX_ABI, provider);
+  chain.every = 5;
+  return w;
+};
+
+const requests = (w) => w.chain.model(w.address).state.requests.length;
+
+// The add of a request whose image string names `cid`, judged eight blocks
+// below the head.
+const add = (w, cid = CID, sender = w.sender) => {
+  const before = requests(w);
+  const reads = new ChainReads(w.provider, w.clock);
+  const metadata1 = `v3:QmImage:etny-pynithy-testnet-pox20:QmCompose:${cid}:`;
+  const data = pox.encodeFunctionData('addDORequestV2', [RESOURCES, 0, 1, 1, 10n ** 19n, 0, 10n ** 18n, 0, 0, metadata1, `v4:QmCode:${'0'.repeat(64)}`, `v4::${'0'.repeat(64)}`, '']);
+  return {
+    what: 'The request',
+    build: () => ({ to: w.address, data }),
+    effect: (block) => requestOf(reads, w.contract, WALLET, cid, before, block),
+    depth: 8
+  };
+};
+
+// The distinct transactions the chain was handed.
+const ours = (w) => [...new Set(w.chain.sent)];
+
+// Every receipt is read from the second replica, which is `blocks` behind.
+const receiptsLate = (w, blocks = 10) => {
+  w.chain.replicas[1].lag = blocks;
+  w.chain.route = (method) => (method === 'eth_getTransactionReceipt' ? 1 : 0);
+};
+
+// Every receipt is read from a third replica, which holds no block past the
+// genesis; the other reads go to the first two in turn.
+const noReceipts = (w) => {
+  const frozen = new Replica();
+  frozen.frozen = 0;
+  w.chain.replicas.push(frozen);
+  let turn = 0;
+  w.chain.route = (method) => (method === 'eth_getTransactionReceipt' ? 2 : (turn++) % 2);
+};
+
+test('a hand-over answered by a time-out and then by nonce too low while the add is mined: one request', async () => {
+  const w = world();
+  receiptsLate(w);
+  w.chain.lostAnswers = 1;
+  const landed = await w.sender.send(add(w));
+  assert.ok(landed.receipt !== null || landed.effect === 0);
+  assert.equal(ours(w).length, 1);
+  assert.ok(w.chain.sent.length >= 2);
+  assert.ok(w.chain.refusals.includes('nonce too low'));
+  assert.equal(requests(w), 1);
+});
+
+test('a chain that makes no block for an hour tells T1 and T2 and sends once: one request', async () => {
+  const w = world();
+  w.chain.every = null;
+  const start = w.clock.now();
+  w.clock.waits.push((now) => {
+    if (now - start >= 3600 && w.chain.every === null) {
+      w.chain.every = 5;
+      w.chain.lastAuto = now;
+    }
+  });
+  const landed = await w.sender.send(add(w));
+  assert.equal(landed.transactionHash, ours(w)[0]);
+  assert.equal(ours(w).length, 1);
+  assert.equal(requests(w), 1);
+  const waiting = w.told.filter((t) => t.startsWith('The request: transaction'));
+  const still = w.told.filter((t) => t.startsWith('The chain has made no block'));
+  assert.equal(waiting[0], T2('The request', ours(w)[0], 60));
+  assert.equal(still[0], T1(180, 1));
+  assert.ok(waiting.length >= 55 && waiting.length <= 61, `${waiting.length}`);
+  assert.ok(still.length >= 50 && still.length <= 58, `${still.length}`);
+});
+
+test('a wallet that replaced the transaction with a higher fee lands by its effect: one request', async () => {
+  const w = world();
+  receiptsLate(w, 10 ** 6);
+  const replaced = [];
+  w.chain.sendHooks.push((hash, handed) => {
+    if (handed === 0 && replaced.length === 0) replaced.push(hash);
+    return null;
+  });
+  const mine = w.chain.mine.bind(w.chain);
+  w.chain.mine = (count = 1) => {
+    for (const [hash, held] of [...w.chain.pool]) {
+      if (replaced.includes(hash)) {
+        w.chain.pool.delete(hash);
+        const other = `0x${'ee'.repeat(32)}`;
+        w.chain.pool.set(other, { ...held });
+        w.chain.transactions.set(other, { ...w.chain.transactions.get(hash) });
+      }
+    }
+    mine(count);
+  };
+  const landed = await w.sender.send(add(w));
+  assert.equal(landed.receipt, null);
+  assert.equal(landed.effect, 0);
+  assert.equal(ours(w).length, 1);
+  assert.equal(requests(w), 1);
+});
+
+test('a transaction of another program at the nonce: the add is lost and sent again once, one request', async () => {
+  const w = world();
+  receiptsLate(w, 10 ** 6);
+  const other = new ethers.Wallet(KEY);
+  let taken = false;
+  w.chain.sendHooks.push((hash, handed, tx) => {
+    if (taken) return null;
+    taken = true;
+    const nonce = w.chain.nonces.get(WALLET.toLowerCase()) || 0;
+    const data = tokenIface.encodeFunctionData('approve', [NODE, 1]);
+    const signed = ethers.Transaction.from({ to: TOKEN, data, nonce, gasLimit: 60000, gasPrice: 3000000, chainId: 8995 });
+    signed.signature = other.signingKey.sign(signed.unsignedHash);
+    w.chain.pool.set(signed.hash, { sender: WALLET.toLowerCase(), nonce, to: TOKEN, data, maxFee: null, gasPrice: 3000000n });
+    w.chain.transactions.set(signed.hash, { nonce, maxFee: null, block: null });
+    return tx.hash;
+  });
+  const landed = await w.sender.send(add(w));
+  assert.equal(landed.effect, 0);
+  assert.equal(ours(w).length, 2);
+  assert.equal(requests(w), 1);
+});
+
+test('a lost answer judged by a replica that lags decides nothing: one request', async () => {
+  const w = world();
+  w.chain.replicas[1].lag = 30;
+  noReceipts(w);
+  const landed = await w.sender.send(add(w));
+  assert.equal(landed.effect, 0);
+  assert.equal(ours(w).length, 1);
+  assert.equal(requests(w), 1);
+});
+
+test('a revert is told with its reason: no request', async () => {
+  const w = world();
+  w.chain.sendHooks.push(() => {
+    w.chain.model(TOKEN).state.allowances = {};
+    return null;
+  });
+  await assert.rejects(w.sender.send(add(w)), (e) => {
+    assert.ok(e instanceof SendReverted);
+    assert.equal(e.reason, 'execution reverted: token transfer failed');
+    assert.equal(e.transactionHash, ours(w)[0]);
+    return true;
+  });
+  assert.equal(requests(w), 0);
+});
+
+test('an add whose estimate and call revert is refused and nothing is sent: no request', async () => {
+  const w = world();
+  w.chain.model(TOKEN).state.allowances = {};
+  w.chain.mine();
+  await assert.rejects(w.sender.send(add(w)), (e) => {
+    assert.ok(e instanceof SendRefused);
+    assert.equal(e.reason, 'execution reverted: token transfer failed');
+    assert.equal(e.message, 'The request: the transaction was not taken (execution reverted: token transfer failed). Nothing was sent.');
+    return true;
+  });
+  assert.deepEqual(w.chain.sent, []);
+  assert.equal(requests(w), 0);
+});
+
+test('close during the wait ends it with ECError.CLOSED naming the transaction: no request', async () => {
+  const w = world();
+  w.chain.every = null;
+  let ended = false;
+  w.clock.waits.push((now) => { if (now >= 1120) ended = true; });
+  w.sender.ended = () => ended;
+  await assert.rejects(w.sender.send(add(w)), (e) => {
+    assert.equal(e.code, ECError.CLOSED);
+    assert.equal(e.transactionHash, ours(w)[0]);
+    assert.equal(e.message, `The run has ended: nothing more is sent. Transaction ${ours(w)[0]} was handed over and may be mined.`);
+    return true;
+  });
+  assert.equal(ours(w).length, 1);
+  assert.equal(requests(w), 0);
+});
+
+test('a replica that answers every log query empty while the add is mined loses nothing: one request', async () => {
+  const w = world();
+  w.chain.replicas[1].emptyLogs = true;
+  noReceipts(w);
+  const landed = await w.sender.send(add(w));
+  assert.equal(landed.effect, 0);
+  assert.equal(ours(w).length, 1);
+  assert.equal(requests(w), 1);
+});
+
+test('an estimate a replica behind reverts is made again and the add sent once: one request', async () => {
+  const w = world();
+  w.chain.model(TOKEN).state.allowances = {};
+  w.chain.mine();
+  w.chain.model(TOKEN).state.allowances[`${WALLET.toLowerCase()}|${POX.toLowerCase()}`] = 10n ** 21n;
+  w.chain.mine();
+  w.chain.replicas[1].lag = 1;
+  let estimates = 0;
+  w.chain.route = (method) => {
+    if (method !== 'eth_estimateGas') return 0;
+    estimates += 1;
+    return estimates === 1 ? 1 : 0;
+  };
+  const estimateAt = w.chain.answer.bind(w.chain);
+  w.chain.answer = (method, params, index) => {
+    if (method === 'eth_estimateGas' && index === 1) {
+      const top = w.chain.top(w.chain.replicas[1]);
+      return w.chain.callAt(params[0], top) && '0x186a0';
+    }
+    return estimateAt(method, params, index);
+  };
+  const landed = await w.sender.send(add(w));
+  assert.ok(landed.receipt !== null);
+  assert.ok(estimates >= 2);
+  assert.equal(ours(w).length, 1);
+  assert.equal(requests(w), 1);
+});
+
+test('two runners of one process on one wallet take two nonces: two requests', async () => {
+  const w = world();
+  w.chain.every = null;
+  for (const replica of w.chain.replicas) replica.hidesPool = true;
+  const second = new Sender({ provider: w.provider, signer: new ethers.Wallet(KEY, w.provider), entry: w.entry, clock: w.clock });
+  const first = await w.sender.open(add(w));
+  const other = await second.open(add(w, OTHER_CID, second));
+  try {
+    assert.deepEqual([first.nonce, other.nonce], [0, 1]);
+  } finally {
+    w.sender.close(first);
+    second.close(other);
+  }
+  w.chain.mine();
+  assert.equal(requests(w), 2);
+});
+
+test('another process\'s transaction holding the nonce in the pool moves the add to the next: one request', async () => {
+  const w = world();
+  for (const replica of w.chain.replicas) replica.hidesPool = true;
+  const approval = await new ethers.Wallet(KEY).signTransaction({ to: TOKEN, data: tokenIface.encodeFunctionData('approve', [NODE, 1]), nonce: 0, gasLimit: 60000, gasPrice: 2000000, chainId: 8995 });
+  await w.provider.send('eth_sendRawTransaction', [approval]);
+  const landed = await w.sender.send(add(w));
+  assert.ok(landed.receipt !== null);
+  assert.deepEqual(w.chain.refusals, ['replacement transaction underpriced']);
+  assert.equal(w.chain.transactions.get(landed.transactionHash).nonce, 1);
+  assert.equal(requests(w), 1);
+});
+
+test('a base fee above the open send\'s fee signs it again at the same nonce: one request', async () => {
+  const address = `0x${'b1'.repeat(20)}`;
+  const w = world({ entry: networkEntry('POLYGON', 'TESTNET'), chainId: 80002, baseFee: 30n * 10n ** 9n, address, tokenAddress: `0x${'c1'.repeat(20)}` });
+  let raised = false;
+  w.chain.sendHooks.push(() => {
+    if (!raised) {
+      raised = true;
+      w.chain.baseFee = 100n * 10n ** 9n;
+    }
+    return null;
+  });
+  const landed = await w.sender.send(add(w));
+  const signed = ours(w);
+  assert.equal(signed.length, 2);
+  assert.deepEqual(new Set(signed.map((h) => w.chain.transactions.get(h).nonce)), new Set([0]));
+  assert.equal(landed.transactionHash, signed[1]);
+  assert.ok(w.chain.transactions.get(signed[1]).maxFee >= (100n * 10n ** 9n * 11n) / 10n + 32n * 10n ** 9n);
+  assert.equal(requests(w), 1);
+});
+
+test('a fee above the ceiling is refused before anything is sent: no request', async () => {
+  const address = `0x${'b1'.repeat(20)}`;
+  const w = world({ entry: networkEntry('POLYGON', 'TESTNET'), chainId: 80002, baseFee: 1000n * 10n ** 9n, address, tokenAddress: `0x${'c1'.repeat(20)}` });
+  await assert.rejects(w.sender.send(add(w)), (e) => e instanceof FeeCeilingError && /above the fee ceiling of 500 gwei \(the network's default\)/.test(e.message) && /setMaxFeePerGas\(gwei\)/.test(e.message));
+  assert.deepEqual(w.chain.sent, []);
+});
+
+test('a hand-over no node received, a refused connection, a name that does not resolve or an HTTP 429, is refused after its tries: no request', async () => {
+  for (const untaken of [
+    () => Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' }),
+    () => Object.assign(new TypeError('fetch failed'), { cause: { code: 'ENOTFOUND' } }),
+    () => Object.assign(new Error('server response 429 Too Many Requests'), { code: 'SERVER_ERROR', response: { statusCode: 429 } })
+  ]) {
+    const w = world();
+    w.chain.sendHooks.push(() => { throw untaken(); });
+    await assert.rejects(w.sender.send(add(w)), (e) => e instanceof SendRefused && e.reason.startsWith('no node received it'));
+    assert.equal(w.chain.sent.length, 5);
+    assert.equal(w.chain.pool.size, 0);
+    assert.equal(requests(w), 0);
+  }
+});
+
+// ---- the reads ----
+
+test('a read at a block a replica does not hold is made again at that block', async () => {
+  const w = world();
+  w.chain.every = null;
+  w.chain.mine(3);
+  w.chain.replicas[1].lag = 2;
+  const turns = [1, 1, 0];
+  w.chain.route = () => turns.shift() ?? 0;
+  w.chain.served.length = 0;
+  w.clock.slept.length = 0;
+  const reads = new ChainReads(w.provider, w.clock);
+  assert.equal(Number(await reads.call(w.chain.head, w.contract, '_getDORequestsCount')), 0);
+  assert.deepEqual(w.chain.served, [['eth_call', 1], ['eth_call', 1], ['eth_call', 0]]);
+  assert.deepEqual(w.clock.slept, [2, 2]);
+});
+
+test('a read no replica holds throws NotHeld after its tries', async () => {
+  const w = world();
+  w.chain.every = null;
+  w.chain.replicas[0].lag = 5;
+  w.chain.replicas[1].lag = 5;
+  w.chain.mine(6);
+  w.clock.slept.length = 0;
+  const reads = new ChainReads(w.provider, w.clock);
+  await assert.rejects(reads.call(w.chain.head, w.contract, '_getDORequestsCount'), (e) => e instanceof NotHeld);
+  assert.deepEqual(w.clock.slept, [2, 2, 2, 2]);
+});
+
+test('the highest count read stands', () => {
+  const highest = new Highest();
+  assert.deepEqual([3, 5, 4, 5, 6].map((v) => highest.keep(v)), [3, 5, 5, 5, 6]);
+});
+
+// ---- a wallet that signs and hands over itself ----
+
+// A browser wallet over the stand-in chain: it signs with its own key at the
+// pending count and hands the bytes over; `behaviour` decides what it
+// answers: 'hash' (sendUncheckedTransaction's hash), 'refuse'
+// (ACTION_REJECTED), 'error-hash' (an error carrying
+// info.sendTransactionHash), 'nothing' (neither a hash nor a refusal, the
+// transaction handed over or not as `hands`), 'replace' (the hash, then the
+// customer replaces the transaction with another at its nonce).
+const browserWallet = (behaviour, { hands = true } = {}) => (w) => ({
+  asked: 0,
+  async getAddress() { return WALLET; },
+  async sendUncheckedTransaction(tx) {
+    this.asked += 1;
+    if (behaviour === 'refuse') throw Object.assign(new Error('user rejected action'), { code: 'ACTION_REJECTED' });
+    const nonce = Number(BigInt(await w.provider.send('eth_getTransactionCount', [WALLET, 'pending'])));
+    const key = new ethers.Wallet(KEY);
+    const raw = await key.signTransaction({ to: tx.to, data: tx.data, nonce, gasLimit: tx.gasLimit, gasPrice: 2000000, chainId: w.chain.chainId });
+    const hash = ethers.keccak256(raw);
+    if (behaviour !== 'nothing' || hands) await w.provider.send('eth_sendRawTransaction', [raw]);
+    if (behaviour === 'replace') {
+      const held = w.chain.pool.get(hash);
+      w.chain.pool.delete(hash);
+      const other = `0x${'dd'.repeat(32)}`;
+      w.chain.pool.set(other, { ...held, to: TOKEN, data: tokenIface.encodeFunctionData('approve', [NODE, 1]) });
+      w.chain.transactions.set(other, { nonce, maxFee: null, block: null });
+    }
+    if (behaviour === 'error-hash') throw Object.assign(new Error('transaction not found'), { info: { sendTransactionHash: hash } });
+    if (behaviour === 'nothing') throw new Error('the wallet closed its window');
+    return hash;
+  }
+});
+
+test('a browser wallet\'s refusal is no send: no request', async () => {
+  const w = world({ signer: browserWallet('refuse') });
+  await assert.rejects(w.sender.send(add(w)), (e) => e instanceof SendRefused && e.reason === 'the wallet refused it');
+  assert.deepEqual(w.chain.sent, []);
+  assert.equal(requests(w), 0);
+});
+
+test('a browser wallet\'s hash through sendUncheckedTransaction is followed to its receipt: one request', async () => {
+  const w = world({ signer: browserWallet('hash') });
+  const landed = await w.sender.send(add(w));
+  assert.equal(landed.transactionHash, ours(w)[0]);
+  assert.ok(landed.receipt !== null);
+  assert.equal(w.signer.asked, 1);
+  assert.equal(requests(w), 1);
+});
+
+test('an error of the wallet that carries info.sendTransactionHash is a hash: one request', async () => {
+  const w = world({ signer: browserWallet('error-hash') });
+  const landed = await w.sender.send(add(w));
+  assert.equal(landed.transactionHash, ours(w)[0]);
+  assert.equal(w.signer.asked, 1);
+  assert.equal(requests(w), 1);
+});
+
+test('a wallet that gives neither a hash nor a refusal is followed by the effect alone: one request where the add is mined', async () => {
+  const w = world({ signer: browserWallet('nothing') });
+  const landed = await w.sender.send(add(w));
+  assert.equal(landed.transactionHash, null);
+  assert.equal(landed.effect, 0);
+  assert.equal(w.signer.asked, 1);
+  assert.equal(requests(w), 1);
+});
+
+test('a wallet that gives neither a hash nor a refusal and whose add is not mined ends the run after 120 s and the depth: no request', async () => {
+  const w = world({ signer: browserWallet('nothing', { hands: false }) });
+  const start = w.clock.now();
+  await assert.rejects(w.sender.send(add(w)), (e) => {
+    assert.equal(e.message, 'The request: the wallet gave neither a transaction hash nor a refusal, and nothing of it stands on chain after 120 s: look at the wallet\'s list of transactions and at listRequests() before another run.');
+    return true;
+  });
+  assert.ok(w.clock.now() - start >= 120);
+  assert.equal(w.signer.asked, 1);
+  assert.equal(requests(w), 0);
+});
+
+test('a wallet whose provider never shows the transaction is followed by the receipt and the effect: one request', async () => {
+  const w = world({ signer: browserWallet('hash') });
+  w.chain.hiddenTransactions = true;
+  noReceipts(w);
+  const landed = await w.sender.send(add(w));
+  assert.equal(landed.effect, 0);
+  assert.equal(w.signer.asked, 1);
+  assert.equal(requests(w), 1);
+});
+
+test('a lost send of a browser wallet is not sent again: the run ends, no request', async () => {
+  const w = world({ signer: browserWallet('replace') });
+  receiptsLate(w, 10 ** 6);
+  await assert.rejects(w.sender.send(add(w)), /was replaced or cancelled in the wallet and is not sent again: look at the wallet's list of transactions and at listRequests\(\) before another run\./);
+  assert.equal(w.signer.asked, 1);
+  assert.equal(requests(w), 0);
+});
+
+test('close() of a runner ends its sends with ECError.CLOSED, and sends nothing after', async () => {
+  const w = world();
+  const runner = new EthernityCloudRunner(TOKEN, { privateKey: KEY, provider: w.provider });
+  runner.clock = w.clock;
+  const sender = runner.sender();
+  runner.close();
+  await assert.rejects(sender.send(add(w, CID, sender)), (e) => e.code === ECError.CLOSED && e.message === 'The run has ended: nothing more is sent.');
+  assert.deepEqual(w.chain.sent, []);
+});

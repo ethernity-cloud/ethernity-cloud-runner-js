@@ -1,0 +1,164 @@
+// Models of the PoX 2.0 contracts for the stand-in chain (chainStandIn.js),
+// in the release's fragments (contract/abi/poxAbi.js, tokenAbi.js): the
+// token, and the PoX's requests, escrows, ledger and orders as the
+// specification's rules have them (Ethernity20.sol addDORequestV2,
+// _approveOrder, rejectOrder, _cancelDORequest; ledger.json rules.charge).
+import { ethers } from 'ethers';
+import { POX_ABI } from '../../contract/abi/poxAbi.js';
+import { TOKEN_ABI } from '../../contract/abi/tokenAbi.js';
+import { Revert } from './chainStandIn.js';
+
+const ZERO = ethers.ZeroAddress;
+const low = (a) => String(a).toLowerCase();
+
+// The token: balances and allowances by lower-case address; faucet() gives
+// `faucetAmount` to the caller.
+export const tokenModel = ({ faucetAmount = 10n ** 21n } = {}) => ({
+  iface: new ethers.Interface(TOKEN_ABI),
+  state: { balances: {}, allowances: {} },
+  views: {
+    balanceOf: (s, [account]) => s.balances[low(account)] || 0n,
+    allowance: (s, [owner, spender]) => s.allowances[`${low(owner)}|${low(spender)}`] || 0n
+  },
+  sends: {
+    approve: (s, [spender, amount], ctx) => {
+      s.allowances[`${ctx.from}|${low(spender)}`] = amount;
+      return true;
+    },
+    faucet: (s, args, ctx) => {
+      s.balances[ctx.from] = (s.balances[ctx.from] || 0n) + faucetAmount;
+      return true;
+    }
+  }
+});
+
+// Moves `amount` of `token`'s from `owner` to `to` under the allowance of
+// `spender`; false where the balance or the allowance is short.
+export const transferFrom = (token, owner, spender, to, amount) => {
+  const s = token.state;
+  const key = `${low(owner)}|${low(spender)}`;
+  if ((s.allowances[key] || 0n) < amount || (s.balances[low(owner)] || 0n) < amount) return false;
+  s.allowances[key] -= amount;
+  s.balances[low(owner)] -= amount;
+  s.balances[low(to)] = (s.balances[low(to)] || 0n) + amount;
+  return true;
+};
+
+// The PoX at `address` paid in `token`: the escrow of an add is `escrow`
+// (a function of the add's arguments, the state and the context), taken from
+// the owner's ledger balance first and the rest pulled from the token.
+export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = '2.0', suites = 2, named = {} }) => ({
+  iface: new ethers.Interface(POX_ABI),
+  address,
+  state: { requests: [], orders: [], ledger: {}, version, suites, token: low(token), named },
+  views: {
+    VERSION: (s) => s.version,
+    erc20Address: (s) => s.token,
+    suitesAdmitted: (s) => s.suites,
+    imageRegistryAddress: (s) => s.named.imageRegistry || ZERO,
+    stateRegistryAddress: (s) => s.named.stateRegistry || ZERO,
+    approvalsAddress: (s) => s.named.approvals || ZERO,
+    matchingAddress: (s) => s.named.matching || ZERO,
+    pricingAddress: (s) => s.named.pricing || ZERO,
+    readerAddress: (s) => s.named.reader || ZERO,
+    reservationBrokerAddress: (s) => s.named.reservationBroker || ZERO,
+    balanceOfLedger: (s, [account]) => s.ledger[low(account)] || 0n,
+    _getDORequestsCount: (s) => s.requests.length,
+    _getDORequest: (s, [id]) => {
+      const r = s.requests[Number(id)];
+      if (!r) throw new Revert('The request id does not exist');
+      return [r.owner, 1, 1, 1, 1, r.hours, 0, r.status];
+    },
+    getDORequestStamp: (s, [id]) => {
+      const r = s.requests[Number(id)];
+      if (!r) throw new Revert('The request id does not exist');
+      return [1, 1, 1, 1, r.hours * 3600, 1, r.createdAt, r.createdBlock, `0x${'00'.repeat(22)}`, r.status];
+    },
+    getDORequestImages: (s, [id]) => {
+      const r = s.requests[Number(id)];
+      if (!r) throw new Revert('The request id does not exist');
+      return [0, 0, ethers.ZeroHash, r.session, r.pinned || ZERO];
+    },
+    escrowOf: (s, [id]) => (s.requests[Number(id)] ? s.requests[Number(id)].escrow : 0n),
+    orderOfDORequest: (s, [id]) => {
+      const r = s.requests[Number(id)];
+      return r ? [r.status === 1, r.order ?? 0] : [false, 0];
+    },
+    _getOrder: (s, [id]) => {
+      const o = s.orders[Number(id)];
+      if (!o) throw new Revert('The order id does not exist');
+      return [o.owner, o.node, o.request, 0, o.status];
+    },
+    getOrderStatus: (s, [id]) => {
+      const o = s.orders[Number(id)];
+      if (!o) throw new Revert('The order id does not exist');
+      return o.status;
+    },
+    orderPlacedAt: (s, [id]) => (s.orders[Number(id)] ? s.orders[Number(id)].placedAt : 0),
+    orderApprovedAt: (s, [id]) => (s.orders[Number(id)] ? s.orders[Number(id)].approvedAt : 0),
+    orderDeclared: (s, [id]) => [0, 0, s.orders[Number(id)] ? s.orders[Number(id)].startTimeout : 0],
+    settlementOutcome: (s, [id]) => (s.orders[Number(id)] ? s.orders[Number(id)].outcome : 0)
+  },
+  sends: {
+    addDORequestV2: (s, args, ctx) => {
+      const [, , duration, , , , , , , metadata1, metadata2, metadata3, metadata4] = args;
+      const amount = escrow(args, s, ctx);
+      const owner = ctx.from;
+      const ledger = s.ledger[owner] || 0n;
+      const taken = ledger < amount ? ledger : amount;
+      const pulled = amount - taken;
+      if (pulled > 0n && !transferFrom(ctx.model(s.token), owner, address, address, pulled)) throw new Revert('token transfer failed');
+      s.ledger[owner] = ledger - taken;
+      const id = s.requests.length;
+      s.requests.push({
+        owner, hours: Number(duration), status: 0, escrow: amount, createdAt: ctx.timestamp, createdBlock: ctx.block,
+        session: String(metadata3).startsWith('v4s:'), pinned: metadata4 ? ethers.getAddress(metadata4) : null, order: null
+      });
+      ctx.emit('DORequestData', [id, metadata1, metadata2, metadata3, metadata4]);
+      ctx.emit('_addDORequestEV', [ethers.getAddress(owner), id]);
+      return id;
+    },
+    _approveOrder: (s, [id], ctx) => {
+      const o = s.orders[Number(id)];
+      if (!o) throw new Revert('The order id does not exist');
+      if (low(o.owner) !== ctx.from && low(o.node) !== ctx.from) throw new Revert('downer or dproc invalid');
+      if (o.status !== 0) throw new Revert('order must be open');
+      if (ctx.timestamp >= o.placedAt + s.requests[o.request].hours * 3600) throw new Revert('order ended');
+      o.status = 1;
+      o.approvedAt = ctx.timestamp;
+      ctx.emit('_orderApprovedEV', [ethers.getAddress(o.owner), o.node, id]);
+      return true;
+    },
+    rejectOrder: (s, [id], ctx) => {
+      const o = s.orders[Number(id)];
+      if (!o || o.status !== 0) throw new Revert('order must be open');
+      if (low(o.owner) !== ctx.from && low(o.node) !== ctx.from) throw new Revert('allowed only for downer');
+      o.status = 3;
+      o.outcome = 4;
+      s.requests[o.request].status = 0;
+      ctx.emit('OrderRejected', [id, o.request]);
+    },
+    _cancelDORequest: (s, [id], ctx) => {
+      const r = s.requests[Number(id)];
+      if (!r || r.status !== 0) throw new Revert('status must be available');
+      if (r.owner !== ctx.from) throw new Revert('Allowed only for delegated owner');
+      r.status = 2;
+      s.ledger[r.owner] = (s.ledger[r.owner] || 0n) + r.escrow;
+      r.escrow = 0n;
+    }
+  }
+});
+
+// A node's placement of an order on request `id` of `pox` (a model), as the
+// PoX's _placeOrder leaves it: OPEN, the request BOOKED; a pinned request's
+// order is born approved. Returns the order's id.
+export const placeOrder = (pox, id, node, timestamp, startTimeout = 900) => {
+  const s = pox.state;
+  const r = s.requests[Number(id)];
+  const orderId = s.orders.length;
+  const pinned = r.pinned !== null;
+  s.orders.push({ owner: r.owner, node, request: Number(id), status: pinned ? 1 : 0, placedAt: timestamp, approvedAt: pinned ? timestamp : 0, startTimeout, outcome: 0 });
+  r.status = 1;
+  r.order = orderId;
+  return orderId;
+};

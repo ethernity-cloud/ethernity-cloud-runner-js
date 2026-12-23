@@ -1,0 +1,337 @@
+// A stand-in of a chain behind an ethers provider: contracts as models over
+// a state kept for each block, a pool, blocks made by the test's clock,
+// replicas that lag or hold no block past one, and the JSON-RPC answers a
+// node gives (header not found, nonce too low, replacement transaction
+// underpriced, a revert with its reason). The test's clock advances only
+// while the code under test sleeps; nothing waits in real time.
+import { ethers } from 'ethers';
+
+const coder = ethers.AbiCoder.defaultAbiCoder();
+const hex = (n) => `0x${BigInt(n).toString(16)}`;
+
+// A revert of a model with `reason`.
+export class Revert extends Error {
+  constructor(reason) {
+    super(reason);
+    this.reason = reason;
+  }
+}
+
+// The steady clock of a test, in seconds: sleep() advances it and runs each
+// of `waits` (functions of the new time) and the chain's own blocks.
+export class TestClock {
+  constructor(start = 1000) {
+    this.at = start;
+    this.waits = [];
+    this.slept = [];
+    this.chain = null;
+  }
+
+  now() {
+    return this.at;
+  }
+
+  async sleep(seconds) {
+    this.slept.push(seconds);
+    this.at += seconds;
+    for (const wait of this.waits) wait(this.at);
+    if (this.chain) this.chain.tick(this.at);
+    await Promise.resolve();
+  }
+}
+
+// A replica: `lag` blocks behind the head, or holding no block past
+// `frozen`; `emptyLogs`, a log query answered empty; `hidesPool`, a pending
+// count that leaves the pool out.
+export class Replica {
+  constructor() {
+    this.lag = 0;
+    this.frozen = null;
+    this.emptyLogs = false;
+    this.hidesPool = false;
+  }
+}
+
+export class Chain {
+  constructor(clock, chainId = 8995, baseFee = null) {
+    this.clock = clock;
+    clock.chain = this;
+    this.chainId = chainId;
+    this.baseFee = baseFee;
+    this.models = new Map();
+    // Block n's { timestamp, baseFee, states: Map(address -> state), nonces, logs, receipts }.
+    this.blocks = [];
+    this.pool = new Map();
+    this.transactions = new Map();
+    this.receipts = new Map();
+    this.nonces = new Map();
+    this.replicas = [new Replica(), new Replica()];
+    this.route = () => 0;
+    this.served = [];
+    this.sent = [];
+    this.refusals = [];
+    this.lostAnswers = 0;
+    this.sendHooks = [];
+    this.hiddenTransactions = false;
+    // Seconds between the blocks the clock makes; null for none.
+    this.every = null;
+    this.lastAuto = clock.now();
+    this.snapshot([], []);
+  }
+
+  get head() {
+    return this.blocks.length - 1;
+  }
+
+  deploy(address, model) {
+    this.models.set(address.toLowerCase(), model);
+    this.blocks[this.head].states.set(address.toLowerCase(), structuredClone(model.state));
+    return model;
+  }
+
+  model(address) {
+    return this.models.get(address.toLowerCase());
+  }
+
+  snapshot(logs, receipts) {
+    const states = new Map([...this.models].map(([address, model]) => [address, structuredClone(model.state)]));
+    this.blocks.push({ timestamp: Math.floor(this.clock.now()), baseFee: this.baseFee, states, nonces: new Map(this.nonces), logs, receipts });
+  }
+
+  tick(now) {
+    if (this.every === null) return;
+    while (now - this.lastAuto >= this.every) {
+      this.lastAuto += this.every;
+      this.mine();
+    }
+  }
+
+  // A call of `model`'s function `name` with `args` by `from`, on the live
+  // state: its result, or a Revert.
+  execute(address, data, from, emitted) {
+    const model = this.model(address);
+    if (!model) throw new Revert('no contract');
+    const parsed = model.iface.parseTransaction({ data });
+    const ctx = {
+      from: String(from).toLowerCase(),
+      chain: this,
+      timestamp: Math.floor(this.clock.now()),
+      block: this.head + 1,
+      emit: (name, args) => {
+        const fragment = model.iface.getEvent(name);
+        const { data: logData, topics } = model.iface.encodeEventLog(fragment, args);
+        emitted.push({ address: ethers.getAddress(address), topics, data: logData });
+      },
+      model: (other) => this.model(other)
+    };
+    const fn = model.sends[parsed.name] || model.views[parsed.name];
+    if (!fn) throw new Revert(`no function ${parsed.name}`);
+    const result = fn(model.state, [...parsed.args], ctx);
+    return model.iface.encodeFunctionResult(parsed.fragment, result === undefined ? [] : (Array.isArray(result) ? result : [result]));
+  }
+
+  // Mines `count` blocks: each takes, sender by sender, the pool's
+  // transaction at the sender's nonce.
+  mine(count = 1) {
+    for (let i = 0; i < count; i += 1) {
+      const logs = [];
+      const receipts = [];
+      const number = this.head + 1;
+      let progressed = true;
+      while (progressed) {
+        progressed = false;
+        for (const [hash, tx] of [...this.pool]) {
+          if ((this.nonces.get(tx.sender) || 0) !== tx.nonce) continue;
+          if (tx.maxFee !== null && this.baseFee !== null && tx.maxFee < this.baseFee) continue;
+          this.pool.delete(hash);
+          const saved = new Map([...this.models].map(([address, model]) => [address, structuredClone(model.state)]));
+          const emitted = [];
+          let status = 1;
+          try {
+            this.execute(tx.to, tx.data, tx.sender, emitted);
+          } catch (error) {
+            for (const [address, state] of saved) this.models.get(address).state = state;
+            emitted.length = 0;
+            status = 0;
+          }
+          this.nonces.set(tx.sender, tx.nonce + 1);
+          const blockLogs = emitted.map((log, index) => ({ ...log, blockNumber: hex(number), transactionHash: hash, logIndex: hex(logs.length + index), transactionIndex: hex(receipts.length), blockHash: ethers.toBeHex(number, 32), removed: false }));
+          logs.push(...blockLogs);
+          const receipt = { transactionHash: hash, blockNumber: hex(number), blockHash: ethers.toBeHex(number, 32), status: hex(status), logs: blockLogs, gasUsed: '0x5208', cumulativeGasUsed: '0x5208', from: tx.sender, to: tx.to, transactionIndex: hex(receipts.length), contractAddress: null, logsBloom: `0x${'00'.repeat(256)}`, type: '0x0', effectiveGasPrice: '0x1' };
+          receipts.push(receipt);
+          this.receipts.set(hash, receipt);
+          this.transactions.get(hash).block = number;
+          progressed = true;
+        }
+      }
+      this.snapshot(logs, receipts);
+    }
+  }
+
+  top(replica) {
+    if (replica.frozen !== null) return Math.min(replica.frozen, this.head);
+    return Math.max(0, this.head - replica.lag);
+  }
+
+  // Puts `raw` in the pool as a node does, or answers what a node answers.
+  takeRaw(raw) {
+    const tx = ethers.Transaction.from(raw);
+    const hash = tx.hash;
+    const sender = tx.from.toLowerCase();
+    this.sent.push(hash);
+    for (const hook of this.sendHooks) {
+      const answered = hook(hash, this.sent.filter((h) => h === hash).length - 1, tx);
+      if (answered) return answered;
+    }
+    if (this.transactions.has(hash) && (this.pool.has(hash) || this.receipts.has(hash))) {
+      const text = this.receipts.has(hash) ? 'nonce too low' : 'already known';
+      this.refusals.push(text);
+      throw rpcError(-32000, text);
+    }
+    if (tx.nonce < (this.nonces.get(sender) || 0)) {
+      this.refusals.push('nonce too low');
+      throw rpcError(-32000, 'nonce too low');
+    }
+    for (const [other, held] of this.pool) {
+      if (held.sender === sender && held.nonce === tx.nonce) {
+        const raise = (held.maxFee ?? held.gasPrice) * 11n / 10n;
+        if ((tx.maxFeePerGas ?? tx.gasPrice) < raise) {
+          this.refusals.push('replacement transaction underpriced');
+          throw rpcError(-32000, 'replacement transaction underpriced');
+        }
+        this.pool.delete(other);
+      }
+    }
+    this.pool.set(hash, { sender, nonce: tx.nonce, to: tx.to, data: tx.data, maxFee: tx.maxFeePerGas ?? null, gasPrice: tx.gasPrice ?? tx.maxFeePerGas });
+    this.transactions.set(hash, { nonce: tx.nonce, maxFee: tx.maxFeePerGas ?? null, block: null });
+    if (this.lostAnswers > 0) {
+      this.lostAnswers -= 1;
+      throw Object.assign(new Error('request timeout'), { code: 'TIMEOUT' });
+    }
+    return hash;
+  }
+
+  // The answer of `method` with `params` on replica `index`.
+  answer(method, params, index) {
+    const replica = this.replicas[index];
+    const top = this.top(replica);
+    const blockOf = (tag) => {
+      if (tag === 'latest' || tag === undefined) return top;
+      if (tag === 'pending') return top;
+      if (tag === 'finalized' || tag === 'safe') return Math.max(0, top - 16);
+      return Number(BigInt(tag));
+    };
+    switch (method) {
+      case 'eth_chainId': return hex(this.chainId);
+      case 'net_version': return String(this.chainId);
+      case 'eth_blockNumber': return hex(top);
+      case 'eth_gasPrice': return '0x1';
+      case 'eth_getBlockByNumber': {
+        const number = blockOf(params[0]);
+        if (number > top) return null;
+        const block = this.blocks[number];
+        return { number: hex(number), timestamp: hex(block.timestamp), baseFeePerGas: block.baseFee === null ? undefined : hex(block.baseFee), hash: ethers.toBeHex(number, 32), parentHash: ethers.ZeroHash, transactions: [] };
+      }
+      case 'eth_call': {
+        const number = blockOf(params[1]);
+        if (number > top) throw rpcError(-32000, 'header not found');
+        return this.callAt(params[0], number);
+      }
+      case 'eth_estimateGas': {
+        this.callAt(params[0], top, true);
+        return '0x186a0';
+      }
+      case 'eth_getTransactionCount': {
+        const account = String(params[0]).toLowerCase();
+        const number = blockOf(params[1]);
+        if (number > top) throw rpcError(-32000, 'header not found');
+        const mined = this.blocks[number].nonces.get(account) || 0;
+        if (params[1] !== 'pending' || replica.hidesPool) return hex(mined);
+        const pooled = [...this.pool.values()].filter((tx) => tx.sender === account).map((tx) => tx.nonce + 1);
+        return hex(Math.max(mined, ...pooled));
+      }
+      case 'eth_sendRawTransaction': return this.takeRaw(params[0]);
+      case 'eth_getTransactionReceipt': {
+        const receipt = this.receipts.get(params[0]);
+        return receipt && Number(BigInt(receipt.blockNumber)) <= top ? receipt : null;
+      }
+      case 'eth_getTransactionByHash': {
+        const tx = this.transactions.get(params[0]);
+        if (!tx || this.hiddenTransactions) return null;
+        return { hash: params[0], nonce: hex(tx.nonce), blockNumber: tx.block === null || tx.block > top ? null : hex(tx.block) };
+      }
+      case 'eth_getLogs': {
+        if (replica.emptyLogs) return [];
+        const filter = params[0];
+        const from = blockOf(filter.fromBlock);
+        const to = Math.min(blockOf(filter.toBlock), top);
+        const logs = [];
+        for (let n = from; n <= to; n += 1) {
+          for (const log of this.blocks[n].logs) {
+            if (filter.address && String(filter.address).toLowerCase() !== log.address.toLowerCase()) continue;
+            const topics = filter.topics || [];
+            if (topics.every((t, i) => t === null || t === undefined || (Array.isArray(t) ? t.includes(log.topics[i]) : t === log.topics[i]))) logs.push(log);
+          }
+        }
+        return logs;
+      }
+      default:
+        throw rpcError(-32601, `the method ${method} does not exist`);
+    }
+  }
+
+  // A call at block `number`, on the state of that block; `live` on the
+  // state that the next block starts from.
+  callAt(call, number, live = false) {
+    const saved = new Map([...this.models].map(([address, model]) => [address, model.state]));
+    if (!live) {
+      for (const [address, model] of this.models) {
+        const state = this.blocks[number].states.get(address);
+        if (!state) throw rpcError(-32000, 'execution reverted');
+        model.state = structuredClone(state);
+      }
+    } else {
+      for (const [address, model] of this.models) model.state = structuredClone(model.state);
+    }
+    try {
+      return this.execute(call.to, call.data, call.from || ethers.ZeroAddress, []);
+    } catch (error) {
+      if (error instanceof Revert) throw revertError(error.reason);
+      throw error;
+    } finally {
+      for (const [address, state] of saved) this.models.get(address).state = state;
+    }
+  }
+
+  // An ethers provider over this chain: each request is answered by the
+  // replica `route(method)` names, and recorded in `served`.
+  provider() {
+    const chain = this;
+    class StandInProvider extends ethers.JsonRpcProvider {
+      constructor() {
+        super('http://127.0.0.1:9', undefined, { staticNetwork: ethers.Network.from(chain.chainId), batchMaxCount: 1, cacheTimeout: -1 });
+      }
+
+      async _send(payload) {
+        const requests = [payload].flat();
+        const answers = [];
+        for (const request of requests) {
+          const index = chain.route(request.method);
+          chain.served.push([request.method, index]);
+          try {
+            answers.push({ id: request.id, result: chain.answer(request.method, request.params, index) });
+          } catch (error) {
+            if (error.rpc) answers.push({ id: request.id, error: error.rpc });
+            else throw error;
+          }
+        }
+        return answers;
+      }
+    }
+    return new StandInProvider();
+  }
+}
+
+export const rpcError = (code, message, data) => Object.assign(new Error(message), { rpc: { code, message, ...(data ? { data } : {}) } });
+
+export const revertError = (reason) => rpcError(3, `execution reverted: ${reason}`, ethers.concat(['0x08c379a0', coder.encode(['string'], [reason])]));

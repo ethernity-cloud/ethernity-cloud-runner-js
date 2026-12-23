@@ -39,6 +39,14 @@ export class ProviderAccountSigner extends ethers.AbstractSigner {
     return (await this.resolveAccount()).sendTransaction(tx);
   }
 
+  // The hash the wallet answers for `tx`, without waiting for a node to show
+  // the transaction (ethers' JsonRpcSigner.sendUncheckedTransaction).
+  async sendUncheckedTransaction(tx) {
+    const account = await this.resolveAccount();
+    if (typeof account.sendUncheckedTransaction === 'function') return account.sendUncheckedTransaction(tx);
+    return (await account.sendTransaction(tx)).hash;
+  }
+
   async signMessage(message) {
     return (await this.resolveAccount()).signMessage(message);
   }
