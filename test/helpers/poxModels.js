@@ -111,8 +111,9 @@ export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = 
       s.ledger[owner] = ledger - taken;
       const id = s.requests.length;
       s.requests.push({
-        owner, hours: Number(duration), status: 0, escrow: amount, createdAt: ctx.timestamp, createdBlock: ctx.block,
-        session: String(metadata3).startsWith('v4s:'), pinned: metadata4 ? ethers.getAddress(metadata4) : null, order: null
+        owner, hours: Number(duration), status: 0, escrow: amount, taken, createdAt: ctx.timestamp, createdBlock: ctx.block,
+        session: String(metadata3).startsWith('v4s:'), pinned: metadata4 ? ethers.getAddress(metadata4) : null, order: null,
+        strings: [metadata1, metadata2, metadata3, metadata4], arguments: [[...args[0]], ...args.slice(1, 9)]
       });
       ctx.emit('DORequestData', [id, metadata1, metadata2, metadata3, metadata4]);
       ctx.emit('_addDORequestEV', [ethers.getAddress(owner), id]);

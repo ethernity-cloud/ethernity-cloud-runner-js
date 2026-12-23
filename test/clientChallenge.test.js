@@ -1,15 +1,13 @@
 // The client challenge of a task and the randomness of suite 2's seals. The
 // challenge is CLIENT_CHALLENGE_BYTES bytes of crypto.getRandomValues written
-// as lowercase hex, and run() and runSession() seal one of their own for each
-// request. An envelope's encapsulation randomness is the 80 bytes
-// crypto.getRandomValues gives first, and a result key the 32 bytes it gives
-// first: a stand-in for crypto.getRandomValues that serves a known byte
-// stream gives the envelope sealed with those bytes and the key pair of that
-// seed (the library's further draws change neither).
+// as lowercase hex (each request's own: requestFlow.test.js). An envelope's
+// encapsulation randomness is the 80 bytes crypto.getRandomValues gives
+// first, and a result key the 32 bytes it gives first: a stand-in for
+// crypto.getRandomValues that serves a known byte stream gives the envelope
+// sealed with those bytes and the key pair of that seed (the library's
+// further draws change neither).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import EthernityCloudRunner from '../runner.js';
-import { ECAddress } from '../enums.js';
 import { CLIENT_CHALLENGE_BYTES, generateClientChallenge } from '../utils.js';
 import { bytesToHex, hexToBytes, utf8Bytes, xwingKeyPair } from '../suite2Crypto.js';
 import { KIND, sealEnvelope } from '../suite2Envelope.js';
@@ -50,50 +48,6 @@ test('the challenge is the 32 bytes crypto.getRandomValues gives, two hex digits
   const calls = serve(t, stream);
   assert.equal(generateClientChallenge(), hexOf(stream));
   assert.deepEqual(calls, [32]);
-});
-
-// A runner whose request metadata records the challenge it is asked to seal
-// and ends the attempt there.
-const recordingChallenges = (runner) => {
-  const challenges = [];
-  runner.dispatchECEvent = () => {};
-  runner.getV3ImageMetadata = async (challenge) => {
-    challenges.push(challenge);
-    throw new Error('the challenge is recorded');
-  };
-  return challenges;
-};
-
-test('each task run() makes seals a challenge of its own of 64 lowercase hex characters', async () => {
-  const runner = new EthernityCloudRunner('LOCAL');
-  const challenges = recordingChallenges(runner);
-  for (let i = 0; i < 2; i += 1) {
-    await assert.rejects(runner.processTaskAttempt('code'), /the challenge is recorded/);
-    assert.equal(runner.challengeHash, challenges[i]);
-  }
-  assert.match(challenges[0], CHALLENGE);
-  assert.match(challenges[1], CHALLENGE);
-  assert.notEqual(challenges[0], challenges[1]);
-});
-
-test('each session runSession() starts seals a challenge of its own of 64 lowercase hex characters', async () => {
-  const provider = { getNetwork: async () => ({ chainId: 8995n }) };
-  const signer = { getAddress: async () => '0xF79648481c486406F0872401bDCfdA2d6152a6E1' };
-  const runner = new EthernityCloudRunner(ECAddress.BLOXBERG.TESTNET_ADDRESS, { provider, signer });
-  const challenges = recordingChallenges(runner);
-  for (const step of ['resolveNetworkContext', 'selectRequestTerms', 'initializeDefaultStorage', 'selectTrustedZone',
-    'checkWalletBalance', 'verifyProtocol', 'verifyNodeAddress', 'initializeImageRegistry', 'initializeWeb3Connection',
-    'checkAllowance']) {
-    runner[step] = () => {};
-  }
-  const resources = { taskPrice: 3, cpu: 1, memory: 1, storage: 10, bandwidth: 1, duration: 1, validators: 1 };
-  for (let i = 0; i < 2; i += 1) {
-    await assert.rejects(runner.runSession(resources, 'a-securelock', 'code'), /the challenge is recorded/);
-    assert.equal(runner.challengeHash, challenges[i]);
-  }
-  assert.match(challenges[0], CHALLENGE);
-  assert.match(challenges[1], CHALLENGE);
-  assert.notEqual(challenges[0], challenges[1]);
 });
 
 // ---- the randomness of the seals ----

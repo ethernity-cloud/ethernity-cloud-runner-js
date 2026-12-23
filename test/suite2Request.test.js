@@ -1,5 +1,5 @@
 // A request of suite 2 on the runner: the held cache's key of a sealed
-// artefact (spec/suite2-envelope.json binding.heldCache), and the reading of
+// session input (spec/suite2-envelope.json binding.heldCache), and the reading of
 // an order's result: the signer derived from the challenge the result key
 // store keeps, result.txt opened with the request's result key
 // (spec/result-seal.json), a result that does not open, an order under code
@@ -42,48 +42,47 @@ after(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 
-const requestRunner = (ks) => {
-  const runner = new EthernityCloudRunner('LOCAL');
-  runner.dispatchECEvent = () => {};
-  runner.enclaveKeySet = { publicKey: hexToBytes(ks.vectors.images.trustedzone.publicKey), keyVersion: 1 };
-  runner.binding = { chainId: 31337n, pox: POX, account: ACCOUNT };
-  runner.challengeDigest = DIGEST;
-  return runner;
-};
+// The record of a session's request through `storage`: ACCOUNT on chain
+// 31337 at POX, its challenge DIGEST's, its trustedzone's key key-set.json's;
+// `binding` replaces any of them.
+const sessionRecord = (ks, storage, binding = {}) => ({
+  storage,
+  account: ACCOUNT,
+  chainId: 31337n,
+  pox: POX,
+  challenge: { digest: DIGEST },
+  trustedZone: { keySet: { publicKey: hexToBytes(ks.vectors.images.trustedzone.publicKey), keyVersion: 1 } },
+  ...binding
+});
 
-test('a held artefact is kept under the account, the chain, the PoX, the challenge and the kind of its request', async (t) => {
+test('a held session input is kept under the account, the chain, the PoX, the challenge and the order of its request', async (t) => {
   const ks = specOrSkip(t, 'key-set.json');
   if (!ks) return;
-  ipfs.initializeIntake('bloxberg_testnet', 'https://intake.invalid', 64);
-  const runner = requestRunner(ks);
-  const code = 'x'.repeat(100);
-  const first = await runner._sealArtefact(code, KIND.payload).catch((e) => e);
+  const storage = new ipfs.Storage();
+  storage.initializeIntake('bloxberg_testnet', 'https://intake.invalid', 64);
+  const runner = new EthernityCloudRunner('LOCAL');
+  runner.dispatchECEvent = () => {};
+  const record = sessionRecord(ks, storage);
+  const input = 'x'.repeat(100);
+  const first = await runner._sealArtefact(record, input, KIND.sessionInput, 7).catch((e) => e);
   assert.ok(first instanceof ipfs.StorageLimitError);
-  const key = runner.heldKey(code, KIND.payload, 0);
-  assert.equal((await ipfs.heldEntry(key)).cid, first.cid);
-  const again = await runner._sealArtefact(code, KIND.payload).catch((e) => e);
+  const key = runner.heldKey(record, input, KIND.sessionInput, 7);
+  assert.equal((await storage.heldEntry(key)).cid, first.cid);
+  const again = await runner._sealArtefact(record, input, KIND.sessionInput, 7).catch((e) => e);
   assert.equal(again.cid, first.cid, 'the same request finds the held envelope');
 
-  const variants = [
-    { ...runner.binding, account: '0x510f017dc2cb2a0897dd59440db768dcae37c0c1' },
-    { ...runner.binding, chainId: 31338n },
-    { ...runner.binding, pox: '0x0000000000000000000000000000000000000001' }
-  ];
-  for (const binding of variants) {
-    const other = requestRunner(ks);
-    other.binding = binding;
-    assert.notEqual(other.heldKey(code, KIND.payload, 0), key);
-    assert.equal(await ipfs.heldEntry(other.heldKey(code, KIND.payload, 0)), null);
+  for (const binding of [{ account: `0x${'51'.repeat(20)}` }, { chainId: 31338n }, { pox: '0x0000000000000000000000000000000000000001' }]) {
+    const other = sessionRecord(ks, storage, binding);
+    assert.notEqual(runner.heldKey(other, input, KIND.sessionInput, 7), key);
+    assert.equal(await storage.heldEntry(runner.heldKey(other, input, KIND.sessionInput, 7)), null);
   }
-  assert.notEqual(runner.heldKey(code, KIND.input, 0), key);
-  assert.notEqual(runner.heldKey(code, KIND.sessionInput, 7), runner.heldKey(code, KIND.sessionInput, 8));
+  assert.notEqual(runner.heldKey(record, input, KIND.sessionInput, 8), key);
 
-  const another = requestRunner(ks);
-  another.challengeDigest = new Uint8Array(32).fill(0x22);
-  assert.equal(await ipfs.heldEntry(another.heldKey(code, KIND.payload, 0)), null);
-  const sealedAgain = await another._sealArtefact(code, KIND.payload).catch((e) => e);
+  const another = sessionRecord(ks, storage, { challenge: { digest: new Uint8Array(32).fill(0x22) } });
+  assert.equal(await storage.heldEntry(runner.heldKey(another, input, KIND.sessionInput, 7)), null);
+  const sealedAgain = await runner._sealArtefact(another, input, KIND.sessionInput, 7).catch((e) => e);
   assert.ok(sealedAgain instanceof ipfs.StorageLimitError);
-  assert.notEqual(sealedAgain.cid, first.cid, 'a request with another challenge seals the plaintext again');
+  assert.notEqual(sealedAgain.cid, first.cid, 'a request with another challenge seals the input again');
 });
 
 test('a CID\'s pointer: kind 2 and the SHA-256 of a raw block, kind 3 of a UnixFS tree, none for another form', async (t) => {

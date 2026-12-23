@@ -79,7 +79,7 @@ test('a second run whose image read fails ends there and names no image of the f
   runner.getV3ImageMetadata = async (record) => `v3:${record.secureLock.imageHash}`;
   runner.getV3CodeMetadata = async () => 'v4:code';
   runner.getV3InputMedata = async () => 'v4::';
-  runner.createDORequest = async (record, image) => { added.push(image); throw new Error('stopped after the add'); };
+  runner.addRequest = async (record, [image]) => { added.push(image); throw new Error('stopped after the add'); };
   await assert.rejects(runner.run(null, 'demo', 'f()'), /stopped after the add/);
   await assert.rejects(runner.run(null, 'demo', 'f()'), /the registry did not answer/);
   assert.deepEqual(added, ['v3:bafkreifirstimage']);

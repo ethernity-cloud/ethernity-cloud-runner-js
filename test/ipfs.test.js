@@ -2,9 +2,11 @@ import { test, before, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { Storage, cidv1Raw, unixfsCid, BLOCK_SIZE, INTAKE_NOT_NAMED_ATTEMPTS } from '../ipfs.js';
+import { TestClock } from './helpers/chainStandIn.js';
 
-// The storage under test, its endpoint set by each test.
-const storage = new Storage();
+// The storage under test, its endpoint set by each test; the waits between
+// the tries of an add are the test's clock.
+const storage = new Storage(new TestClock());
 const initialize = (...args) => storage.initialize(...args);
 const initializeIntake = (...args) => storage.initializeIntake(...args);
 const uploadToIPFS = (...args) => storage.uploadToIPFS(...args);
@@ -76,31 +78,31 @@ test('initialize sends the token as given in the host form', async () => {
   assert.equal(requests[0].headers.authorization, 'raw-token');
 });
 
-test('a 403 on add is not retried and names the writer token and the alternatives', async () => {
+test('a 403 on add is not tried again and names the writer token and the call that passes it', async () => {
   initialize(base);
   answer = () => ({ status: 403, body: 'writer token required' });
-  await assert.rejects(uploadToIPFS('hello', 3, 10), (e) => {
+  await assert.rejects(uploadToIPFS('hello'), (e) => {
+    assert.equal(e.name, 'StorageRefused');
     assert.match(e.message, /refused the add \(403\)/);
     assert.match(e.message, /writer token/);
-    assert.match(e.message, /initializePublicIntake\(\)/);
-    assert.match(e.message, /initializeStorage\('http:\/\/127\.0\.0\.1:5001'\)/);
+    assert.match(e.message, /initializeStorage\(url, undefined, undefined, token\)/);
     return true;
   });
   assert.equal(requests.length, 1);
 });
 
-test('a 401 on add is not retried either', async () => {
+test('a 401 on add is not tried again either', async () => {
   initialize(base);
   answer = () => ({ status: 401, body: 'unauthorized' });
-  await assert.rejects(uploadToIPFS('hello', 3, 10), /refused the add \(401\)/);
+  await assert.rejects(uploadToIPFS('hello'), /refused the add \(401\)/);
   assert.equal(requests.length, 1);
 });
 
-test('a 5xx on add is retried up to the attempts given', async () => {
+test('a 5xx on add is tried again 5 s apart until the waits reach ten minutes', async () => {
   initialize(base);
   answer = () => ({ status: 500, body: 'boom' });
-  await assert.rejects(uploadToIPFS('hello', 2, 10), /upload failed after 2 attempts/);
-  assert.equal(requests.length, 2);
+  await assert.rejects(uploadToIPFS('hello'), /took no add for 600 s \(the last answer: 500 boom\)/);
+  assert.equal(requests.length, 121);
 });
 
 test('flushPending delivers only the CIDs it is given, under the request they belong to', async () => {

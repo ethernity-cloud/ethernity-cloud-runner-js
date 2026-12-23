@@ -49,11 +49,12 @@ data for processing. As a developer, having a Web3 dApp testing wallet is necess
 The wallet setup process with Metamask is detailed
 here: [Getting started with MetaMask](https://support.metamask.io/hc/en-us/articles/360015489531-Getting-started-with-MetaMask).
 
-Ethernity Cloud runs on several networks. Set up your wallet for the network you intend to use (see the **Networks** section below for the full list and chain IDs):
+Ethernity Cloud runs on several networks. Set up your wallet for the network you intend to use (see the **Networks** section below for the full list and chain IDs). This release serves the PoX 2.0 testnets:
 
-- Bloxberg (mainnet and testnet)
-- Polygon (mainnet) and Polygon Amoy (testnet)
-- IoTeX Testnet, Ethereum Sepolia, and LitVM LiteForge (testnets)
+- Bloxberg testnet and Polygon Amoy
+- IoTeX Testnet, Ethereum Sepolia, and LitVM LiteForge
+
+The mainnets run the PoX 1.x contracts, which `npm install @ethernity-cloud/runner@1` serves.
 
 ### 4. Code execution
 
@@ -87,17 +88,15 @@ const executeTask = async () => {
     // To target another network pass its token address, e.g.
     //   new EthernityCloudRunner(ECAddress.POLYGON.TESTNET_ADDRESS);
     const runner = new EthernityCloudRunner();
-    // On the Bloxberg testnet the task's artefacts are delivered through the
-    // bootnode's payload intake: no storage call is needed. Every other network
-    // needs your own Kubo RPC API, which also replaces the intake here:
-    //   runner.initializeStorage('http://127.0.0.1:5001');
+    // The task's files are added to an IPFS API of your own (a Kubo RPC API).
+    await runner.initializeStorage('http://127.0.0.1:5001');
 
     // Events are dispatched named by task status (the ECStatus values).
     runner.addEventListener(ECStatus.DEFAULT, onProgress); // "Running" updates
     runner.addEventListener(ECStatus.SUCCESS, onSuccess);
     runner.addEventListener(ECStatus.ERROR, onError);
 
-    const resources = { taskPrice: 10, cpu: 1, memory: 1, storage: 40, bandwidth: 1, duration: 1, validators: 1 };
+    const resources = { cpu: 1, memory: 1, storage: 40, bandwidth: 1, duration: 1 };
     // Execute a task with the Python testnet enclave on Bloxberg.
     // Signature: run(resources, secureLockEnclave, code, nodeAddress = '', trustedZoneEnclave)
     await runner.run(resources, ECRunner.BLOXBERG.PYNITHY_RUNNER_TESTNET, code);
@@ -108,9 +107,9 @@ await executeTask();
 
 ### Choosing the trustedzone
 
-`run()` and `runSession()` take `trustedZoneEnclave`, the trustedzone the securelock was built against. It defaults to the one `setNetwork()` chose, else the network's pynithy trustedzone (`etny-pynithy-testnet` on the bloxberg testnet); a nodenithy dApp passes `etny-nodenithy-testnet`.
+`run()` and `runSession()` take `trustedZoneEnclave`, the trustedzone the securelock was built against. It defaults to the one `setNetwork()` chose, else the network's pynithy trustedzone (`etny-pynithy-testnet-pox20` on the bloxberg testnet); a nodenithy dApp passes `etny-nodenithy-testnet-pox20`.
 
-A securelock published without a CAS (`<project>-unsafe`) runs on an `-unsafe` network, which you choose by name with `await runner.setNetwork('BLOXBERG', 'TESTNET_UNSAFE')` (or `('LITVM', 'TESTNET_UNSAFE')`). An `-unsafe` network has the chain and contracts of the network it is named after; its trustedzone is `etny-pynithy-testnet-unsafe` (`ecld-pynithy-litvm-testnet-unsafe` on LitVM), and a nodenithy dApp passes `ECRunner.BLOXBERG.NODENITHY_RUNNER_TESTNET_UNSAFE`. The runner runs an `-unsafe` trustedzone only on an `-unsafe` network and runs nothing else there, so a task that runs without a CAS always says so in the network it names.
+A securelock published without a CAS (`<project>-unsafe`) runs on an `-unsafe` network, which you choose by name with `await runner.setNetwork('BLOXBERG', 'TESTNET_UNSAFE', { pox, token })` (or `('LITVM', 'TESTNET_UNSAFE', { pox, token })`). An `-unsafe` network has the chain of the network it is named after, and its contracts are the ones the third argument names; its trustedzone is `etny-pynithy-testnet-pox20-unsafe` (`ecld-pynithy-litvm-testnet-pox20-unsafe` on LitVM), and a nodenithy dApp passes `ECRunner.BLOXBERG.NODENITHY_RUNNER_TESTNET_UNSAFE`. The runner runs an `-unsafe` trustedzone only on an `-unsafe` network and runs nothing else there, so a task that runs without a CAS always says so in the network it names.
 
 ### Session inputs and outputs
 
@@ -130,7 +129,7 @@ Before it seals anything, the runner reads the suite-2 key sets of the dApp's se
 
 For each request the runner draws a challenge and makes a result key pair of its own (MLKEM768-X25519, 32 random bytes; nothing of it comes from the wallet). It seals the challenge and the result key's public half to the trustedzone's suite-2 key, and seals the code and the input dataset bound to the sending account, the chain, the protocol contract and that challenge: a sealed file opens only in an order of a request that carries the same challenge and is sent by the same account on the same chain. The enclave seals the result to the request's result key; only its holder can open it.
 
-The result key and the challenge are kept in the result key store under a name made of the chain id, the protocol contract and the SHA-256 of the request's stored challenge: in a browser in IndexedDB (database `ethernity-cloud-runner-keys` of the dApp's origin), under Node in one file a key under `~/.ethernity-cloud/keys` (readable by the user alone), elsewhere in memory. A result can be opened later, or on another machine, only with its entry; a lost entry cannot be recovered by anyone, and the results sealed to it cannot be opened. `openResultKeyStore()` gives the store (`names()`, `get(name)`, `put(name, entry)`, `delete(name)`), and `configureResultKeyStore({ directory })` or `configureResultKeyStore({ store })` chooses another directory or a store of your own with the same four functions.
+The result key and the challenge of a request are kept in the key store under the CID of the request's stored challenge, before the request is sent, as an entry sealed by the wallet: AES-256-GCM under a key made from the wallet's signature of a fixed text (`Ethernity Cloud result keys, version 1`, which names the account; signing it sends no transaction and costs no gas). The wallet is asked for that signature before its first request and when `listRequests()` reads whether the store holds a request's keys (`keysHeld`), and the runner holds it in memory; a wallet whose key the program holds signs it twice and the two must be equal, and a wallet that signs it differently each time sends no request. `configureResultKeyStore({ seal: 'none' })` keeps the entries not sealed, and no signature is asked. The store: in a browser IndexedDB (database `ethernity-cloud-runner-keys` of the dApp's origin, whose persistence the runner asks for), under Node one file an entry, `<challenge CID>.key`, under `~/.ethernity-cloud/keys` or the directory `ETHERNITY_CLOUD_KEY_DIR` names (readable by the user alone, flushed to the disk before the request is sent), elsewhere in memory; a run whose store can lose its keys (memory, or a browser that does not persist the database) says so before its request. A result can be opened later, or on another machine, only with its entry; a lost entry cannot be recovered by anyone, and the results sealed to it cannot be opened. `runner.exportResultKey(challengeCid)` gives the entry not sealed, to keep where you choose; `configureResultKeyStore({ directory })` or `configureResultKeyStore({ store })` chooses another directory or a store of your own (`put(name, text)`, `get(name)`, `delete(name)`, `names()`, `location()`).
 ### `___etny_result___` function
 The `___etny_result___` function is a special function used in Ethernity Cloud Runner tasks. When executing a task, this
 function allows the task code to send the result back from the Ethernity Cloud platform.
@@ -190,16 +189,16 @@ A task the enclave reports with a non-zero task code, such as `BASE_EXCEPTION` f
 
 `run(resources, secureLockEnclave, code, nodeAddress, trustedZoneEnclave, { inputData })` sends a string to the task as its input dataset, read in the payload as `___etny_data_set___` (`ecld.input`). It is sealed for the trustedzone and stored like the code, and the request carries its sha256, which the trustedzone verifies before the securelock receives it. An interactive session takes its inputs through `sendInput` instead.
 
-Every artefact (challenge, code, input) is stored as an IPFS node with its default settings stores a file added with `--cid-version=1 --raw-leaves`: in blocks of 256 KiB, a single block as it is, several under a UnixFS tree. The runner computes that CID itself, so an artefact of any size is named in the request before it is uploaded, and the bootnode's payload intake takes it up to its 100 MiB body cap.
+Every artefact (challenge, code, input) is stored as an IPFS node with its default settings stores a file added with `--cid-version=1 --raw-leaves`: in blocks of 256 KiB, a single block as it is, several under a UnixFS tree. The runner computes that CID itself and holds the API's add to it: an API that names the bytes otherwise is refused before anything names them. A sealed code or input above the bound of a file of the network's parameter set is refused before it is stored, unless `options.allowLargeFiles` is true.
 
 ### Task resources
 
 ```javascript
- const resources = { taskPrice: 10, cpu: 1, memory: 1, storage: 40, bandwidth: 1, duration: 1, validators: 1 };
+ const resources = { cpu: 1, memory: 1, storage: 40, bandwidth: 1, duration: 1 };
 ```
 The `resources` parameter is the **first** argument to the `run` method and is an object that defines the resource requirements for executing a new task using the Python/Node.js template. It specifies the amount of various resources needed for the task to be processed on the EthernityCloud network. The `resources` object contains the following properties:
 
-1. `taskPrice`: the most the user pays per hour of the task, in whole tokens (tETNY on bloxberg). A node takes the order when this covers its own price plus the fees the network adds to it: 5% for Ethernity, 2% for the validator, and the publishers' fees of the two images the task runs with (the trustedzone template's, 10% unless its publisher set another, and the securelock's, 0 unless its publisher set one), so a node asking 1 token is taken from a price of 2 with the default fees.
+1. `taskPrice`: passed over in this release, with a warning. A request's price is its bid per CU-hour, `options.v2.maxPricePerCuHourWei` in wei, else the network's quote and the execution object's headroom of it; its escrow is the work of that bid and the fees the network adds to it: 5% for Ethernity, 2% for the validator, and the publishers' fees of the two images the task runs with (the trustedzone template's, 10% unless its publisher set another, and the securelock's, 0 unless its publisher set one), and the chain fee.
 
 2. `cpu`: This specifies the amount of CPU (Central Processing Unit) resources required for the task. It indicates the computational power needed to execute the task's code.
 
@@ -211,11 +210,11 @@ The `resources` parameter is the **first** argument to the `run` method and is a
 
 6. `duration`: This specifies the time duration or the maximum time allowed for the task's execution. It sets a time limit for how long the task can run.
 
-7. `validators`: This property determines the number of validators required for the task. Validators are nodes on the network responsible for processing and validating tasks.
+7. `validators`: a request of this release takes no validators of its own: 1 is passed over with a warning, and any other value is refused before anything is sent.
 
 By providing these resource requirements in the `resources` object, the task execution engine (EthernityCloudRunner) can use this information to allocate the necessary resources and process the task accordingly on the selected network.
 
-When no node places an order on the request within `options.orderWaitSeconds` (the sixth argument of `run`, default 1800), the runner cancels the request, which returns its escrow, and the task fails with `ECError.NO_NODE`. If a node booked the request just before the cancel, the cancel is refused by the contract and the task goes on with that node's order.
+When no node places an order on the request within `options.orderWaitSeconds` of chain time (the sixth argument of `run`, default 1800), the runner cancels the request, whose escrow goes to the wallet's balance inside the PoX, and the task fails with an error whose `code` is `ECError.NO_NODE`. If a node booked the request just before the cancel, the cancel is refused by the contract and the task goes on with that node's order. An order is approved while its end lies its start time-out and ten minutes ahead; one whose end lies nearer is rejected, and the request waits for another node. An error after the request is on chain names it (`doRequestId`, and `orderId` once an order is placed) and says how its escrow comes back.
 
 ### Networks
 
@@ -223,28 +222,28 @@ The network is chosen by passing the network's token contract address (from `ECA
 
 | Network | Type | Chain ID | Constructor address |
 | --- | --- | --- | --- |
-| Bloxberg | mainnet | 8995 | `ECAddress.BLOXBERG.MAINNET_ADDRESS` |
 | Bloxberg | testnet | 8995 | `ECAddress.BLOXBERG.TESTNET_ADDRESS` |
-| Polygon | mainnet | 137 | `ECAddress.POLYGON.MAINNET_ADDRESS` |
 | Polygon Amoy | testnet | 80002 | `ECAddress.POLYGON.TESTNET_ADDRESS` |
 | IoTeX | testnet | 4690 | `ECAddress.IOTEX.TESTNET_ADDRESS` |
 | Ethereum Sepolia | testnet | 11155111 | `ECAddress.SEPOLIA.TESTNET_ADDRESS` |
 | LitVM LiteForge | testnet | 4441 | `ECAddress.LITVM.TESTNET_ADDRESS` |
 
-The constructor address is the token; the PoX contract the requests are posted to is the network's protocol address (`ECNetworkConfig[address].protocolAddress`). On Bloxberg mainnet the two are one proxy, so a request takes its escrow in the same transaction. On every other network, the Bloxberg testnet included since its PoX 2.0 of 2026-11-14 (`ECAddress.BLOXBERG.TESTNET_PROTOCOL_ADDRESS`, apart from the tETNY token), the PoX pulls the escrow with `transferFrom`, so a run first raises the wallet's allowance for it on the token when that is below the request's escrow, one approval transaction more. That step is the same code on every such network (`contract/operation/tokenAllowance.js`, called by the ETNY and the ECLD token contracts alike), chosen by the protocol address differing from the token address and never by the network's name, and approves exactly the escrow the PoX pulls: task price x validators x duration tokens for a legacy request (`contract/operation/requestTerms.js`, the defaults of the request's own arguments), the escrow of the terms for a request with `options.v2`. A resubmission after an operator fault raises the allowance to the escrow again. The runner reports the allowance it read, the approval it sends and its mining as events.
+`ECAddress.BLOXBERG.MAINNET_ADDRESS` and `ECAddress.POLYGON.MAINNET_ADDRESS` name networks of the PoX 1.x contracts: the constructor refuses them with an error that names `npm install @ethernity-cloud/runner@1`, the release that serves them.
 
-A testnet that has an ethernity-cas validator set -- Bloxberg testnet, LitVM LiteForge and Ethereum Sepolia -- comes in two kinds. The table's entry runs the securelock in an enclave the set attests, on nodes whose platform it can attest (DCAP), and the set validates the order in full, as on mainnet. Beside each is an `-unsafe` network, chosen by name with `await runner.setNetwork('BLOXBERG', 'TESTNET_UNSAFE')`, `('LITVM', 'TESTNET_UNSAFE')` or `('SEPOLIA', 'TESTNET_UNSAFE')`: the same chain and contracts, for hardware SGX platforms the CAS cannot attest (EPID-only, SGX1); its enclaves are debug-signed and self-signed from their measurement, so a result proves which image ran, not that an enclave ran it, and the validators judge such an order without the challenge-derived signer check. Its enclaves are the `*_TESTNET_UNSAFE` entries of `ECRunner` (see "Choosing the trustedzone"). Mainnet has no `-unsafe` network.
+The constructor address names the network. The PoX a request is posted to and its token are those of the network's deployment: the runner's table holds the Bloxberg testnet's (`ECAddress.BLOXBERG.TESTNET_PROTOCOL_ADDRESS` and the tETNY token), and the contracts of any other deployment are given as `{ contracts: { pox, token } }` in the wallet options, or as the third argument of `setNetwork`; a run on a network without them reads and sends nothing, and says how to give them. Before a request the runner checks that the PoX answers `VERSION()` 2.0, names the token and admits suite 2, and takes the image registry, the pricing, the matching and the other contracts from the PoX. The PoX pulls the escrow with `transferFrom`: the wallet's balance inside the PoX pays first, a wallet whose tokens do not cover the rest draws the token's faucet (one transaction more), and the token is approved for the whole escrow where the allowance is below the rest (one approval transaction more). The runner reports the escrow, the approval and the request as events.
+
+A testnet that has an ethernity-cas validator set -- Bloxberg testnet, LitVM LiteForge and Ethereum Sepolia -- comes in two kinds. The table's entry runs the securelock in an enclave the set attests, on nodes whose platform it can attest (DCAP), and the set validates the order in full, as on mainnet. Beside each is an `-unsafe` network, chosen by name with `await runner.setNetwork('BLOXBERG', 'TESTNET_UNSAFE', { pox, token })`, `('LITVM', 'TESTNET_UNSAFE', { pox, token })` or `('SEPOLIA', 'TESTNET_UNSAFE', { pox, token })`: the same chain, its contracts the ones the third argument names, for hardware SGX platforms the CAS cannot attest (EPID-only, SGX1); its enclaves are debug-signed and self-signed from their measurement, so a result proves which image ran, not that an enclave ran it, and the validators judge such an order without the challenge-derived signer check. Its enclaves are the `*_TESTNET_UNSAFE` entries of `ECRunner` (see "Choosing the trustedzone"). Mainnet has no `-unsafe` network.
 
 ```javascript
 import { ECAddress, ECRunner } from "@ethernity-cloud/runner/enums";
 
-// Run on Polygon Amoy
-const runner = new EthernityCloudRunner(ECAddress.POLYGON.TESTNET_ADDRESS);
+// Run on Polygon Amoy, on the contracts of its deployment.
+const runner = new EthernityCloudRunner(ECAddress.POLYGON.TESTNET_ADDRESS, { contracts: { pox, token } });
 // ...
 await runner.run(resources, ECRunner.POLYGON.PYNITHY_RUNNER_TESTNET, code);
 ```
 
-The `ECRunner` enclave-image enum is keyed by network, so use the entry matching the network you constructed the runner with (e.g. `ECRunner.IOTEX.PYNITHY_RUNNER_TESTNET`). Mainnet variants drop the `_TESTNET` suffix.
+The `ECRunner` enclave-image enum is keyed by network, so use the entry matching the network you constructed the runner with (e.g. `ECRunner.IOTEX.PYNITHY_RUNNER_TESTNET`).
 
 The IoTeX and LitVM testnets share a single ECLD token address, so the runner reads the chain ID from your wallet/provider to distinguish them — automatic with a browser wallet or an injected `provider`. Ethereum Sepolia has a token of its own, so the runner selects its RPC (`https://ethereum-sepolia-rpc.publicnode.com`) without an `rpcUrl`. On the raw-private-key path for IoTeX and LitVM, pass the chain ID as the **third** constructor argument and an `rpcUrl` in the wallet options:
 
@@ -256,17 +255,15 @@ const runner = new EthernityCloudRunner(
 );
 ```
 
-In this release the bootnode's payload intake serves the Bloxberg testnet, Polygon Amoy, LitVM LiteForge and Ethereum Sepolia (each with its -unsafe twin). On every other network in the table (Bloxberg mainnet, Polygon mainnet and IoTeX) a run needs `runner.initializeStorage(<your own Kubo RPC URL>)` before `run()` (see **Storage and the result read**); without it `run()` fails before any transaction is sent, with an error that says so.
+No payload intake serves a network of this release: a run and a session need `runner.initializeStorage(<your own Kubo RPC URL>)` before they start (see **Storage and the result read**); without it they are refused before anything is read or sent, with an error that says so.
 
 ### Wallet options
 
-The second constructor argument chooses the wallet: `{ privateKey, rpcUrl }` signs with a raw key on the network's RPC (or `rpcUrl`); `{ signer }` and/or `{ provider }` use a wallet you already hold; with neither, the runner uses the browser wallet at `window.ethereum`. The wallet signs and sends; results are sealed to a key the runner makes for each request (see **Suite 2**), never to a key of the wallet. The runner is built on ethers 6, so a `signer` or `provider` you pass must be an ethers 6 object; with a provider alone, the runner asks it for its account the first time it needs one.
+The second constructor argument chooses the wallet: `{ privateKey, rpcUrl }` signs with a raw key on the network's RPC (or `rpcUrl`); `{ signer }` and/or `{ provider }` use a wallet you already hold; with neither, the runner uses the browser wallet at `window.ethereum`. `{ contracts: { pox, token } }` beside them names the contracts of a deployment the runner's table does not hold. The wallet signs and sends; results are sealed to a key the runner makes for each request (see **Suite 2**), never to a key of the wallet. The runner is built on ethers 6, so a `signer` or `provider` you pass must be an ethers 6 object; with a provider alone, the runner asks it for its account the first time it needs one.
 
 ### Storage and the result read
 
-A task's artefacts (the sealed challenge and code, and a session's inputs) are delivered through the bootnode's payload intake by default: the runner computes their CIDs locally and, once the DO request is on chain, POSTs the bytes to `https://ipfs.ethernity.cloud/payload/<network>/<doRequestId>/<cid>`, which takes no token. The intake serves the networks the bootnode's agent runs, and the runner routes to it the Bloxberg testnet and LitVM LiteForge, each with its -unsafe twin: on every other network (Bloxberg mainnet, Polygon mainnet, Polygon Amoy, IoTeX and Sepolia) `run()` fails before any transaction is sent, until a storage is configured. On the Bloxberg testnet, `runner.initializePublicIntake(baseUrl)` selects the intake explicitly, at another base URL when needed.
-
-`initializeStorage` delivers through an IPFS API of your own instead, as a URL or as host, protocol and port, and takes precedence over the intake:
+A request's files (its sealed challenge, code and input) are added to the IPFS API of your own that `initializeStorage` names, as a URL or as host, protocol and port, before the request is sent. Each add goes out in chunks of 256 KiB and ends only once ten minutes pass in which the API takes no byte of it; an answer of 408, 409, 429 or 5xx is tried again 5 s apart for up to ten minutes, and 401 or 403 ends the run with an error that names the writer token. `runner.initializePublicIntake(baseUrl)` reads through the payload intake's public API, which a session handle `attachSession` gives without a securelock uses; a run or a session after it is refused all the same.
 
 ```javascript
 // Your own Kubo RPC API.

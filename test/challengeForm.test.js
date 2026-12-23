@@ -6,96 +6,34 @@
 // is that rule, written from its text and held to the file's accepted and
 // refused lines.
 //
-// The bytes are made by the runner's own code: processTaskAttempt draws the
+// The bytes are made by the runner's own code: createRequest draws the
 // challenge (utils.js generateClientChallenge), getV3ImageMetadata seals the
 // blob of the challenge and a new result key to the trustedzone's suite-2 key
-// (suite2Envelope.js), keeps the result key and the challenge in the result
-// key store and hands the line to the storage (ipfs.js uploadToIPFS), and
-// createDORequest delivers what the intake queued (ipfs.js flushPending).
-// Both roads of the storage are driven: the intake, whose POST carries the
-// bytes as its body, and an IPFS API, whose add carries them as the one file
-// part of a multipart body (ipfs-http-client).
-//
-// fetch is a stand-in that records each request it is given and answers it:
-// no request leaves the process. It is installed before the runner's modules
-// load, because ipfs-http-client takes the global fetch when it loads. The
-// chain is a stand-in on the runner: its protocol contract records each
-// request's metadata and names it with the next id, and an attempt ends at
-// findOrder. The trustedzone's key is key-set.json's trustedzone image's.
+// (suite2Envelope.js), keeps the result key and the challenge in the key
+// store and adds the line to the caller's IPFS API (ipfs.js uploadToIPFS),
+// whose add carries them as the one file part of a multipart body. The API is
+// a stand-in for fetch (kubo.js): no request leaves the process. The request's
+// add is a stand-in that records its strings and ends the attempt. The
+// trustedzone's key is key-set.json's trustedzone image's.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { specJson, specOrSkip } from './helpers/litvmSpec.js';
 import { labelBytes } from './helpers/labelBytes.js';
+import { API, Kubo } from './helpers/kubo.js';
+import EthernityCloudRunner from '../runner.js';
+import { ECAddress } from '../enums.js';
+import * as ipfs from '../ipfs.js';
+import { KeyRing, MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
+import * as S2 from '../suite2Crypto.js';
+import { HEADER_BYTES, KIND, sealInfo } from '../suite2Envelope.js';
+import { readChallengeText } from '../challengeBlob.js';
+import { readSuitePrefix } from '../suitePrefix.js';
 
-const INTAKE = 'https://intake.invalid';
-const API = 'http://ipfs-api.invalid:5001';
-const NETWORK = 'bloxberg_testnet';
 const POX = '0x5fc8d32690cc91d4c39d9d3abcbd16989f875707';
 const CHAIN_ID = 31337n;
 const ACCOUNT = '0xF79648481c486406F0872401bDCfdA2d6152a6E1';
-// The challenges each road is checked over.
+// The challenges the road is checked over.
 const ATTEMPTS = 16;
-
-// The requests the stand-in for fetch answered, in order: { road, url, bytes },
-// `bytes` the content each one carried, an intake POST's body or the file
-// part of an add.
-const uploads = [];
-
-// The bytes of a request body: a Uint8Array as it is, a stream as its chunks
-// one after the other.
-const bodyBytes = async (body) => {
-  if (body instanceof Uint8Array) return Buffer.from(body);
-  const chunks = [];
-  for await (const chunk of body) chunks.push(typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk));
-  return Buffer.concat(chunks);
-};
-
-// The content of the one file part of the multipart body `body` of an add
-// (ipfs-core-utils multipart-request.node.js): the bytes between the blank
-// line that ends the part's headers and the closing boundary, which ends the
-// body.
-const filePart = (body, contentType) => {
-  const boundary = /boundary=(\S+)$/.exec(contentType)[1];
-  const open = Buffer.from(`--${boundary}\r\n`, 'latin1');
-  const close = Buffer.from(`\r\n--${boundary}--\r\n`, 'latin1');
-  assert.ok(body.subarray(0, open.length).equals(open), 'the body opens with its boundary');
-  assert.ok(body.subarray(body.length - close.length).equals(close), 'the body ends with its closing boundary');
-  assert.equal(body.indexOf(`--${boundary}`, open.length, 'latin1'), body.length - close.length + 2, 'the body holds one part');
-  return body.subarray(body.indexOf('\r\n\r\n', open.length, 'latin1') + 4, body.length - close.length);
-};
-
-const networkFetch = globalThis.fetch;
-globalThis.fetch = async (url, init = {}) => {
-  const target = String(url);
-  const bytes = await bodyBytes(init.body);
-  if (target.startsWith(`${API}/api/v0/add?`)) {
-    const content = filePart(bytes, new Headers(init.headers).get('content-type'));
-    uploads.push({ road: 'api', url: target, bytes: content });
-    // eslint-disable-next-line no-use-before-define
-    const cid = ipfs.unixfsCid(content);
-    return new Response(`${JSON.stringify({ Name: cid, Hash: cid, Size: String(content.length) })}\n`, {
-      status: 200,
-      headers: { 'Content-Type': 'application/json' }
-    });
-  }
-  if (target.startsWith(`${INTAKE}/payload/`)) {
-    uploads.push({ road: 'intake', url: target, bytes });
-    return new Response('{}', { status: 200 });
-  }
-  throw new Error(`the stand-in for fetch answers no request to ${target}`);
-};
-
-const { default: EthernityCloudRunner } = await import('../runner.js');
-const ipfs = await import('../ipfs.js');
-const { configureHeldCache } = await import('../heldCache.js');
-const { KeyRing, MemoryResultKeyStore, configureResultKeyStore } = await import('../resultKeyStore.js');
-const S2 = await import('../suite2Crypto.js');
-const { HEADER_BYTES, KIND, sealInfo } = await import('../suite2Envelope.js');
-const { readChallengeText } = await import('../challengeBlob.js');
-const { readSuitePrefix } = await import('../suitePrefix.js');
 
 // ---- the form ----
 
@@ -132,54 +70,38 @@ const openLine = async (line, seed) => {
   return new TextDecoder().decode(plaintext);
 };
 
-// ---- the roads ----
-
-const ROADS = [
-  { name: 'intake', set: () => ipfs.initializeIntake(NETWORK, INTAKE) },
-  { name: 'api', set: () => ipfs.initialize(API) }
-];
-
-let heldDirectory = '';
 const keys = new MemoryResultKeyStore();
 
-before(async () => {
-  heldDirectory = await mkdtemp(join(tmpdir(), 'etny-held-'));
-  configureHeldCache({ directory: heldDirectory });
-  configureResultKeyStore({ store: keys, seal: 'none' });
-});
+before(() => configureResultKeyStore({ store: keys, seal: 'none' }));
+after(() => configureResultKeyStore());
 
-after(async () => {
-  globalThis.fetch = networkFetch;
-  configureResultKeyStore();
-  await rm(heldDirectory, { recursive: true, force: true });
-});
-
-// A runner whose attempts run up to their request: the trustedzone's key set
-// is key-set.json's trustedzone image's; its protocol contract on chain
-// CHAIN_ID at POX records the metadata of each request and names it with the
-// next id, from 0; its wallet is ACCOUNT; the attempt ends at findOrder.
-// `requests` holds the metadata of each request, in order.
-const attemptingRunner = (trustedzone) => {
-  const runner = new EthernityCloudRunner('LOCAL');
-  const requests = [];
+// A runner whose requests are made up to their add: its storage is the API
+// at API, its wallet ACCOUNT; each record's chain is CHAIN_ID and its PoX
+// POX, its trustedzone's key set key-set.json's; the add records the strings
+// of each request in `requests` and ends the attempt.
+const requestingRunner = async (trustedzone) => {
+  const signer = { getAddress: async () => ACCOUNT };
+  const runner = new EthernityCloudRunner(ECAddress.BLOXBERG.TESTNET_ADDRESS, { signer, provider: { getNetwork: async () => ({ chainId: CHAIN_ID }) } });
   runner.dispatchECEvent = () => {};
-  runner.enclaveKeySet = { publicKey: S2.hexToBytes(trustedzone.publicKey), keyVersion: 1 };
-  runner.enclaveImageIPFSHash = 'the-image-cid';
-  runner.enclaveDockerComposeIPFSHash = 'the-compose-cid';
-  runner.tokenContract = { getSigner: () => ({ getAddress: async () => ACCOUNT }) };
-  runner.protocolContract = {
-    getContract: () => ({ _getOrdersCount: async () => 0n, getAddress: async () => POX }),
-    getProvider: () => ({ getNetwork: async () => ({ chainId: CHAIN_ID }) }),
-    addDORequest: async (...metadata) => {
-      requests.push(metadata);
-      return { hash: `0x${requests.length.toString(16).padStart(64, '0')}` };
-    }
-  };
-  runner.waitForTransactionToBeProcessed = async () => ({ result: [ACCOUNT, BigInt(requests.length - 1)] });
-  runner.findOrder = async () => {
+  await runner.initializeStorage(API);
+  const requests = [];
+  runner.addRequest = async (record, metadata) => {
+    requests.push(metadata);
     throw new Error('the request is made');
   };
-  return { runner, requests };
+  const recordOf = () => {
+    const record = runner.newRecord({ secureLock: 'demo', trustedZone: 'etny-pynithy-testnet-pox20' });
+    Object.assign(record.secureLock, { imageHash: 'the-image-cid', compose: 'the-compose-cid' });
+    record.trustedZone.keySet = { publicKey: S2.hexToBytes(trustedzone.publicKey), keyVersion: 1 };
+    record.poxContract = {
+      getContract: () => ({ getAddress: async () => POX }),
+      getProvider: () => ({ getNetwork: async () => ({ chainId: CHAIN_ID }) }),
+      getSigner: () => signer
+    };
+    record.terms = { fileMaxBytes: 104857600, settings: { allowLargeFiles: false } };
+    return record;
+  };
+  return { runner, requests, recordOf };
 };
 
 // ---- the tests ----
@@ -193,46 +115,42 @@ test('the form\'s check gives challenge-line.json\'s answer for each of its acce
   }
 });
 
-// Each attempt of a run, on each road: the bytes the road carries for the
-// CID the request's metadata1 names in field 4 are one line in the stored
-// form; field 5 is empty; the line opens under the trustedzone's seed to the
-// blob of the attempt's challenge and of the result key the store keeps under
-// the line's digest; the payload and input strings name suite 2.
-test('each attempt of a run stores its challenge as one line in the stored form on each road', { timeout: 120000 }, async (t) => {
+// Each request: the bytes the API took for the CID the request's metadata1
+// names in field 4 are one line in the stored form; field 5 is empty; the
+// line opens under the trustedzone's seed to the blob of the request's
+// challenge and of the result key the store keeps under the line's CID; the
+// payload and input strings name suite 2.
+test('each request stores its challenge as one line in the stored form', { timeout: 120000 }, async (t) => {
   const ks = specOrSkip(t, 'key-set.json');
   if (!ks) return;
   const { maxBytes } = specJson('challenge-line.json').rule;
   const trustedzone = ks.vectors.images.trustedzone;
-  for (const road of ROADS) {
-    road.set();
-    uploads.length = 0;
-    const { runner, requests } = attemptingRunner(trustedzone);
-    const challenges = new Set();
-    for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
-      const first = uploads.length;
-      await assert.rejects(runner.processTaskAttempt('code'), /the request is made/);
-      challenges.add(runner.challengeHash);
-      const fields = requests[attempt][0].split(':');
-      assert.equal(fields.length, 6, `${road.name}: metadata1 has six fields`);
-      assert.equal(fields[5], '', `${road.name}: field 5 is empty`);
-      const cid = fields[4];
-      assert.equal(cid, runner.challengeIPFSHash, `${road.name}: field 4 of metadata1 names the challenge`);
-      assert.match(cid, /^bafkrei[a-z2-7]{52}$/);
-      const carried = uploads.slice(first).filter((upload) => ipfs.unixfsCid(upload.bytes) === cid);
-      assert.equal(carried.length, 1, `${road.name}: one upload carries the bytes the request names`);
-      assert.equal(carried[0].road, road.name);
-      if (road.name === 'intake') assert.equal(carried[0].url, `${INTAKE}/payload/${NETWORK}/${attempt}/${cid}`);
-      const line = carried[0].bytes.toString('latin1');
-      assert.equal(lineRefusal(line, maxBytes), null, `${road.name}: ${JSON.stringify(line)}`);
-      const blob = readChallengeText(await openLine(line, S2.hexToBytes(trustedzone.seed)));
-      assert.equal(blob.fields, 2);
-      assert.equal(blob.clientChallenge, runner.challengeHash);
-      const kept = await new KeyRing({ store: keys, seal: 'none', account: ACCOUNT }).find(cid);
-      assert.equal(kept.clientChallenge, runner.challengeHash);
-      assert.equal(S2.bytesToHex(S2.xwingKeyPair(kept.seed).publicKey), S2.bytesToHex(blob.resultKey));
-      assert.deepEqual(readSuitePrefix(requests[attempt][1]), { suite: 2, session: false });
-      assert.deepEqual(readSuitePrefix(requests[attempt][2]), { suite: 2, session: false });
-    }
-    assert.equal(challenges.size, ATTEMPTS, `${road.name}: every attempt draws a challenge of its own`);
+  const kubo = new Kubo().install(t);
+  const { runner, requests, recordOf } = await requestingRunner(trustedzone);
+  const challenges = new Set();
+  for (let attempt = 0; attempt < ATTEMPTS; attempt += 1) {
+    const record = recordOf();
+    const first = kubo.added.length;
+    await assert.rejects(runner.createRequest(record, 'code'), /the request is made/);
+    challenges.add(record.clientChallenge);
+    const fields = requests[attempt][0].split(':');
+    assert.equal(fields.length, 6, 'metadata1 has six fields');
+    assert.equal(fields[5], '', 'field 5 is empty');
+    const cid = fields[4];
+    assert.equal(cid, record.challenge.cid, 'field 4 of metadata1 names the challenge');
+    assert.match(cid, /^bafkrei[a-z2-7]{52}$/);
+    const carried = kubo.added.slice(first).filter((bytes) => ipfs.unixfsCid(bytes) === cid);
+    assert.equal(carried.length, 1, 'one add carries the bytes the request names');
+    const line = carried[0].toString('latin1');
+    assert.equal(lineRefusal(line, maxBytes), null, JSON.stringify(line));
+    const blob = readChallengeText(await openLine(line, S2.hexToBytes(trustedzone.seed)));
+    assert.equal(blob.fields, 2);
+    assert.equal(blob.clientChallenge, record.clientChallenge);
+    const kept = await new KeyRing({ store: keys, seal: 'none', account: ACCOUNT }).find(cid);
+    assert.equal(kept.clientChallenge, record.clientChallenge);
+    assert.equal(S2.bytesToHex(S2.xwingKeyPair(kept.seed).publicKey), S2.bytesToHex(blob.resultKey));
+    assert.deepEqual(readSuitePrefix(requests[attempt][1]), { suite: 2, session: false });
+    assert.deepEqual(readSuitePrefix(requests[attempt][2]), { suite: 2, session: false });
   }
+  assert.equal(challenges.size, ATTEMPTS, 'every request draws a challenge of its own');
 });

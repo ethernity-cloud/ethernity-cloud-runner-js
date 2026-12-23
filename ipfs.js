@@ -3,6 +3,7 @@ import { ethers } from 'ethers';
 import { delay } from './utils.js';
 import { ECError } from './enums.js';
 import { openHeldCache } from './heldCache.js';
+import { Clock } from './chainReads.js';
 
 export const PUBLIC_INTAKE = 'https://ipfs.ethernity.cloud';
 
@@ -42,7 +43,7 @@ export class StorageLimitError extends Error {
 // same parameters (mvp-pox-node utils.py add_bytes_raw).
 export const BLOCK_SIZE = 262144;
 const LINKS_PER_NODE = 174;
-const RAW_BLOCK_OPTIONS = { cidVersion: 1, rawLeaves: true, chunker: `size-${BLOCK_SIZE}` };
+const RAW_BLOCK_PARAMS = `cid-version=1&raw-leaves=true&chunker=size-${BLOCK_SIZE}`;
 
 const BASE32 = 'abcdefghijklmnopqrstuvwxyz234567';
 
@@ -109,7 +110,7 @@ const fileNode = (children) => {
   return [cid, block.length + children.reduce((n, [, tsize]) => n + tsize, 0), filesize];
 };
 
-// The CID Kubo gives `bytes` for `add` with RAW_BLOCK_OPTIONS: the raw block's
+// The CID Kubo gives `bytes` for `add` with RAW_BLOCK_PARAMS: the raw block's
 // CID up to one block, else the root of the balanced UnixFS tree over the
 // blocks, LINKS_PER_NODE to a node, every node full but the last.
 export const unixfsCid = (bytes, blockSize = BLOCK_SIZE) => {
@@ -127,7 +128,7 @@ export const unixfsCid = (bytes, blockSize = BLOCK_SIZE) => {
   return `b${base32Lower(nodes[0][0])}`;
 };
 
-// The CID of `bytes` as one raw block: its CID through RAW_BLOCK_OPTIONS up to
+// The CID of `bytes` as one raw block: its CID through RAW_BLOCK_PARAMS up to
 // BLOCK_SIZE bytes.
 export const cidv1Raw = (bytes) => `b${base32Lower(rawCidBytes(bytes))}`;
 
@@ -164,11 +165,7 @@ export const pointerCid = (kind, digest) => {
 
 const toBytes = (data) => (data instanceof Uint8Array ? data : ethers.toUtf8Bytes(String(data)));
 
-const sha256Hex = (bytes) => ethers.sha256(bytes).slice(2);
-
-// The HTTP status an ipfs-http-client error carries (ipfs-utils HTTPError), or
-// undefined for a failure with no response.
-const responseStatus = (e) => e && e.response && e.response.status;
+export const sha256Hex = (bytes) => ethers.sha256(bytes).slice(2);
 
 // The intake answers 403 with this text while its own RPC replica has not yet
 // seen the row that names the cid; the row is on chain (its receipt came
@@ -210,14 +207,134 @@ const fetchText = async (url, init) => {
   }
 };
 
+// How long an add to an IPFS API goes on while the storage takes no byte of
+// it: the connection, each chunk of the body and the answer are bounded by
+// it, and the tries again of an answer of RETRIED_STATUSES or of 5xx end
+// once the waits between them reach it.
+export const NO_PROGRESS_SECONDS = 600;
+export const RETRIED_STATUSES = [408, 409, 429];
+export const UPLOAD_RETRY_SECONDS = 5;
+
+// An IPFS API that refused an add, took no byte of it for
+// NO_PROGRESS_SECONDS, or named its bytes otherwise than the pointer rule
+// does: nothing names the file, and nothing of the request was sent.
+export class StorageRefused extends Error {
+  constructor(reason) {
+    super(`The storage did not take a file: ${reason}. Nothing was sent.`);
+    this.name = 'StorageRefused';
+    this.reason = reason;
+  }
+}
+
+// The end of a try in which the storage took no byte for NO_PROGRESS_SECONDS.
+class NoProgress extends Error {}
+
+// The chunks of an add's content, of BLOCK_SIZE bytes at most: `source` a
+// Uint8Array, or a function that gives an async iterable of its chunks.
+async function* contentChunks(source) {
+  const pieces = source instanceof Uint8Array ? [source] : source();
+  for await (const piece of pieces) {
+    for (let i = 0; i < piece.length; i += BLOCK_SIZE) yield piece.subarray(i, i + BLOCK_SIZE);
+  }
+}
+
+// The multipart/form-data body of an add of `source`, as chunks.
+async function* multipart(source, boundary) {
+  yield ethers.toUtf8Bytes(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="file"\r\nContent-Type: application/octet-stream\r\n\r\n`);
+  yield* contentChunks(source);
+  yield ethers.toUtf8Bytes(`\r\n--${boundary}--\r\n`);
+}
+
+// A timer that `fail()` runs once NO_PROGRESS_SECONDS pass without a
+// `touch()`; `stop()` ends it.
+const progressWatch = (fail) => {
+  let timer = null;
+  const watch = {
+    silent: false,
+    touch() {
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        watch.silent = true;
+        fail();
+      }, NO_PROGRESS_SECONDS * 1000);
+    },
+    stop() {
+      clearTimeout(timer);
+    }
+  };
+  watch.touch();
+  return watch;
+};
+
+// One POST of an add through fetch: { status, text } of the answer. The body
+// is a stream the request takes chunk by chunk; each chunk it takes, and the
+// answer's arrival, restart the bound. NoProgress where the bound ran out.
+const postByFetch = async (url, headers, source, boundary) => {
+  const controller = new AbortController();
+  const watch = progressWatch(() => controller.abort());
+  const parts = multipart(source, boundary);
+  const body = new ReadableStream({
+    async pull(stream) {
+      watch.touch();
+      const { value, done } = await parts.next();
+      if (done) stream.close();
+      else stream.enqueue(value);
+    }
+  });
+  try {
+    const response = await fetch(url, { method: 'POST', headers, body, duplex: 'half', signal: controller.signal });
+    watch.touch();
+    return { status: response.status, text: await response.text() };
+  } catch (error) {
+    if (watch.silent) throw new NoProgress(error.message);
+    throw error;
+  } finally {
+    watch.stop();
+  }
+};
+
+// One POST of an add through XMLHttpRequest, where the platform has it (a
+// browser, whose fetch streams no body over HTTP/1.1): each progress event of
+// the upload and of the answer restarts the bound.
+const postByXhr = async (url, headers, source, boundary) => {
+  const chunks = [];
+  for await (const chunk of multipart(source, boundary)) chunks.push(chunk);
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    const watch = progressWatch(() => {
+      xhr.abort();
+      reject(new NoProgress('no progress event'));
+    });
+    xhr.open('POST', url);
+    for (const [name, value] of Object.entries(headers)) xhr.setRequestHeader(name, value);
+    xhr.upload.onprogress = () => watch.touch();
+    xhr.onprogress = () => watch.touch();
+    xhr.onload = () => {
+      watch.stop();
+      resolve({ status: xhr.status, text: xhr.responseText });
+    };
+    xhr.onerror = () => {
+      watch.stop();
+      reject(new Error(`the request to ${url} failed`));
+    };
+    xhr.send(new Blob(chunks));
+  });
+};
+
+const randomHex = (bytes) => ethers.hexlify(ethers.randomBytes(bytes)).slice(2);
+
 // The storage of a runner: the Kubo RPC API of the application's own
 // (initialize), or the bootnode's payload intake (initializeIntake), with
 // the intake's queue of blobs awaiting their delivery. Each runner holds its
 // own (runner.initializeStorage, runner.initializePublicIntake), and each
 // request names the storage it was made with.
 export class Storage {
-  constructor() {
+  // `clock` gives the waits between the tries of an add.
+  constructor(clock = new Clock()) {
+    this.clock = clock;
     this.ipfs = null;
+    // The add of the API of the application's own: { url, headers }.
+    this.api = null;
     // The bootnode's payload intake, when the application configured no IPFS
     // API of its own: artefact CIDs are computed here and the bytes are
     // delivered to POST {intake}/payload/<network>/<doRequestId>/<cid> once
@@ -290,8 +407,7 @@ export class Storage {
       if (entry.uploaded) continue;
       try {
         // eslint-disable-next-line no-await-in-loop
-        const response = await this.ipfs.add(openHeldCache().read(entry.cid), RAW_BLOCK_OPTIONS);
-        const added = response && response.cid ? response.cid.toString() : response && response.path;
+        const added = await this.add(() => openHeldCache().read(entry.cid));
         if (added !== entry.cid) {
           failed[entry.cid] = `the API named the bytes ${added}`;
           continue;
@@ -330,18 +446,70 @@ export class Storage {
     return this.ipfs !== null || this.intake !== null;
   }
 
-  // The application's own Kubo RPC API, as a URL (`http://127.0.0.1:5001`) or
-  // as host, protocol and port. A non-empty `token` is sent as given in the
-  // Authorization header of every request, so a "Bearer " prefix is the
-  // caller's choice; the public API's add and pin answer 403 without a writer
-  // token.
+  // The application's own Kubo RPC API, as a URL (`http://127.0.0.1:5001`,
+  // its path /api/v0 where it names none) or as host, protocol and port. A
+  // non-empty `token` is sent as given in the Authorization header of every
+  // request, so a "Bearer " prefix is the caller's choice; the public API's
+  // add and pin answer 403 without a writer token.
   initialize(host, protocol, port, token) {
     this.intake = null;
     const headers = token ? { authorization: token } : undefined;
-    if (host.search('http') !== -1) {
-      this.ipfs = create({ url: host, headers });
-    } else {
-      this.ipfs = create({ host, protocol, port, headers });
+    const url = host.search('http') !== -1 ? new URL(host) : new URL(`${protocol || 'http'}://${host || 'localhost'}:${port || 5001}`);
+    const path = url.pathname.replace(/\/+$/, '');
+    this.api = { url: `${url.origin}${path === '' ? '/api/v0' : path}`, headers: headers || {} };
+    this.ipfs = create({ url: this.api.url, headers });
+  }
+
+  // The CID the API answers for its add of `source` (a Uint8Array, or a
+  // function that gives an async iterable of the content's chunks), with
+  // RAW_BLOCK_PARAMS. The body goes out in chunks of BLOCK_SIZE, and a try
+  // ends once NO_PROGRESS_SECONDS pass in which the storage takes no chunk
+  // and gives no byte of its answer: an upload whose bytes run is not ended.
+  // A try that ends without an answer and the answers of RETRIED_STATUSES
+  // and of 5xx are tried again, UPLOAD_RETRY_SECONDS apart, until the waits
+  // between the tries and the tries without an answer add up to
+  // NO_PROGRESS_SECONDS; 401 and 403 are the refusal that names the writer
+  // token; every other answer but 200, and a 200 that names no CID, is the
+  // refusal. StorageRefused for each end.
+  async add(source) {
+    const addUrl = `${this.api.url}/add`;
+    const post = typeof XMLHttpRequest !== 'undefined' ? postByXhr : postByFetch;
+    let quiet = 0;
+    let last = 'no answer';
+    for (;;) {
+      const boundary = randomHex(16);
+      const started = this.clock.now();
+      let answer = null;
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        answer = await post(`${addUrl}?${RAW_BLOCK_PARAMS}`, { ...this.api.headers, 'Content-Type': `multipart/form-data; boundary=${boundary}` }, source, boundary);
+      } catch (error) {
+        if (error instanceof NoProgress) throw new StorageRefused(`${addUrl} took no byte of the add for ${NO_PROGRESS_SECONDS} s (${error.message})`);
+        last = error.message;
+        quiet += this.clock.now() - started;
+      }
+      if (answer !== null) {
+        const { status, text } = answer;
+        if (status === 200) {
+          let cid = null;
+          try {
+            cid = JSON.parse(text).Hash;
+          } catch (error) {
+            cid = null;
+          }
+          if (typeof cid !== 'string' || cid === '') throw new StorageRefused(`${addUrl} answered the add with no CID (${text.slice(0, 200)})`);
+          return cid;
+        }
+        if (status === 401 || status === 403) {
+          throw new StorageRefused(`${addUrl} refused the add (${status}): this API's add takes a writer token, passed as the fourth argument of initializeStorage(url, undefined, undefined, token) and sent as the Authorization header`);
+        }
+        if (!RETRIED_STATUSES.includes(status) && status < 500) throw new StorageRefused(`${addUrl} refused the add (${status} ${text.slice(0, 200)})`);
+        last = `${status} ${text.slice(0, 200)}`;
+      }
+      if (quiet >= NO_PROGRESS_SECONDS) throw new StorageRefused(`${addUrl} took no add for ${NO_PROGRESS_SECONDS} s (the last answer: ${last})`);
+      // eslint-disable-next-line no-await-in-loop
+      await this.clock.sleep(UPLOAD_RETRY_SECONDS);
+      quiet += UPLOAD_RETRY_SECONDS;
     }
   }
 
@@ -359,49 +527,24 @@ export class Storage {
     return this.intake ? this.intake.network : null;
   }
 
-  // The CID of `code` through the storage: queued for the intake, or added to
-  // the Kubo RPC API. An add the API does not answer within `timeoutMs` is
-  // aborted and retried `attempts` times. The bound is an abort signal:
-  // ipfs-http-client sends a per-call `timeout` option to the server as a
-  // query parameter instead of applying it to the request. A 401 or 403 ends
-  // the attempts at once: the API refuses this caller, which the same request
-  // cannot change. Always returns a CID or throws: callers interpolate the CID
-  // into the on-chain DO-request metadata, and the request must not be
-  // submitted (and paid for) without it. Through the intake the CID is
-  // computed here (unixfsCid) and the bytes are delivered by flushPending once
-  // the request names the CID.
-  async uploadToIPFS(code, attempts = 3, delayMs = 5000, timeoutMs = 60000) {
+  // The CID of `code` through the storage. Through the API (add) the CID the
+  // API answers is held to unixfsCid of the bytes before anything names it:
+  // another CID is StorageRefused, since no bytes give a node that CID by
+  // the pointer rule. Through the intake the CID is computed here and the
+  // bytes are queued, for flushPending or deliverSigned to deliver once the
+  // request names the CID; a blob above the intake's bound is held in the
+  // held cache and thrown as StorageLimitError.
+  async uploadToIPFS(code) {
+    const bytes = toBytes(code);
+    const own = unixfsCid(bytes);
     if (this.intake) {
-      const bytes = toBytes(code);
-      const cid = unixfsCid(bytes);
-      if (bytes.length > this.intake.maxBytes) await this.holdAndRefuse(cid, cid, bytes);
-      this.pending.set(cid, bytes);
-      return cid;
+      if (bytes.length > this.intake.maxBytes) await this.holdAndRefuse(own, own, bytes);
+      this.pending.set(own, bytes);
+      return own;
     }
-    let last = null;
-    for (let attempt = 1; attempt <= attempts; attempt += 1) {
-      const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), timeoutMs);
-      try {
-        const response = await this.ipfs.add(code, { ...RAW_BLOCK_OPTIONS, signal: controller.signal });
-        if (response && response.path) return response.path;
-        last = new Error('IPFS add returned no path');
-      } catch (e) {
-        const status = responseStatus(e);
-        if (status === 401 || status === 403) {
-          throw new Error(
-            `uploadToIPFS: the IPFS API refused the add (${status}). Its add takes a writer token, the token ` +
-              "parameter of initializeStorage(); without one, deliver through the bootnode's intake " +
-              "(initializePublicIntake()) or your own Kubo RPC API (initializeStorage('http://127.0.0.1:5001'))."
-          );
-        }
-        last = controller.signal.aborted ? new Error(`no answer within ${timeoutMs} ms`) : e;
-      } finally {
-        clearTimeout(timer);
-      }
-      if (attempt < attempts) await delay(delayMs);
-    }
-    throw new Error(`uploadToIPFS: upload failed after ${attempts} attempts: ${last?.message || last}`);
+    const answered = await this.add(bytes);
+    if (answered !== own) throw new StorageRefused(`the API named the bytes ${answered}, and the pointer rule gives them ${own}`);
+    return own;
   }
 
   // Deliver the queued blobs `cids` names to the intake for `doRequest` under

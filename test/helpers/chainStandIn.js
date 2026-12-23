@@ -72,6 +72,9 @@ export class Chain {
     this.refusals = [];
     this.lostAnswers = 0;
     this.sendHooks = [];
+    // Functions of the next block's context ({ block, timestamp, emit }),
+    // each run once at the start of that block, before its transactions.
+    this.actions = [];
     this.hiddenTransactions = false;
     // Seconds between the blocks the clock makes; null for none.
     this.every = null;
@@ -137,6 +140,18 @@ export class Chain {
       const logs = [];
       const receipts = [];
       const number = this.head + 1;
+      for (const action of this.actions.splice(0)) {
+        action({
+          block: number,
+          timestamp: Math.floor(this.clock.now()),
+          emit: (address, name, args) => {
+            const { iface } = this.model(address);
+            const { data, topics } = iface.encodeEventLog(iface.getEvent(name), args);
+            const hash = ethers.id(`action ${number} ${logs.length}`);
+            logs.push({ address: ethers.getAddress(address), topics, data, blockNumber: hex(number), transactionHash: hash, logIndex: hex(logs.length), transactionIndex: '0x0', blockHash: ethers.toBeHex(number, 32), removed: false });
+          }
+        });
+      }
       let progressed = true;
       while (progressed) {
         progressed = false;
@@ -166,6 +181,15 @@ export class Chain {
       }
       this.snapshot(logs, receipts);
     }
+  }
+
+  // The names of the functions the transactions a node took call, each
+  // transaction once, in the order they were first handed over.
+  sentNames() {
+    return [...new Set(this.sent)].filter((hash) => this.transactions.has(hash)).map((hash) => {
+      const tx = this.transactions.get(hash);
+      return this.model(tx.to).iface.parseTransaction({ data: tx.data }).name;
+    });
   }
 
   top(replica) {
@@ -203,7 +227,7 @@ export class Chain {
       }
     }
     this.pool.set(hash, { sender, nonce: tx.nonce, to: tx.to, data: tx.data, maxFee: tx.maxFeePerGas ?? null, gasPrice: tx.gasPrice ?? tx.maxFeePerGas });
-    this.transactions.set(hash, { nonce: tx.nonce, maxFee: tx.maxFeePerGas ?? null, block: null });
+    this.transactions.set(hash, { nonce: tx.nonce, maxFee: tx.maxFeePerGas ?? null, block: null, to: tx.to, data: tx.data });
     if (this.lostAnswers > 0) {
       this.lostAnswers -= 1;
       throw Object.assign(new Error('request timeout'), { code: 'TIMEOUT' });

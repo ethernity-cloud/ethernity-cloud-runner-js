@@ -1,0 +1,58 @@
+// A Kubo RPC API of the caller's own behind globalThis.fetch: each add is
+// answered with the CID of the bytes it took, or as `answers` say, in turn
+// (a number is the HTTP status, a string the CID answered). `added` keeps
+// the files it took, in order; `urls` the URL of each add. The body is read
+// as fetch hands it over: a stream of chunks.
+import { unixfsCid } from '../../ipfs.js';
+
+export const API = 'http://kubo.invalid:5001';
+
+// The bytes of a request body: a stream's chunks one after the other.
+export const bodyBytes = async (body) => {
+  if (body instanceof Uint8Array) return Buffer.from(body);
+  const chunks = [];
+  for await (const chunk of body) chunks.push(Buffer.from(chunk));
+  return Buffer.concat(chunks);
+};
+
+// The content of the one file part of an add's multipart body.
+export const filePart = (body, contentType) => {
+  const boundary = /boundary=(\w+)/.exec(contentType)[1];
+  const start = body.indexOf('\r\n\r\n', 0, 'latin1') + 4;
+  return body.subarray(start, body.lastIndexOf(`\r\n--${boundary}--`, body.length, 'latin1'));
+};
+
+export class Kubo {
+  constructor() {
+    this.added = [];
+    this.answers = [];
+    this.urls = [];
+    this.headers = [];
+  }
+
+  // Installs the stand-in as globalThis.fetch until the test `t` ends.
+  install(t) {
+    const before = globalThis.fetch;
+    globalThis.fetch = (url, init) => this.fetch(url, init);
+    t.after(() => { globalThis.fetch = before; });
+    return this;
+  }
+
+  async fetch(url, init = {}) {
+    const target = String(url);
+    if (!target.startsWith(`${API}/api/v0/add?`)) throw new Error(`the stand-in for fetch answers no request to ${target}`);
+    this.urls.push(target);
+    this.headers.push(init.headers);
+    const content = filePart(await bodyBytes(init.body), init.headers['Content-Type']);
+    const answer = this.answers.length ? this.answers.shift() : null;
+    if (typeof answer === 'number') return new Response('busy', { status: answer });
+    this.added.push(content);
+    const cid = answer || unixfsCid(content);
+    return new Response(`${JSON.stringify({ Name: 'file', Hash: cid, Size: String(content.length) })}\n`, { status: 200 });
+  }
+
+  // The files the API took, by their CID.
+  files() {
+    return new Map(this.added.map((content) => [unixfsCid(content), content]));
+  }
+}

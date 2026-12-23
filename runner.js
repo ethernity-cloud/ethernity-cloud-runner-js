@@ -11,8 +11,7 @@ import {
   providerMessage,
   queryFilterChunked,
   READ_ATTEMPTS,
-  READ_RETRY_MS,
-  waitForReceipt
+  READ_RETRY_MS
 } from './utils.js';
 import { sha256 } from './crypto.js';
 import { bytesToHex, utf8Bytes } from './suite2Crypto.js';
@@ -23,7 +22,7 @@ import { KeyRing, mayLose, openResultKeyStore, resultKeySeal } from './resultKey
 
 export { configureResultKeyStore, openResultKeyStore } from './resultKeyStore.js';
 export { KeySetRefusedError } from './keySet.js';
-import { inputString, payloadString, readSuitePrefix } from './suitePrefix.js';
+import { imageString, inputString, payloadString, readSuitePrefix, reservedPrefix } from './suitePrefix.js';
 import { proofKey, v6tCheck } from './proofTags.js';
 import { resolveWalletContext } from './walletContext.js';
 import ESRContract from './contract/operation/esrContract.js';
@@ -48,13 +47,13 @@ import {
 import PoxContract, { deploymentOf } from './contract/operation/poxContract.js';
 import { OLDER_CALLS_ABI } from './contract/abi/olderCallsAbi.js';
 import { PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS, REGISTRY_ABI } from './contract/abi/poxAbi.js';
-import { ChainReads, Clock } from './chainReads.js';
-import { Sender, runEnded } from './sends.js';
+import { ChainReads, Clock, challengeOf, requestOf, requestStrings } from './chainReads.js';
+import { FeeCeilingError, SendRefused, SendReverted, Sender, runEnded } from './sends.js';
 import {
-  CLAIMS_ON, NO_COMMITS, QUOTE_PAGE, QUOTE_PAGE_DEFAULT, T3, TermsReads, TermsRefused, addTerms, addedBy, bidOfQuote,
-  blockAtTime, epcUnits, escrowOf, fileMaxBytes, recordsText, settingsOf
+  CLAIMS_ON, LARGE_FILE, NO_COMMITS, ORDER_OPEN, ORDER_PROCESSING, QUOTE_PAGE, QUOTE_PAGE_DEFAULT, REQUEST_CANCELED, T3,
+  TermsReads, TermsRefused, addArguments, addTerms, addedBy, bidOfQuote, blockAtTime, epcUnits, escrowOf, fileMaxBytes,
+  ledgerCharge, recordsText, settingsOf
 } from './requestTerms.js';
-import PolygonProtocolContract from './contract/operation/polygonProtocolContract.js';
 import { readKeySets, resolveKeyStore } from './keySet.js';
 
 // Deep, browser-safe object dump for DEBUG events. Replaces node's util.inspect
@@ -120,11 +119,70 @@ const watchEvent = (contract, provider, eventName, handler, intervalMs = 4000) =
 
 const LAST_BLOCKS = 20;
 const VERSION = 'v3';
-// How long findOrder waits for a node to place an order on the DO request
-// before it cancels the request; run() takes options.orderWaitSeconds. A mainnet
-// node defers a request by up to (registered nodes / 25) blocks to spread orders.
+// How long, in chain time from the request's createdAt or from a rejection,
+// a run waits for a node to place an order on its DO request before it
+// cancels it; run() and runSession() take options.orderWaitSeconds.
 export const DEFAULT_ORDER_WAIT_SECONDS = 1800;
-const ORDER_WAIT_TIMED_OUT = Symbol('order wait timed out');
+// The chain time past the first block read past a deadline at which the
+// runner sends what it ends by time: the first block after a standstill
+// carries the whole gap, and a node's send held in the pool meanwhile is
+// mined first.
+export const CANCEL_AFTER_SECONDS = 60;
+// How often the wait for a node is told.
+export const ORDER_WAIT_TOLD_SECONDS = 60;
+// The time past the order's start time-out its end must lie ahead of the
+// block for the order to be approved: the trustedzones' stop margin and
+// start allowance (result-fields.json v6.run.networks startAllowanceSeconds).
+export const APPROVAL_MARGIN_SECONDS = 600;
+// settlementOutcome of a rejected order.
+export const OUTCOME_REJECTED = 4;
+// How many times an add refused or reverted is tried again once the escrow
+// or the funds moved.
+export const ADD_ATTEMPTS = 3;
+// How often the chain is read while the order a node places on the request
+// and its approval are waited for, and a read of a wait that failed is made
+// again.
+export const CHAIN_POLL_SECONDS = 5;
+// What a run is refused with that names no IPFS API of the caller's own.
+export const NO_STORAGE = "No IPFS API of the caller's own is set: a run's files are added to a Kubo RPC API the caller names " +
+  'with initializeStorage(url, undefined, undefined, token) before the run, and no payload intake serves a network of this ' +
+  'release. Nothing was sent.';
+// How the escrow of a request comes back.
+export const RECOVER = 'on a connected runner of the same network and wallet, runner.cancelRequest(id) returns ' +
+  'the escrow while no order of the request runs; once a node has placed an order on it, ' +
+  'listSessions() names the order and attachSession(orderId) gives a handle that closes it.';
+
+// A run's failure after its request was added: `doRequestId` and, once
+// known, `orderId` name them.
+export class RequestError extends Error {
+  constructor(message, doRequestId, orderId, options = undefined) {
+    super(message, options);
+    this.name = 'RequestError';
+    this.doRequestId = doRequestId;
+    this.orderId = orderId;
+  }
+}
+
+// No node placed an order on the request in its wait: it is cancelled, and
+// its escrow is in the wallet's balance inside the PoX. Its code is
+// ECError.NO_NODE.
+export class NoNodeError extends RequestError {
+  constructor(message, doRequestId, orderId) {
+    super(message, doRequestId, orderId);
+    this.name = 'NoNodeError';
+    this.code = ECError.NO_NODE;
+  }
+}
+
+// The name of the type of `value`, for a refusal's text.
+const typeName = (value) => {
+  if (value === null || value === undefined) return String(value);
+  if (typeof value === 'object') return value.constructor ? value.constructor.name : 'object';
+  return typeof value;
+};
+
+// The { to, data } of the call of `contract`'s function `name` with `args`.
+const callOf = async (contract, name, ...args) => ({ to: await contract.getAddress(), data: contract.interface.encodeFunctionData(name, args) });
 // How long the read of an order placed moments ago is retried, and how often:
 // a replica of a load-balanced RPC that has not seen the placing block yet
 // reverts _getOrder (bloxberg testnet, 2026-10-24: ten concurrent clients,
@@ -317,7 +375,6 @@ class EthernityCloudRunner extends EventTarget {
     const deployment = deploymentOf(this.entry, this.contracts);
     this.networkConfig = this.entry;
     this.pox = new PoxContract(this.entry, wc, deployment);
-    this.protocolContract = deployment ? new PolygonProtocolContract(deployment.pox, wc) : null;
   }
 
   /**
@@ -372,8 +429,12 @@ class EthernityCloudRunner extends EventTarget {
   // `base` gives what the caller asked for: the resources and the settings
   // of the request (requestTerms.settingsOf), the securelock's and the
   // trustedzone's names, the node asked for, the input, whether it is a
-  // session's. checkTerms fills the terms the PoX's reads give.
-  newRecord({ resources = null, settings = null, secureLock = null, trustedZone = null, node = '', inputData = null, session = false } = {}) {
+  // session's, how long it waits for a node. checkTerms fills the terms the
+  // PoX's reads give.
+  newRecord({
+    resources = null, settings = null, secureLock = null, trustedZone = null, node = '', inputData = null, session = false,
+    orderWaitSeconds = DEFAULT_ORDER_WAIT_SECONDS
+  } = {}) {
     return {
       storage: this.storage,
       poxContract: this.pox || null,
@@ -382,6 +443,7 @@ class EthernityCloudRunner extends EventTarget {
       terms: null,
       session,
       inputData,
+      orderWaitSeconds,
       chainId: null,
       pox: null,
       account: null,
@@ -682,23 +744,57 @@ class EthernityCloudRunner extends EventTarget {
     }
   }
 
-  // One attempt of a task, its request recorded in `record`.
+  // One attempt of a task, its request recorded in `record`: the reads
+  // before the request, the request, the wait for a node and the approval,
+  // then the result.
   async processTaskAttempt(record, code) {
+    await this.beforeRequest(record);
+    await this.createRequest(record, code);
+    await this.untilApproved(record);
+    await this.waitforTaskToBeProcessed(record);
+    await this.getOrderResult(record);
+    return this.result != null;
+  }
+
+  // What a request's add waits on, nothing sent: the check of the PoX
+  // (verifyProtocol), the images and their key sets through the PoX's
+  // registry (readImages) and the reads of the terms (checkTerms).
+  async beforeRequest(record) {
     await this.verifyProtocol(record);
     await this.readImages(record);
     await this.checkTerms(record);
+  }
+
+  // The request on the terms checkTerms read: its challenge, code and input
+  // sealed to the trustedzone's key set (getV3ImageMetadata,
+  // getV3CodeMetadata, getV3InputMedata), each added to the caller's IPFS
+  // API and held to the CID the runner gives its bytes before anything names
+  // it, and its DO request added (addRequest); metadata4 names the pinned
+  // node, empty for none.
+  async createRequest(record, code) {
     record.clientChallenge = generateClientChallenge();
     const imageMetadata = await this.getV3ImageMetadata(record);
     const codeMetadata = await this.getV3CodeMetadata(record, code);
     const inputMetadata = await this.getV3InputMedata(record);
-    await this.createDORequest(record, imageMetadata, codeMetadata, inputMetadata);
-    await this.findOrder(record);
-    if (!record.requestedNode) {
-      await this.approveOrder(record);
+    await this.addRequest(record, [imageMetadata, codeMetadata, inputMetadata, record.requestedNode || '']);
+  }
+
+  // The wait for a node (waitForOrder) and the approval of its order
+  // (approveTask). An error of theirs that names no request (a RequestError
+  // does) is thrown as a RequestError of the request, its text ending with
+  // what the request stands at and how its escrow comes back (RECOVER); the
+  // end close() makes keeps its code, ECError.CLOSED.
+  async untilApproved(record) {
+    try {
+      await this.waitForOrder(record);
+      await this.approveTask(record);
+    } catch (error) {
+      if (error instanceof RequestError) throw error;
+      if (error.code === ECError.CLOSED) {
+        throw Object.assign(new RequestError(`${error.message} Its DO request ${record.doRequestId} was sent in transaction ${record.addHash} and holds its escrow: ${RECOVER}`, record.doRequestId, record.orderId, { cause: error }), { code: ECError.CLOSED, transactionHash: error.transactionHash });
+      }
+      throw new RequestError(`${error.message} Request ${record.doRequestId} holds its escrow: ${RECOVER}`, record.doRequestId, record.orderId, { cause: error });
     }
-    await this.waitforTaskToBeProcessed(record);
-    await this.getOrderResult(record);
-    return this.result != null;
   }
 
   handleError(error) {
@@ -768,54 +864,390 @@ class EthernityCloudRunner extends EventTarget {
     return trustedZoneEnclave || this.entry.trustedZone;
   }
 
-  // Waits for `tx` to be mined and returns { receipt, result }, result being
-  // the arguments of the protocolEvent it emitted. The receipt is polled by
-  // utils.waitForReceipt: a reverted transaction ends the wait with an error,
-  // a read the provider fails is retried.
-  async waitForTransactionToBeProcessed(tx, protocolEvent) {
-    this.dispatchECEvent(`TX:` + inspect(tx), ECLog.DEBUG);
-    const txReceipt = await waitForReceipt(this.protocolContract.getProvider(), tx.hash, {
-      iface: this.protocolContract.getContract().interface,
-      onError: (e) => this.dispatchECEvent('Transaction not confirmed yet: ' + e.message, ECLog.WARNING),
-    });
-    this.dispatchECEvent(`RECEIPT:` + inspect(txReceipt), ECLog.DEBUG);
-    const event = txReceipt.logs.find((log) => log.eventName === protocolEvent);
-    if (!event) {
-      throw new Error(`transaction ${txReceipt.hash} emitted no ${protocolEvent}`);
+  // What refuses a request before anything is read or sent, once its
+  // settings are taken (requestTerms.settingsOf): a code that is no string
+  // (TypeError), an input that is no string, a code or an input whose first
+  // bytes are a reserved prefix (suitePrefix.reservedPrefix), which both
+  // trustedzones end an order of under 6 or 7, paid; and a runner whose
+  // storage is no IPFS API of the caller's own (NO_STORAGE).
+  refuseRequest(code, inputData) {
+    if (typeof code !== 'string') throw new TypeError(`code must be a string, not ${typeName(code)}`);
+    if (inputData !== null && typeof inputData !== 'string') throw new TypeError('options.inputData must be a string');
+    for (const [name, data] of [['code', code], ['input', inputData || '']]) {
+      const prefix = reservedPrefix(data);
+      if (prefix !== null) {
+        throw new TermsRefused(`the ${name} begins with the reserved prefix '${prefix}', the prefix of a statement an enclave signs: an order of it ends under code 6 or 7, and is paid`);
+      }
     }
-    this.dispatchECEvent(`EVENTS:` + inspect(event.args), ECLog.DEBUG);
-    return { receipt: txReceipt, result: event.args };
+    if (!this.storage || !this.storage.api) throw new Error(NO_STORAGE);
   }
 
-
-  async approveOrder(record) {
-    while (true) {
+  // `read()`, made again every CHAIN_POLL_SECONDS while it fails: a read of
+  // a wait decides nothing when it fails. The end close() makes ends it.
+  async polled(read) {
+    for (;;) {
+      if (this.closed) throw runEnded();
       try {
-        this.dispatchECEvent(`Approving task ${record.orderId}`);
-
-        const tx = await this.protocolContract.approveOrder(record.orderId);
-        this.dispatchECEvent(`${tx.hash} is pending...`)
-        await this.waitForTransactionToBeProcessed(tx, '_orderApprovedEV');
-        this.dispatchECEvent(`Task ${record.orderId} approved successfully!`);
-        break;
+        return await read();
+      } catch (error) {
+        if (error.code === ECError.CLOSED) throw error;
+        this.dispatchECEvent(`A read of the wait failed (${providerMessage(error)}); it is made again`, ECLog.DEBUG);
       }
-      catch (e) {
-        this.dispatchECEvent(`Failed to approve task ${record.orderId}: ${e.message}`,ECLog.WARNING);
-        await delay(1000);
+      await this.clock.sleep(CHAIN_POLL_SECONDS);
+    }
+  }
+
+  // [the ledger balance, the token balance, the allowance] of the request's
+  // wallet at one block, tried as the reads before a request are.
+  async funds(record) {
+    const { reads } = record.terms;
+    return this.readBeforeRequest(async () => {
+      const block = (await reads.reads.head()).number;
+      return [await reads.ledgerBalance(block, record.account), await reads.tokenBalance(block, record.account), await reads.allowance(block, record.account)];
+    });
+  }
+
+  // [taken, pulled] of the escrow `escrow` before the add: what the balance
+  // inside the PoX pays and what the token's balance pays. A wallet whose
+  // token balance does not cover the rest draws the token's faucet (on an
+  // entry that holds faucetBelow only while it holds less), else the run is
+  // refused with both figures. The PoX is approved for the whole escrow
+  // where the allowance is below the rest (runner-terms.json rules.sends).
+  async cover(record, escrow) {
+    let [ledger, balance, allowance] = await this.funds(record);
+    let [taken, pulled] = ledgerCharge(ledger, escrow);
+    const token = this.entry.tokenName;
+    const tokenContract = this.pox.getToken();
+    if (balance < pulled) {
+      const below = this.entry.faucetBelow;
+      if (below === null || below === undefined || balance < BigInt(below) * 10n ** 18n) {
+        this.dispatchECEvent(`The wallet holds ${balance} wei of ${token}; it draws the token's faucet.`);
+        await this.sender().send({ what: 'The faucet', build: () => callOf(tokenContract, 'faucet'), effect: async () => true });
+        [ledger, balance, allowance] = await this.funds(record);
+        [taken, pulled] = ledgerCharge(ledger, escrow);
+      }
+      if (balance < pulled) {
+        throw new TermsRefused(`the escrow is ${escrow} wei, and the wallet ${record.account} holds ${ledger} wei inside the PoX and ${balance} wei of ${token}: a transfer of ${pulled - balance} wei of ${token} or more covers it`);
       }
     }
-    while (true) {
-      try {
-        const order = await this.protocolContract.getOrder(record.orderId);
-        record.node = order.dproc;
-        break;
+    if (allowance < pulled) {
+      const { pox } = this.pox.requireDeployment();
+      const { reads } = record.terms;
+      this.dispatchECEvent(`Approving the PoX ${pox} for the escrow of ${escrow} wei of ${token}`);
+      await this.sender().send({
+        what: "The token's approval",
+        build: () => callOf(tokenContract, 'approve', pox, escrow),
+        effect: async (block) => (await reads.allowance(block, record.account)) >= escrow
+      });
+    }
+    return [taken, pulled];
+  }
+
+  // The add of the request whose strings are `metadata`: its terms held to
+  // the PoX's bounds (requestTerms.addTerms), its escrow at one block,
+  // covered (cover) and held to options.v2.escrowWei, and addDORequestV2
+  // through a send whose effect is the request of this wallet that names the
+  // challenge (chainReads.requestOf), judged at the network's reading depth.
+  // An add refused at its estimate or mined reverted took nothing: the
+  // escrow and the funds are read again, and where one moved the add is
+  // tried again, ADD_ATTEMPTS times at most. The record keeps the add's
+  // hash, the count read before it and the request's id; told: the request,
+  // its escrow and what came from the balance inside the PoX.
+  async addRequest(record, metadata) {
+    const t = record.terms;
+    const terms = addTerms(t.settings, t.epc, t.memory, t.bid, metadata, false, t.gflopsMax, t.maxOrderHours);
+    const args = addArguments(terms, metadata);
+    const pox = this.pox.getContract();
+    const escrowNow = async () => {
+      const [networkFee, validatorFee, publisher, chainFee, count] = await this.readBeforeRequest(async () => {
+        const block = (await t.reads.reads.head()).number;
+        const fees = await t.reads.fees(block, metadata[0]);
+        const [fee] = await t.reads.chainFee(block, t.settings);
+        return [...fees, fee, Number(await t.reads.call(block, pox, '_getDORequestsCount'))];
+      });
+      return [...escrowOf(t.bid, t.settings.maxGflops, t.gflopsDefault, t.settings.hours, networkFee, validatorFee, publisher, chainFee), count];
+    };
+    const same = (a, b) => a.every((value, i) => value === b[i]);
+    let last = null;
+    for (let attempt = 0; attempt < ADD_ATTEMPTS; attempt += 1) {
+      const [escrow, parts, before] = await escrowNow();
+      if (t.settings.escrowWei !== null && escrow > t.settings.escrowWei) {
+        throw new TermsRefused(`the escrow is ${escrow} wei, above options.v2.escrowWei, ${t.settings.escrowWei} wei`);
       }
-      catch (e) {
-        this.dispatchECEvent(`Failed to get nodeAddress for task ${record.orderId}: ${e.message}`,ECLog.WARNING);
-        await delay(1000);
+      this.dispatchECEvent(`The escrow: ${escrow} wei, of which the work ${parts.work}, the network's fee ${parts.network}, the validators' ${parts.validators}, the trustedzone's ${parts.trustedzone}, the securelock's ${parts.securelock} and the chain fee ${parts.chain}.`);
+      const [taken] = await this.cover(record, escrow);
+      const funds = await this.funds(record);
+      const effectReads = this.chainReads();
+      this.progress = ECEvent.SENDING;
+      let landed;
+      try {
+        landed = await this.sender().send({
+          what: 'The request',
+          build: () => callOf(pox, 'addDORequestV2', ...args),
+          effect: (block) => requestOf(effectReads, pox, record.account, record.challenge.cid, before, block),
+          depth: this.entry.readingDepth
+        });
+      } catch (refused) {
+        if (!(refused instanceof SendRefused || refused instanceof SendReverted)) throw refused;
+        last = refused;
+        if ((await escrowNow())[0] === escrow && same(await this.funds(record), funds)) throw refused;
+        continue;
+      }
+      record.addHash = landed.transactionHash;
+      record.countBefore = before;
+      record.doRequestId = this.addedId(pox, landed);
+      if (record.doRequestId === null) record.doRequestId = await this.requestFound(record, effectReads, landed);
+      this.holdRequest(record.doRequestId);
+      this.progress = ECEvent.CREATED;
+      this.dispatchECEvent(`Request ${record.doRequestId} is on chain; escrow ${escrow} wei, ${taken} of it from the balance inside the PoX.`);
+      return;
+    }
+    throw last;
+  }
+
+  // The id `_addDORequestEV` of the PoX names in the receipt of `landed`, null
+  // where it carries none.
+  // eslint-disable-next-line class-methods-use-this
+  addedId(pox, landed) {
+    if (!landed.receipt) return null;
+    const address = String(pox.target).toLowerCase();
+    for (const log of landed.receipt.logs || []) {
+      if (String(log.address).toLowerCase() !== address) continue;
+      let parsed = null;
+      try {
+        parsed = pox.interface.parseLog(log);
+      } catch (error) {
+        parsed = null;
+      }
+      if (parsed && parsed.name === '_addDORequestEV') return Number(parsed.args[1]);
+    }
+    return null;
+  }
+
+  // The id of the request an add landed without its _addDORequestEV: the
+  // effect that decided it, or, for a receipt that carries no such log, the
+  // request of this wallet that names the challenge among those from the
+  // count read before the add, at the receipt's block (chainReads.requestOf).
+  async requestFound(record, reads, landed) {
+    let found = landed.effect;
+    if (found === null || found === undefined) {
+      const block = Number(BigInt(landed.receipt.blockNumber));
+      found = await this.polled(() => requestOf(reads, this.pox.getContract(), record.account, record.challenge.cid, record.countBefore, block));
+      if (found === false) {
+        throw new Error(`The request's transaction ${landed.transactionHash} was mined in block ${block}, and no request of this wallet names its challenge there.`);
       }
     }
+    return Number(found);
+  }
+
+  // Holds request `id` of this runner's chain and PoX for the run in
+  // progress: tellOpenRequests tells it as no other run's; releaseRequests
+  // lets it go at the run's end.
+  holdRequest(id) {
+    const key = `${this.requestsKey()}|${id}`;
+    HELD_REQUESTS.add(key);
+    this.heldRequests = this.heldRequests || new Set();
+    this.heldRequests.add(key);
+  }
+
+  releaseRequests() {
+    for (const key of this.heldRequests || []) HELD_REQUESTS.delete(key);
+    this.heldRequests = new Set();
+  }
+
+  // The RequestError of the request of `record` whose text is `text` and
+  // ends with the request, its order where one is known, and `call`.
+  // eslint-disable-next-line class-methods-use-this
+  requestFailed(record, text, call) {
+    const order = record.orderId === null ? '' : `, order ${record.orderId}`;
+    return new RequestError(`${text} Request ${record.doRequestId}${order}: ${call}.`, record.doRequestId, record.orderId);
+  }
+
+  // The wait for a node's order on the request: orderOfDORequest at one
+  // block every CHAIN_POLL_SECONDS, `booked` deciding (a request a rejection
+  // freed keeps the rejected order's id); told every minute. After
+  // record.orderWaitSeconds of chain time from `since` (the request's
+  // createdAt where null is given) the request is cancelled at a block at
+  // least CANCEL_AFTER_SECONDS of chain time after the first one read past
+  // that time, once it is held to this run's challenge (heldToRequest: where
+  // its id names another request, the wait starts again for the request
+  // found again); a cancel a node's placement overtook takes the order. The
+  // record holds the order once one is placed; NoNodeError once the request
+  // is cancelled.
+  async waitForOrder(record, since = null) {
+    this.progress = ECEvent.CREATED;
+    const pox = this.pox.getContract();
+    const reads = this.chainReads();
+    const id = record.doRequestId;
+    let from = since;
+    if (from === null) from = Number((await this.polled(async () => reads.call((await reads.head()).number, pox, 'getDORequestStamp', id)))[6]);
+    const started = this.clock.now();
+    let told = started;
+    let past = null;
+    for (;;) {
+      const head = await this.polled(() => reads.head());
+      const [booked, orderId] = await this.polled(() => reads.call(head.number, pox, 'orderOfDORequest', id));
+      if (booked) return this.takeOrder(record, Number(orderId), head.number);
+      if (head.timestamp >= from + record.orderWaitSeconds) {
+        past = past || head;
+        if (head.timestamp >= past.timestamp + CANCEL_AFTER_SECONDS) {
+          if (!(await this.heldToRequest(record, reads, head.number))) return this.waitForOrder(record);
+          if (await this.cancelAvailable(id)) throw new NoNodeError(`Request ${id} was cancelled; its escrow is in your balance inside the PoX.`, id, null);
+          continue;
+        }
+      }
+      if (this.clock.now() - told >= ORDER_WAIT_TOLD_SECONDS) {
+        told = this.clock.now();
+        this.dispatchECEvent(`Request ${id}: no node has placed an order on it for ${Math.floor((told - started) / 60)} min.`);
+      }
+      await this.clock.sleep(CHAIN_POLL_SECONDS);
+    }
+  }
+
+  // The order a node placed on the request, read at `block`.
+  async takeOrder(record, orderId, block) {
+    const reads = this.chainReads();
+    record.orderId = orderId;
+    record.order = await this.polled(() => reads.call(block, this.pox.getContract(), '_getOrder', orderId));
+    record.node = record.order[1];
+    this.progress = ECEvent.ORDER_PLACED;
+    this.dispatchECEvent(`Order ${orderId} of node ${record.order[1]} is placed on request ${record.doRequestId}.`);
+  }
+
+  // Whether the DORequestData of the record's request, read at `block`,
+  // names this run's challenge. Where it names another (a reorganization of
+  // the chain gave the id to another add), the request is looked for again
+  // among those from the count read before the add (chainReads.requestOf):
+  // found, the record names it, the order in hand is dropped and false is
+  // answered; not found, a RequestError.
+  async heldToRequest(record, reads, block) {
+    const pox = this.pox.getContract();
+    const [metadata1] = await this.polled(() => requestStrings(reads, pox, record.doRequestId, block));
+    if (challengeOf(metadata1) === record.challenge.cid) return true;
+    let found = false;
+    if (record.countBefore !== null) {
+      found = await this.polled(() => requestOf(reads, pox, record.account, record.challenge.cid, record.countBefore, block));
+    }
+    if (found === false) {
+      throw this.requestFailed(record, "The request's id names another request after a reorganization of the chain, and no request of this wallet names this run's challenge.", "listRequests names this wallet's requests");
+    }
+    this.dispatchECEvent(`Request ${record.doRequestId} names another request after a reorganization of the chain; this run's request is ${found}.`, ECLog.WARNING);
+    record.doRequestId = Number(found);
+    record.orderId = null;
+    record.order = null;
+    this.holdRequest(record.doRequestId);
+    return false;
+  }
+
+  // Cancels the AVAILABLE request `id` (_cancelDORequest, its effect the
+  // request's status CANCELED): true once cancelled, false where a node's
+  // placement booked it first.
+  async cancelAvailable(id) {
+    const pox = this.pox.getContract();
+    const reads = this.chainReads();
+    try {
+      await this.sender().send({
+        what: `The cancel of request ${id}`,
+        build: () => callOf(pox, '_cancelDORequest', id),
+        effect: async (block) => Number((await reads.call(block, pox, 'getDORequestStamp', id))[9]) === REQUEST_CANCELED
+      });
+    } catch (refused) {
+      if (!(refused instanceof SendRefused || refused instanceof SendReverted)) throw refused;
+      const head = await this.polled(() => reads.head());
+      const [booked] = await this.polled(() => reads.call(head.number, pox, 'orderOfDORequest', id));
+      if (booked) return false;
+      throw new RequestError(`The cancel of request ${id} was refused (${refused.reason}).`, id, null, { cause: refused });
+    }
+    this.dispatchECEvent(`Request ${id} was cancelled; its escrow is in your balance inside the PoX.`);
     return true;
+  }
+
+  // Rejects the OPEN order `orderId` (rejectOrder, its effect
+  // settlementOutcome OUTCOME_REJECTED): its request is AVAILABLE again with
+  // its whole escrow. A rejection refused because the order is no longer
+  // OPEN decides nothing: its status is read again by the caller.
+  async reject(orderId) {
+    const pox = this.pox.getContract();
+    const reads = this.chainReads();
+    try {
+      await this.sender().send({
+        what: `The rejection of order ${orderId}`,
+        build: () => callOf(pox, 'rejectOrder', orderId),
+        effect: async (block) => Number(await reads.call(block, pox, 'settlementOutcome', orderId)) === OUTCOME_REJECTED
+      });
+    } catch (refused) {
+      if (!(refused instanceof SendRefused || refused instanceof SendReverted)) throw refused;
+      this.dispatchECEvent(`The rejection of order ${orderId} was refused (${refused.reason}).`);
+    }
+  }
+
+  // The approval of the order a node placed. A pinned request's order is
+  // born approved: its status is waited for. Any other order, OPEN at one
+  // block, is approved (_approveOrder, its effect orderApprovedAt not 0)
+  // while its end, orderPlacedAt plus the request's duration, lies at least
+  // its start time-out (orderDeclared's third value) and
+  // APPROVAL_MARGIN_SECONDS ahead of the block's time; otherwise it is
+  // rejected, and the wait for a node goes on (waitForOrder) from that time,
+  // as after a rejection by its node. Before either the request is held to
+  // this run's challenge (heldToRequest): where its id names another
+  // request, the wait goes on for the request found again. An approval the
+  // fee ceiling refuses (FeeCeilingError) is told and tried again
+  // CHAIN_POLL_SECONDS later, so a ceiling raised meanwhile holds from the
+  // next try. Returns once the order is PROCESSING.
+  async approveTask(record) {
+    const pox = this.pox.getContract();
+    const reads = this.chainReads();
+    for (;;) {
+      const head = await this.polled(() => reads.head());
+      const { orderId } = record;
+      const status = Number(await this.polled(() => reads.call(head.number, pox, 'getOrderStatus', orderId)));
+      if (status === ORDER_PROCESSING) {
+        this.dispatchECEvent(`Order ${orderId} is approved.`);
+        return;
+      }
+      if (status !== ORDER_OPEN) {
+        this.dispatchECEvent(`Order ${orderId} ended unapproved; the request waits for another node.`);
+        await this.waitForOrder(record, head.timestamp);
+        continue;
+      }
+      if (record.requestedNode) {
+        await this.clock.sleep(CHAIN_POLL_SECONDS);
+        continue;
+      }
+      if (!(await this.heldToRequest(record, reads, head.number))) {
+        await this.waitForOrder(record);
+        continue;
+      }
+      const [placed, declared, stamp] = await this.polled(async () => [
+        Number(await reads.call(head.number, pox, 'orderPlacedAt', orderId)),
+        await reads.call(head.number, pox, 'orderDeclared', orderId),
+        await reads.call(head.number, pox, 'getDORequestStamp', record.doRequestId)
+      ]);
+      const startTimeout = Number(declared[2]);
+      const end = placed + Number(stamp[4]);
+      if (end >= head.timestamp + startTimeout + APPROVAL_MARGIN_SECONDS) {
+        try {
+          await this.sender().send({
+            what: `The approval of order ${orderId}`,
+            build: () => callOf(pox, '_approveOrder', orderId),
+            effect: async (block) => Number(await reads.call(block, pox, 'orderApprovedAt', orderId)) !== 0
+          });
+        } catch (refused) {
+          if (refused instanceof SendRefused || refused instanceof SendReverted) {
+            this.dispatchECEvent(`The approval of order ${orderId} was refused (${refused.reason}); its status decides.`);
+          } else if (refused instanceof FeeCeilingError) {
+            this.dispatchECEvent(`The approval of order ${orderId} was not sent: ${refused.message} It is tried again in ${CHAIN_POLL_SECONDS} s while the order's end lies far enough ahead.`, ECLog.WARNING);
+            await this.clock.sleep(CHAIN_POLL_SECONDS);
+          } else {
+            throw refused;
+          }
+        }
+        continue;
+      }
+      this.dispatchECEvent(`Order ${orderId} ends at ${end}, too near to run its start time-out of ${startTimeout} s: it is rejected, and the request waits for another node.`, ECLog.WARNING);
+      await this.reject(orderId);
+      await this.waitForOrder(record, head.timestamp);
+    }
   }
 
   waitforTaskToBeProcessed = async (record) => {
@@ -1024,16 +1456,16 @@ class EthernityCloudRunner extends EventTarget {
     if (ring.store.losesKeys && ring.store.losesKeys()) this.dispatchECEvent(mayLose(ring.store.location()), ECLog.WARNING);
     await ring.keep(cid, { clientChallenge: record.clientChallenge, seed: resultKey.seed });
     const stored = await record.storage.uploadToIPFS(line);
-    if (stored !== cid) throw new Error(`the storage named the challenge line ${stored}, not ${cid}`);
+    if (stored !== cid) throw new Error(`The storage named the challenge ${stored}, not ${cid}.`);
     this.dispatchECEvent(`Sealed challenge: ${cid}`);
-    return `${VERSION}:${record.secureLock.imageHash}:${record.trustedZone.name}:${record.secureLock.compose}:${cid}:`;
+    return imageString(record.secureLock.imageHash, record.trustedZone.name, record.secureLock.compose, cid);
   }
 
   // The payload string, v4:<CID>:<SHA-256 of the code>, the code sealed as a
   // payload (kind 0x02).
   async getV3CodeMetadata(record, code) {
     const scriptChecksum = sha256(code);
-    record.codeCid = (await this._sealArtefact(record, code, KIND.payload)).cid;
+    record.codeCid = await this.sealRequestFile(record, code, KIND.payload);
     this.dispatchECEvent(`Sealed code: ${record.codeCid}`);
     return payloadString(record.codeCid, scriptChecksum);
   }
@@ -1048,168 +1480,9 @@ class EthernityCloudRunner extends EventTarget {
       return inputString({ checksum: ZERO_CHECKSUM, session: record.session });
     }
     const inputChecksum = sha256(record.inputData);
-    record.inputCid = (await this._sealArtefact(record, record.inputData, KIND.input)).cid;
+    record.inputCid = await this.sealRequestFile(record, record.inputData, KIND.input);
     this.dispatchECEvent(`Sealed input: ${record.inputCid}`);
     return inputString({ cid: record.inputCid, checksum: inputChecksum });
-  }
-
-
-  createDORequest = async (record, imageMetadata, codeMetadata, inputMetadata) => {
-    try {
-      record.countBefore = Number(await this.protocolContract.getContract()._getOrdersCount());
-
-      this.progress = ECEvent.SENDING;
-
-      this.dispatchECEvent(`Submitting transaction for DO request`);
-      // Metadata4 is the node the request is pinned to, the one the caller
-      // asked for and empty for any node; the zero address there would pin it
-      // to 0x0, which no node can place. A request resubmitted after an
-      // operator fault is pinned the same way, not to the node that failed
-      // the previous one. A run with V2 terms posts through addDORequestV2
-      // (PoX 2.0), the legacy request otherwise.
-      const tx = record.terms
-        ? await this.protocolContract.addDORequestV2(
-          imageMetadata,
-          codeMetadata,
-          inputMetadata,
-          normalizeNodeAddress(record.requestedNode),
-          record.resources,
-          record.terms,
-        )
-        : await this.protocolContract.addDORequest(
-          imageMetadata,
-          codeMetadata,
-          inputMetadata,
-          normalizeNodeAddress(record.requestedNode),
-          record.resources,
-        );
-
-      record.addHash = tx.hash;
-
-      this.dispatchECEvent(`${record.addHash} is pending...`);
-
-      const isProcessed = await this.waitForTransactionToBeProcessed(tx, '_addDORequestEV');
-      this.dispatchECEvent(`${record.addHash} confirmed!`);
-
-      const [, requestId] = isProcessed.result;
-      record.doRequestId = requestId;
-
-      this.dispatchECEvent(`Request ${record.doRequestId} was created successfully.`);
-      // With the intake, the artefacts this request names (its challenge,
-      // code and input dataset, if any) are delivered now that the request is
-      // on chain.
-      const artefacts = [record.challenge.cid, record.codeCid];
-      if (record.inputCid) artefacts.push(record.inputCid);
-      await record.storage.flushPending(record.doRequestId, artefacts);
-      // An artefact the held cache carried is referenced on chain now.
-      await record.storage.releaseHeld(artefacts);
-
-      return true;
-    } catch (e) {
-      this.status = ECStatus.ERROR;
-      this.dispatchECEvent(`Transaction failed: ${e.message}`);
-      throw new Error(`Transaction failed: ${e.message}`);
-    }
-  }
-
-  findOrder = async (record) => {
-    this.progress = ECEvent.CREATED;
-    this.dispatchECEvent(`Waiting for Ethernity CLOUD network... `);
-    const protocolContract = this.protocolContract.getContract();
-    const doReq = parseInt(record.doRequestId);
-
-    // EVENT-FIRST: watch _orderPlacedEV(_orderNumber, _doRequestId,
-    // _dpRequestId) and resolve within a few seconds of OUR request's order
-    // being placed. The event has no indexed params, so we read all
-    // placements and match the request id in the handler.
-    let resolveFound;
-    const viaEvent = new Promise((resolve) => { resolveFound = resolve; });
-    const eventHandler = (orderNumber, doRequestId, _dpRequestId) => {
-      if (parseInt(doRequestId) === doReq) {
-        this.dispatchECEvent(`_orderPlacedEV: order ${orderNumber} for request ${doReq}`, ECLog.DEBUG);
-        resolveFound(parseInt(orderNumber));
-      }
-    };
-    const stopWatching = watchEvent(protocolContract, this.protocolContract.getProvider(), '_orderPlacedEV', eventHandler);
-
-    // CATCH-UP: a log query over the recent past covers the race where the
-    // placement fired before the listener attached -- no struct scanning. It
-    // goes through queryFilterChunked, so no single eth_getLogs call spans
-    // more than the 3000 blocks the Zeeve RPC of the LiteForge testnet allows.
-    (async () => {
-      try {
-        const current = await this.protocolContract.getProvider().getBlockNumber();
-        const filter = protocolContract.filters._orderPlacedEV();
-        const logs = await queryFilterChunked(protocolContract, filter, Math.max(0, current - 300), current);
-        for (const lg of logs) {
-          if (parseInt(lg.args._doRequestId) === doReq) {
-            this.dispatchECEvent(`_orderPlacedEV (catch-up): order ${lg.args._orderNumber} for request ${doReq}`, ECLog.DEBUG);
-            resolveFound(parseInt(lg.args._orderNumber));
-            return;
-          }
-        }
-      } catch (e) {
-        this.dispatchECEvent(`Catch-up log query failed: ${e.message}`, ECLog.DEBUG);
-      }
-    })();
-
-    // POLL FALLBACK, grace-delayed: the struct scan only starts if the event
-    // path has stayed silent past the grace window, so a healthy RPC resolves
-    // purely on logs and the scan never runs.
-    const POLL_GRACE_MS = 30000;
-    let stopPolling = false;
-    const viaPoll = (async () => {
-      const graceEnd = Date.now() + POLL_GRACE_MS;
-      while (!stopPolling && Date.now() < graceEnd) {
-        await delay(500);
-      }
-      while (!stopPolling) {
-        try {
-          const ordersCount = Number(await protocolContract._getOrdersCount());
-          this.dispatchECEvent(`Orders count: ${ordersCount}`, ECLog.DEBUG);
-          for (let i = ordersCount - 1; i >= record.countBefore; i--) {
-            if (stopPolling) return -1;
-            const order = await protocolContract._getOrder(i);
-            if (parseInt(order.doRequest) === doReq) {
-              this.dispatchECEvent(`Found order ${i} for request ${doReq} (poll)`, ECLog.DEBUG);
-              return i;
-            }
-          }
-          await delay(2000);
-        } catch (e) {
-          this.dispatchECEvent(`Failed to find order: ` + e.message, ECLog.WARNING);
-          await delay(2000);
-        }
-      }
-      return -1;
-    })();
-
-    // DEADLINE: a request no node takes within orderWaitSeconds is cancelled
-    // (cancelUnclaimedRequest), so its escrow does not stay locked behind an
-    // order nobody approves.
-    const waitSeconds = Number.isFinite(this.orderWaitSeconds) ? this.orderWaitSeconds : DEFAULT_ORDER_WAIT_SECONDS;
-    let deadlineTimer;
-    const viaDeadline = new Promise((resolve) => {
-      deadlineTimer = setTimeout(() => resolve(ORDER_WAIT_TIMED_OUT), waitSeconds * 1000);
-    });
-
-    try {
-      let orderId = await Promise.race([viaEvent, viaPoll, viaDeadline]);
-      if (orderId === ORDER_WAIT_TIMED_OUT) {
-        stopPolling = true;
-        stopWatching();
-        orderId = await this.cancelUnclaimedRequest(doReq, waitSeconds, record.countBefore);
-      }
-      record.orderId = orderId;
-      record.order = await this.readOrder(record, orderId);
-      this.progress = ECEvent.ORDER_PLACED;
-      this.dispatchECEvent(`Connected! (order ${orderId}, request ${doReq})`);
-      return true;
-    } finally {
-      clearTimeout(deadlineTimer);
-      stopPolling = true;
-      stopWatching();
-    }
   }
 
   // The order `orderId`, read again every ORDER_READ_POLL_MS for up to
@@ -1241,48 +1514,6 @@ class EthernityCloudRunner extends EventTarget {
       rows.push([String(row[0]), String(row[1])]);
     }
     return rows;
-  }
-
-  // The DO request had no order after the wait: cancel it, which returns its
-  // escrow, and fail the task with ECError.NO_NODE. The contract refuses the
-  // cancel once a node has booked the request; the order that node placed is
-  // then returned and the task goes on with it.
-  async cancelUnclaimedRequest(doReq, waitSeconds, from = 0) {
-    this.dispatchECEvent(`No node took request ${doReq} within ${waitSeconds} s; cancelling it`, ECLog.WARNING);
-    let cancelError;
-    try {
-      const tx = await this.protocolContract.cancelDORequest(doReq);
-      this.dispatchECEvent(`${tx.hash} is pending...`);
-      const receipt = await waitForReceipt(this.protocolContract.getProvider(), tx.hash);
-      if (receipt.status === 1) {
-        this.dispatchECEvent(`Request ${doReq} cancelled; its escrow is returned`);
-        const err = new Error(`No node took request ${doReq} within ${waitSeconds} s; the request was cancelled and its escrow returned`);
-        err.code = ECError.NO_NODE;
-        throw err;
-      }
-      cancelError = new Error(`cancel transaction ${tx.hash} failed`);
-    } catch (e) {
-      if (e.code === ECError.NO_NODE) throw e;
-      cancelError = e;
-    }
-    const orderId = await this.orderForRequest(doReq, from);
-    if (orderId >= 0) {
-      this.dispatchECEvent(`Request ${doReq} was booked meanwhile (order ${orderId}); continuing with it`);
-      return orderId;
-    }
-    throw new Error(`No node took request ${doReq} within ${waitSeconds} s and it could not be cancelled: ${cancelError.shortMessage || cancelError.message}`);
-  }
-
-  // The order placed on a DO request, or -1, scanning the orders from `from`,
-  // the count read before the request was created.
-  async orderForRequest(doReq, from = 0) {
-    const protocolContract = this.protocolContract.getContract();
-    const count = Number(await protocolContract._getOrdersCount());
-    for (let i = count - 1; i >= Math.max(0, from); i--) {
-      const order = await protocolContract._getOrder(i);
-      if (parseInt(order.doRequest) === doReq) return i;
-    }
-    return -1;
   }
 
   // eslint-disable-next-line class-methods-use-this
@@ -1774,13 +2005,38 @@ class EthernityCloudRunner extends EventTarget {
     ].join('|');
   }
 
-  // The CID and digest (SHA-256 of the stored bytes) of an artefact sealed to
-  // the trustedzone's suite-2 key as an envelope of `kind` (a payload or an
-  // input bound to the request's account, chain, PoX and challenge; a session
-  // input naming `orderId`), through the storage of `record`'s request. An
-  // artefact the intake does not take (ipfs.INTAKE_MAX_BYTES) is held in the
-  // runner's held cache under heldKey, reported as a warning event and thrown
-  // as ipfs.StorageLimitError before any transaction names it; once an IPFS
+  // The CID of the request's payload (kind 0x02) or input (0x03), sealed to
+  // the trustedzone's suite-2 key bound to the request's account, chain, PoX
+  // and challenge, through the storage of `record`'s request; nothing of it
+  // is held in the held cache. A sealed file above the bound of a file the
+  // terms read (checkTerms) is refused before it is stored,
+  // requestTerms.LARGE_FILE its text, unless options.allowLargeFiles, where
+  // that text is told.
+  async sealRequestFile(record, plaintext, kind) {
+    const envelope = await sealEnvelope({
+      kind,
+      publicKey: record.trustedZone.keySet.publicKey,
+      keyVersion: record.trustedZone.keySet.keyVersion,
+      chainId: record.chainId,
+      pox: record.pox,
+      plaintext: utf8Bytes(String(plaintext)),
+      account: record.account,
+      challengeDigest: record.challenge.digest
+    });
+    const { terms } = record;
+    if (envelope.length > terms.fileMaxBytes) {
+      if (!terms.settings.allowLargeFiles) throw new TermsRefused(LARGE_FILE, `a sealed file of ${envelope.length} bytes, above ${terms.fileMaxBytes}`);
+      this.dispatchECEvent(LARGE_FILE, ECLog.WARNING);
+    }
+    return record.storage.uploadToIPFS(envelope);
+  }
+
+  // The CID and digest (SHA-256 of the stored bytes) of a session input
+  // sealed to the trustedzone's suite-2 key as an envelope of `kind` naming
+  // `orderId`, through the storage of `record`'s request. An artefact the
+  // intake does not take (ipfs.INTAKE_MAX_BYTES) is held in the runner's held
+  // cache under heldKey, reported as a warning event and thrown as
+  // ipfs.StorageLimitError before any transaction names it; once an IPFS
   // endpoint of the application's own has uploaded it (initializeStorage, or
   // here when one is set), the same plaintext for the same request resolves to
   // the held envelope's CID without a new seal, which new randomness would
@@ -1824,7 +2080,7 @@ class EthernityCloudRunner extends EventTarget {
   // runner holds in its local cache are uploaded through it at once; resolves
   // to their outcome, { uploaded: [cid], failed: { cid: reason } }.
   async initializeStorage(ipfsAddress, protocol, port, token) {
-    const storage = new ipfsClient.Storage();
+    const storage = new ipfsClient.Storage(this.clock);
     storage.initialize(ipfsAddress, protocol, port, token);
     this.storage = storage;
     const outcome = await storage.uploadHeld();
@@ -1835,42 +2091,19 @@ class EthernityCloudRunner extends EventTarget {
     return outcome;
   }
 
-  // Upload through the bootnode's payload intake and read through its public
-  // API: artefact CIDs are computed locally and the bytes are delivered once
-  // the DO request is on chain. Routed by the network descriptor's
-  // agentNetwork, which only the networks the intake serves carry.
+  // Read through the public API of the payload intake at `baseUrl` and queue
+  // a session handle's uploads for its delivery under the network's name in
+  // the intake's route (the entry's agentNetwork). No intake serves a network
+  // of this release: a run, a session and attachSession with a securelock
+  // are refused with it before anything is sent (NO_STORAGE).
   initializePublicIntake(baseUrl = ipfsClient.PUBLIC_INTAKE) {
     const network = this.networkConfig && this.networkConfig.agentNetwork;
     if (!network) {
       throw new Error('initializePublicIntake: this network has no payload intake route');
     }
-    const storage = new ipfsClient.Storage();
+    const storage = new ipfsClient.Storage(this.clock);
     storage.initializeIntake(network, baseUrl);
     this.storage = storage;
-  }
-
-  // The storage a run uses when the application configured none before run():
-  // the bootnode's payload intake, routed by the network descriptor's agent
-  // network name, which only the networks the intake serves carry (enums.js
-  // ECNetworkConfig). On every other network the run is refused here, before
-  // any transaction, until the storage is configured: the application's own
-  // Kubo RPC API, or the public API with its writer token (its add is closed
-  // without one). An initializeStorage() or initializePublicIntake() call
-  // before run() takes precedence. Called once the network context is
-  // resolved, which the intake's network name needs.
-  initializeDefaultStorage() {
-    if (this.storage) return;
-    const cfg = this.networkConfig;
-    if (!(cfg && cfg.agentNetwork)) {
-      const network = cfg ? cfg.name : 'This network';
-      throw new Error(
-        `${network} has no payload intake route: configure the storage before submitting a task, with ` +
-          "initializeStorage('http://127.0.0.1:5001') for your own Kubo RPC API, or " +
-          `initializeStorage('${ipfsClient.PUBLIC_INTAKE}', undefined, undefined, token) for the public API ` +
-          'with your writer token.'
-      );
-    }
-    this.initializePublicIntake();
   }
 
   // use this in order to reset the instance and have a new runner
@@ -1905,9 +2138,8 @@ class EthernityCloudRunner extends EventTarget {
   // 'TESTNET_UNSAFE')) against an -unsafe trustedzone, and only there.
   async run(resources, secureLockEnclave, code, nodeAddress = '', trustedZoneEnclave = null, options = {}) {
     // options.inputData: the task's input dataset, a string the payload reads
-    // as ___etny_data_set___ (ecld.input). options.v2: the V2 terms of the
-    // request (v2TermsOf); the request is then posted through the PoX 2.0's
-    // addDORequestV2 and the token allowance raised to its exact escrow.
+    // as ___etny_data_set___ (ecld.input). options.v2 and the switches: the
+    // settings of the request (requestTerms.settingsOf).
     const inputData = options.inputData == null ? null : options.inputData;
     if (inputData !== null && typeof inputData !== 'string') {
       throw new TypeError('options.inputData must be a string');
@@ -1946,8 +2178,7 @@ class EthernityCloudRunner extends EventTarget {
    * enclaves stay alive for the order duration and take inputs and give
    * outputs as rows of the order's session. Resolves
    * once the order is PROCESSING; use the returned EthernityCloudSession to
-   * sendInput / pollOutputs / close. options.v2 posts the request with V2
-   * terms (v2TermsOf) as run() does.
+   * sendInput / pollOutputs / close. The settings are run()'s.
    */
   async runSession(resources, secureLockEnclave, code, nodeAddress = '', trustedZoneEnclave = null, options = {}) {
     if (this.localMode) throw new Error('Sessions are not available in LOCAL mode');
@@ -1957,24 +2188,16 @@ class EthernityCloudRunner extends EventTarget {
     await previous.catch(() => {});
     this._runInFlight = true;
     try {
-      const record = await this._submission(resources, secureLockEnclave, nodeAddress, trustedZoneEnclave, options, true);
-      await this.verifyProtocol(record);
-      await this.readImages(record);
-      await this.checkTerms(record);
-      record.clientChallenge = generateClientChallenge();
-      const imageMetadata = await this.getV3ImageMetadata(record);
-      const codeMetadata = await this.getV3CodeMetadata(record, code);
-      const inputMetadata = await this.getV3InputMedata(record);
-      await this.createDORequest(record, imageMetadata, codeMetadata, inputMetadata);
-      await this.findOrder(record);
-      if (!record.requestedNode) {
-        await this.approveOrder(record);
-      }
+      const record = await this._submission(resources, secureLockEnclave, code, nodeAddress, trustedZoneEnclave, options, true);
+      await this.beforeRequest(record);
+      await this.createRequest(record, code);
+      await this.untilApproved(record);
       this.dispatchECEvent(`Session order ${record.orderId} is processing`);
       return await EthernityCloudSession.create(this, record);
     } catch (error) {
       this.handleError(error);
     } finally {
+      this.releaseRequests();
       this._runInFlight = false;
       release();
     }
@@ -1985,11 +2208,15 @@ class EthernityCloudRunner extends EventTarget {
    * the request's challenge and result key come from the result key store,
    * found by the challenge CID of the order's image string (field 4). Pass
    * secureLockEnclave to also read the images' key sets so sendInput works
-   * from this fresh process; without it the handle is receive/close-only.
+   * from this fresh process, through the IPFS API of the caller's own
+   * (NO_STORAGE without one); without it the handle is receive/close-only,
+   * and reads through the payload intake's public API where no storage is
+   * set (initializePublicIntake).
    */
   async attachSession(orderId, secureLockEnclave = null) {
+    if (secureLockEnclave && !(this.storage && this.storage.api)) throw new Error(NO_STORAGE);
     await this.resolveNetworkContext();
-    this.initializeDefaultStorage();
+    if (!this.storage) this.initializePublicIntake();
     const contract = this.pox.getContract();
     const order = await contract._getOrder(orderId);
     const wallet = await this.pox.getSigner().getAddress();
@@ -2050,20 +2277,25 @@ class EthernityCloudRunner extends EventTarget {
   }
 
   // What a run and a session's submission check before their request, and
-  // the record their request starts from: the settings (refused before
-  // anything is read), the network, the storage, the trustedzone, the node
-  // asked for and the wallet's connection.
-  async _submission(resources, secureLockEnclave, nodeAddress, trustedZoneEnclave, options, session) {
+  // the record their request starts from: the settings, the code, the input
+  // and the storage (refused before anything is read: refuseRequest), the
+  // network, the trustedzone, the node asked for, the wait for a node and
+  // the wallet's connection.
+  async _submission(resources, secureLockEnclave, code, nodeAddress, trustedZoneEnclave, options, session) {
     const settings = settingsOf(resources, options, session);
+    const inputData = session || options.inputData == null ? null : options.inputData;
+    this.refuseRequest(code, inputData);
     // Disambiguate the shared word of the IoTeX and the LitVM testnets from
     // the live provider before any contract call depends on the PoX address.
     await this.resolveNetworkContext();
     this.pox.requireDeployment();
-    this.initializeDefaultStorage();
     const trustedZone = this.selectTrustedZone(trustedZoneEnclave);
     this.secureLockEnclave = secureLockEnclave;
     await this.connect();
-    return this.newRecord({ resources, settings, secureLock: secureLockEnclave, trustedZone, node: normalizeNodeAddress(nodeAddress), inputData: options.inputData || null, session });
+    return this.newRecord({
+      resources, settings, secureLock: secureLockEnclave, trustedZone, node: normalizeNodeAddress(nodeAddress), inputData, session,
+      orderWaitSeconds: Number.isFinite(options.orderWaitSeconds) ? options.orderWaitSeconds : DEFAULT_ORDER_WAIT_SECONDS
+    });
   }
 
   async _runExclusive(resources, secureLockEnclave, code, nodeAddress, trustedZoneEnclave, options) {
@@ -2072,14 +2304,15 @@ class EthernityCloudRunner extends EventTarget {
       // maxRetries times; failures caused by the submitted code never retry.
       this.maxTaskRetries = Number.isInteger(options.maxRetries) ? options.maxRetries : 2;
       this.taskRetryDelayMs = Number.isInteger(options.retryDelayMs) ? options.retryDelayMs : 30000;
-      this.orderWaitSeconds = Number.isFinite(options.orderWaitSeconds) ? options.orderWaitSeconds : DEFAULT_ORDER_WAIT_SECONDS;
-      const record = await this._submission(resources, secureLockEnclave, nodeAddress, trustedZoneEnclave, options, false);
+      const record = await this._submission(resources, secureLockEnclave, code, nodeAddress, trustedZoneEnclave, options, false);
       await this.processTask(code, {
         resources, settings: record.settings, secureLock: secureLockEnclave, trustedZone: record.trustedZone.name,
-        node: record.requestedNode, inputData: record.inputData, session: false
+        node: record.requestedNode, inputData: record.inputData, session: false, orderWaitSeconds: record.orderWaitSeconds
       });
     } catch (error) {
       this.handleError(error);
+    } finally {
+      this.releaseRequests();
     }
   }
 

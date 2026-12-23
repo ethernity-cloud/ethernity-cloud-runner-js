@@ -11,6 +11,7 @@ import * as ipfsClient from '../ipfs.js';
 import { hexToBytes } from '../suite2Crypto.js';
 import { readSuitePrefix } from '../suitePrefix.js';
 import { specOrSkip } from './helpers/litvmSpec.js';
+import { API, Kubo } from './helpers/kubo.js';
 
 const localApi = (taskCode, taskCodeName, result) => {
   const bodies = [];
@@ -88,12 +89,14 @@ test('an order result with a non-zero task code is an error that keeps the repor
 test('an input dataset is stored sealed as an input of suite 2 and named with its sha256', async (t) => {
   const ks = specOrSkip(t, 'key-set.json');
   if (!ks) return;
+  const kubo = new Kubo().install(t);
   const storage = new ipfsClient.Storage();
-  storage.initializeIntake('bloxberg_testnet');
+  storage.initialize(API);
   const runner = new EthernityCloudRunner('LOCAL');
   const record = {
     ...runner.newRecord({ inputData: 'the dataset' }),
     storage,
+    terms: { fileMaxBytes: 104857600, settings: { allowLargeFiles: false } },
     chainId: 31337n,
     pox: '0x5fc8d32690cc91d4c39d9d3abcbd16989f875707',
     account: '0xF79648481c486406F0872401bDCfdA2d6152a6E1',
@@ -104,6 +107,7 @@ test('an input dataset is stored sealed as an input of suite 2 and named with it
   assert.equal(metadata, `v4:${record.inputCid}:${sha256('the dataset')}`);
   assert.deepEqual(readSuitePrefix(metadata), { suite: 2, session: false });
   assert.match(record.inputCid, /^bafkrei[a-z2-7]{52}$/);
+  assert.deepEqual([...kubo.files().keys()], [record.inputCid]);
 });
 
 test('no input, or a session, is the empty input metadata of suite 2', async () => {
