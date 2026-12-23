@@ -129,16 +129,6 @@ test('PolygonProtocolContract.addDORequestV2 sends the resources, one instance, 
   }
 });
 
-test('selectRequestTerms keeps the V2 terms on a PoX apart from the token and refuses them where the PoX is the token proxy', async () => {
-  const testnet = await runnerOn(TOKEN, 8995);
-  testnet.selectRequestTerms(TERMS);
-  assert.deepEqual(testnet.v2Terms, v2TermsOf(TERMS));
-  testnet.selectRequestTerms(undefined);
-  assert.equal(testnet.v2Terms, null);
-  const mainnet = await runnerOn(MAINNET, 8995);
-  assert.throws(() => mainnet.selectRequestTerms(TERMS), /takes no V2 request/);
-  assert.equal(mainnet.v2Terms, null);
-});
 
 test('with V2 terms the balance is checked in wei against the escrow and the allowance raised to the exact escrow; without them against the legacy escrow', async () => {
   const runner = await runnerOn(TOKEN, 8995);

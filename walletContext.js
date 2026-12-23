@@ -1,23 +1,4 @@
 import { ethers } from 'ethers';
-import { ECAddress } from './enums.js';
-
-// Default RPC endpoints, keyed by the network's protocol-contract address. Used
-// only for the raw-privateKey convenience path, where we must bind the wallet
-// to the correct chain instead of inheriting whatever chain window.ethereum /
-// an embedded wallet (Web3Auth, etc.) happens to be on.
-const DEFAULT_RPC_BY_ADDRESS = {
-  [ECAddress.BLOXBERG.TESTNET_ADDRESS]: 'https://bloxberg.ethernity.cloud',
-  [ECAddress.BLOXBERG.MAINNET_ADDRESS]: 'https://bloxberg.ethernity.cloud',
-  [ECAddress.POLYGON.MAINNET_ADDRESS]: 'https://polygon-bor-rpc.publicnode.com',
-  [ECAddress.POLYGON.TESTNET_ADDRESS]: 'https://polygon-amoy-bor-rpc.publicnode.com',
-  [ECAddress.SEPOLIA.TESTNET_ADDRESS]: 'https://ethereum-sepolia-rpc.publicnode.com'
-  // NOTE: the IoTeX and LitVM testnets share one ECLD token address, so they
-  // cannot be keyed here by networkAddress. For the raw-privateKey path on those
-  // two, pass an explicit { rpcUrl } (or { provider }) in walletOptions:
-  //   IoTeX   : https://babel-api.testnet.iotex.io
-  //   LitVM   : https://rpc.testnet.liteforge.zeeve.net/ (the LiteForge
-  //             testnet is hosted by Zeeve since 2026-11-12)
-};
 
 /**
  * The signer of a wallet provider (window.ethereum, or a provider passed in)
@@ -95,17 +76,23 @@ export function contractRunners(walletContext) {
  *   provider              - a pre-built ethers Provider.
  *   rpcUrl                - override RPC for the privateKey path.
  *
- * When NO opts are given, the context is window.ethereum's (MetaMask).
+ * `networkRpc` is the RPC of the runner's network (enums.ECNetworkTable),
+ * undefined where the network is not resolved yet (the shared word of the
+ * IoTeX and LitVM testnets without a chain id): the privateKey path then
+ * needs opts.rpcUrl or opts.provider. When NO opts are given, the context is
+ * window.ethereum's (MetaMask).
  *
  * Returns { provider, signer, usesWindowEthereum }.
  */
-export function resolveWalletContext(networkAddress, opts = {}) {
+export function resolveWalletContext(networkRpc, opts = {}) {
   const { privateKey, signer, provider, rpcUrl } = opts;
 
   // 1) raw private key -> ethers.Wallet bound to the correct chain
   if (privateKey) {
-    const rpc =
-      rpcUrl || DEFAULT_RPC_BY_ADDRESS[networkAddress] || DEFAULT_RPC_BY_ADDRESS[ECAddress.BLOXBERG.TESTNET_ADDRESS];
+    const rpc = rpcUrl || networkRpc;
+    if (!provider && !rpc) {
+      throw new Error('This network word names two testnets: pass the chain id to EthernityCloudRunner, or { rpcUrl } or { provider } in its wallet options.');
+    }
     // polling: contract events are read with eth_getLogs, which any backend
     // behind a load-balanced RPC answers, rather than through an eth_newFilter
     // id that only the backend which created it knows.

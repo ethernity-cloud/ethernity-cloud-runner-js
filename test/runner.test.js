@@ -1,44 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import EthernityCloudRunner from '../runner.js';
-import { ECAddress, ECNetworkConfig, ECEcldTestnetConfig, ECLD_SHARED_TESTNET_TOKEN, ECError, resolveNetworkConfig } from '../enums.js';
+import { ECAddress, ECError } from '../enums.js';
 import { isInitialized } from '../ipfs.js';
-import { resolveWalletContext } from '../walletContext.js';
-import { ethers } from 'ethers';
 
 // A provider that answers the chain id and nothing else: the runner reads it
 // to resolve the network and makes no other call before the storage is chosen.
 const providerOn = (chainId) => ({ getNetwork: async () => ({ chainId: BigInt(chainId) }) });
-
-// An assert.throws validator matching the error's message, which the
-// RegExp form of assert.throws does not: that one matches String(error),
-// which begins with the error's name.
-const messageMatching = (pattern) => (e) => {
-  assert.match(e.message, pattern);
-  return true;
-};
-
-test('the Bloxberg testnet, Polygon Amoy, LitVM LiteForge and Ethereum Sepolia are the networks routed to the intake in this release', () => {
-  const routed = Object.values(ECNetworkConfig).filter((cfg) => cfg.agentNetwork).map((cfg) => cfg.agentNetwork);
-  assert.deepEqual(routed, ['bloxberg_testnet', 'polygon_amoy']);
-  const ecld = Object.entries(ECEcldTestnetConfig).filter(([, cfg]) => cfg.agentNetwork).map(([chainId, cfg]) => [chainId, cfg.agentNetwork]);
-  assert.deepEqual(ecld, [['4441', 'litvm_liteforge'], ['11155111', 'ethereum_sepolia']]);
-});
-
-test("Sepolia's own token names its descriptor without a chainId; the shared token still needs one", () => {
-  assert.equal(resolveNetworkConfig(ECAddress.SEPOLIA.TESTNET_ADDRESS), ECEcldTestnetConfig[11155111]);
-  assert.equal(resolveNetworkConfig(ECAddress.SEPOLIA.TESTNET_ADDRESS, 11155111), ECEcldTestnetConfig[11155111]);
-  assert.notEqual(ECAddress.SEPOLIA.TESTNET_ADDRESS, ECLD_SHARED_TESTNET_TOKEN);
-  assert.equal(resolveNetworkConfig(ECLD_SHARED_TESTNET_TOKEN).protocolAddress, undefined);
-  assert.equal(resolveNetworkConfig(ECLD_SHARED_TESTNET_TOKEN, 4441), ECEcldTestnetConfig[4441]);
-});
 
 // The tests run in this order: the storage module is unconfigured until the
 // one that configures the intake.
 test('a network without an intake route refuses to run with no storage configured', async () => {
   const runner = new EthernityCloudRunner(ECAddress.IOTEX.TESTNET_ADDRESS, { provider: providerOn(4690) }, 4690);
   await runner.resolveNetworkContext();
-  assert.equal(runner.networkConfig.agentNetwork, undefined);
+  assert.equal(runner.networkConfig.agentNetwork, null);
   assert.equal(isInitialized(), false);
   assert.throws(
     () => runner.initializeDefaultStorage(),
@@ -49,31 +24,6 @@ test('a network without an intake route refuses to run with no storage configure
       return true;
     }
   );
-  assert.equal(isInitialized(), false);
-});
-
-test('Polygon Amoy is routed to the intake under the agent name polygon_amoy', async () => {
-  const runner = new EthernityCloudRunner(ECAddress.POLYGON.TESTNET_ADDRESS, { provider: providerOn(80002) });
-  await runner.resolveNetworkContext();
-  assert.equal(runner.networkConfig.networkName, 'amoy');
-  assert.equal(runner.networkConfig.agentNetwork, 'polygon_amoy');
-  assert.equal(isInitialized(), false);
-});
-
-test('Bloxberg mainnet and Polygon mainnet have no intake route either', async () => {
-  for (const [address, chainId, label] of [
-    [ECAddress.BLOXBERG.MAINNET_ADDRESS, 8995, 'BLOXBERG MAINNET'],
-    [ECAddress.POLYGON.MAINNET_ADDRESS, 137, 'POLYGON MAINNET']
-  ]) {
-    const runner = new EthernityCloudRunner(address, { provider: providerOn(chainId) });
-    await runner.resolveNetworkContext();
-    assert.equal(runner.networkConfig.isMainnet, true);
-    assert.equal(runner.networkConfig.agentNetwork, undefined);
-    assert.throws(
-      () => runner.initializeDefaultStorage(),
-      messageMatching(new RegExp(`^${label} has no payload intake route`))
-    );
-  }
   assert.equal(isInitialized(), false);
 });
 
@@ -94,20 +44,6 @@ test('a storage configured before run() takes precedence on every network', asyn
   const runner = new EthernityCloudRunner(ECAddress.IOTEX.TESTNET_ADDRESS, { provider: providerOn(4690) }, 4690);
   await runner.resolveNetworkContext();
   assert.doesNotThrow(() => runner.initializeDefaultStorage());
-});
-
-test("Sepolia's own token selects its RPC on the raw-key path; the shared token falls back to the Bloxberg testnet's", () => {
-  const key = ethers.Wallet.createRandom().privateKey;
-  const sepolia = resolveWalletContext(ECAddress.SEPOLIA.TESTNET_ADDRESS, { privateKey: key });
-  assert.equal(sepolia.provider._getConnection().url, 'https://ethereum-sepolia-rpc.publicnode.com');
-  sepolia.provider.destroy();
-  const shared = resolveWalletContext(ECLD_SHARED_TESTNET_TOKEN, { privateKey: key });
-  assert.equal(shared.provider._getConnection().url, 'https://bloxberg.ethernity.cloud');
-  shared.provider.destroy();
-  // The LiteForge testnet is hosted by Zeeve since 2026-11-12.
-  const litvm = resolveWalletContext(ECLD_SHARED_TESTNET_TOKEN, { privateKey: key, rpcUrl: 'https://rpc.testnet.liteforge.zeeve.net/' });
-  assert.equal(litvm.provider._getConnection().url, 'https://rpc.testnet.liteforge.zeeve.net/');
-  litvm.provider.destroy();
 });
 
 // cancelUnclaimedRequest, on a stand-in for the runner: the protocol contract

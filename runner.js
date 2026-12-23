@@ -27,15 +27,11 @@ export { KeySetRefusedError } from './keySet.js';
 import { inputString, payloadString, readSuitePrefix } from './suitePrefix.js';
 import { proofKey, v6tCheck } from './proofTags.js';
 import { contractRunners, resolveWalletContext } from './walletContext.js';
-import poxSessionAbi from './contract/abi/poxSessionAbi.js';
-import EtnyContract from './contract/operation/etnyContract.js';
 import EcldContract from './contract/operation/ecldContract.js';
 import ImageRegistryContract from './contract/operation/imageRegistryContract.js';
 import ESRContract from './contract/operation/esrContract.js';
 import { StateCache, parseResultEnvelope } from './stateCache.js';
 import { EthernityCloudSession } from './session.js';
-import contractBloxberg from './contract/abi/etnyAbi.js';
-import protocolContractPolygon from './contract/abi/polygonProtocolAbi.js';
 import {
   ECEvent,
   ECStatus,
@@ -44,16 +40,17 @@ import {
   ZERO_CHECKSUM,
   ECAddress,
   ECError,
-  ECRunner,
+  ECNetworkTable,
   UNSAFE_NETWORK_SUFFIX,
   UNSAFE_TRUSTEDZONE_SUFFIX,
-  hasSeparateProtocol,
-  resolveNetworkConfig,
+  networkEntry,
+  resolveNetworkWord,
   taskStatusName,
   isOperatorFaultCode
 } from './enums.js';
+import PoxContract, { deploymentOf } from './contract/operation/poxContract.js';
+import { OLDER_CALLS_ABI } from './contract/abi/olderCallsAbi.js';
 import PolygonProtocolContract from './contract/operation/polygonProtocolContract.js';
-import BloxbergProtocolContract from './contract/operation/bloxbergProtocolContract.js';
 import { requestEscrow } from './contract/operation/requestTerms.js';
 import { REGISTRY_KEY_SET_ABI, readKeySets, resolveKeyStore } from './keySet.js';
 
@@ -218,18 +215,29 @@ class EthernityCloudRunner extends EventTarget {
       this.resetState();
       return;
     }
-    // Optional disambiguator for the ECLD-family testnets (IoTeX / Sepolia /
-    // LitVM) that share a token address. When omitted, it is resolved from the
-    // wallet provider's chainId in resolveNetworkContext() before the run.
+    // The network the word names (enums.resolveNetworkWord): the chain id
+    // tells the IoTeX and the LitVM testnets apart, which share one word;
+    // without it the chain is read from the wallet's provider before the run
+    // (resolveNetworkContext). A 1.x word throws, naming the package that
+    // serves it.
     this.chainId = chainId;
+    const word = resolveNetworkWord(networkAddress, chainId);
+    if (word === null) {
+      throw new Error('Invalid network address');
+    }
+    this.entry = word.entry || null;
+    // walletOptions.contracts: { pox, token } of a deployment the table does
+    // not hold (PoxContract.deploymentOf), refused here in any other form.
+    this.contracts = walletOptions && walletOptions.contracts;
+    if (this.entry) deploymentOf(this.entry, this.contracts);
     // Resolve the wallet once (raw privateKey / injected signer / provider, or
     // MetaMask via window.ethereum when no options are given) and share it with
     // every contract so they all talk to the same chain and wallet. We do NOT
     // retain the raw walletOptions on the instance so the private key isn't
     // exposed as an extra, easily-serialisable field on the runner.
-    this.walletContext = resolveWalletContext(networkAddress, walletOptions || {});
-    this.initializeContracts();
+    this.walletContext = resolveWalletContext(this.entry ? this.entry.rpcUrl : undefined, walletOptions || {});
     this.resetState();
+    this.initializeContracts();
   }
 
   // LOCAL mode task flow: same events as a real run, executed by the local
@@ -276,89 +284,42 @@ class EthernityCloudRunner extends EventTarget {
     }
   }
 
+  // The contracts of the runner's network: its PoX 2.0 deployment, the given
+  // contracts else the table entry's (PoxContract.deploymentOf), on the
+  // wallet context. Nothing is built while the network is not resolved (the
+  // shared word without a chain id).
   initializeContracts() {
+    if (!this.entry) return;
     const wc = this.walletContext;
-    const cfg = resolveNetworkConfig(this.networkAddress, this.chainId);
-    if (!cfg) {
-      throw new Error('Invalid network address');
-    }
-    this.networkConfig = cfg;
-    // The token the task is paid with: ETNY on the bloxberg family, ECLD on
-    // Polygon mainnet/Amoy and the IoTeX / Sepolia / LitVM testnets, named in
-    // its messages by the descriptor's tokenName.
-    this.tokenContract = cfg.family === 'bloxberg'
-      ? new EtnyContract(this.networkAddress, wc, cfg.tokenName)
-      : new EcldContract(this.networkAddress, wc, cfg.tokenName);
-    // For the shared-token testnets the PoX address isn't known until a
-    // chainId is read (resolveNetworkContext); build the protocol contract
-    // now only when we already have the address.
-    if (cfg.protocolAddress) {
-      this.initializeProtocolContract(cfg);
-    }
-  }
-
-  // The PoX contract of the descriptor and the ABI its result transaction is
-  // decoded with. A PoX apart from the token (hasSeparateProtocol: the ecld
-  // family, the bloxberg testnet) is an EthernityImplementationV2 at the
-  // protocol address, read with the V2 ABI; where the protocol address is the
-  // token address (bloxberg mainnet) the PoX is the token's own proxy, read
-  // with the legacy ABI.
-  initializeProtocolContract(cfg) {
-    const wc = this.walletContext;
-    if (hasSeparateProtocol(cfg, this.networkAddress)) {
-      this.protocolContract = new PolygonProtocolContract(cfg.protocolAddress, wc);
-      this.protocolAbi = protocolContractPolygon.abi;
-    } else {
-      this.protocolContract = new BloxbergProtocolContract(this.networkAddress, wc);
-      this.protocolAbi = contractBloxberg.abi;
-    }
+    const deployment = deploymentOf(this.entry, this.contracts);
+    this.networkConfig = this.entry;
+    this.pox = new PoxContract(this.entry, wc, deployment);
+    this.tokenContract = deployment ? new EcldContract(deployment.token, wc, this.entry.tokenName) : null;
+    this.protocolContract = deployment ? new PolygonProtocolContract(deployment.pox, wc) : null;
   }
 
   /**
-   * Finalise the network descriptor once a provider is available. The ECLD
-   * testnets IoTeX / Sepolia / LitVM share a token address, so when no chainId
-   * hint was passed to the constructor we read it from the provider and rebuild
-   * the protocol contract against the correct PoX address. No-op for networks
-   * that were already unambiguously resolved by token address.
+   * The network of a runner whose word names two testnets (the IoTeX and
+   * the LitVM testnets share one) and whose constructor was given no chain
+   * id: the chain the wallet's provider names, read once, before the run.
+   * Nothing for a runner whose network is resolved.
    */
   async resolveNetworkContext() {
-    const provisional = this.networkConfig && this.networkConfig.provisional;
+    if (this.entry) return;
     const provider = this.walletContext && this.walletContext.provider;
     if (!provider || !provider.getNetwork) {
-      // Nothing to read the chainId from. If the config is already complete
-      // (bloxberg / polygon / an explicit chainId), we're fine; otherwise the
-      // shared-token testnet cannot be resolved.
-      if (provisional) {
-        throw new Error(
-          'This network shares a token address with other ECLD testnets. Pass the chainId to the EthernityCloudRunner constructor, or supply a { provider } / { rpcUrl } so it can be detected.'
-        );
-      }
-      return;
+      throw new Error(
+        'This network word names two testnets. Pass the chainId to the EthernityCloudRunner constructor, or supply a { provider } / { rpcUrl } so it can be detected.'
+      );
     }
-    let chainId;
-    try {
-      const net = await provider.getNetwork();
-      chainId = net && Number(net.chainId);
-    } catch (e) {
-      if (provisional) throw e;
-      return; // fall back to whatever initializeContracts() resolved
-    }
-    if (!chainId) {
-      if (provisional) throw new Error('Unable to detect chainId to resolve the ECLD testnet.');
-      return;
-    }
-    const cfg = resolveNetworkConfig(this.networkAddress, chainId);
-    if (!cfg || cfg.provisional) {
-      if (provisional) throw new Error(`Unsupported chainId ${chainId} for this token address.`);
-      return;
-    }
+    const net = await provider.getNetwork();
+    const chainId = net && Number(net.chainId);
+    const word = chainId ? resolveNetworkWord(this.networkAddress, chainId) : null;
+    if (!word || !word.entry) throw new Error(`Unsupported chainId ${chainId} for this network word.`);
+    deploymentOf(word.entry, this.contracts);
     this.chainId = chainId;
-    // Build/rebuild the protocol contract when we just learned the PoX address
-    // (shared-token testnet) or it changed from what the constructor resolved.
-    if (!this.protocolContract || cfg.protocolAddress !== this.networkConfig.protocolAddress) {
-      this.initializeProtocolContract(cfg);
-    }
-    this.networkConfig = cfg;
+    this.entry = word.entry;
+    this.initializeContracts();
   }
 
   resetState() {
@@ -383,7 +344,6 @@ class EthernityCloudRunner extends EventTarget {
     this.orderDeadline = undefined;
     this.resultDeadline = undefined;
     this.secureLockEnclave = null;
-    this.trustedZoneImage = null;
     this.runTrustedZoneImage = null;
     this.resources = null;
     this.enclaveImageIPFSHash = '';
@@ -399,7 +359,6 @@ class EthernityCloudRunner extends EventTarget {
     this.result = null;
     this.logLevel = ECLog.INFO;
     this.running = false;
-    this.network = "Bloxberg_Testnet";
     this.v2Terms = null;
   }
 
@@ -448,15 +407,9 @@ class EthernityCloudRunner extends EventTarget {
   }
 
   // The request terms of this run: the V2 terms of options.v2 (v2TermsOf),
-  // or null for a legacy request. V2 terms need a PoX apart from the token
-  // (hasSeparateProtocol), the EthernityImplementationV2 whose ABI carries
-  // addDORequestV2; called once the network context is resolved.
+  // or null for a legacy request.
   selectRequestTerms(v2) {
-    const terms = v2TermsOf(v2);
-    if (terms && !hasSeparateProtocol(this.networkConfig, this.networkAddress)) {
-      throw new Error("options.v2: this network's PoX is the token's own proxy and takes no V2 request");
-    }
-    this.v2Terms = terms;
+    this.v2Terms = v2TermsOf(v2);
   }
 
   // The out-of-service message of this run's protocol contract, or null. A
@@ -570,7 +523,7 @@ class EthernityCloudRunner extends EventTarget {
     const registry = new ethers.Contract(await this.imageRegistryContract.getContract().getAddress(), REGISTRY_KEY_SET_ABI, provider);
     this.enclaveKeySet = await readKeySets({
       registry,
-      keyStore: () => resolveKeyStore(this.networkConfig.protocolAddress, provider),
+      keyStore: () => resolveKeyStore(this.pox.requireDeployment().pox, provider),
       securelockHash: this.enclaveImageIPFSHash,
       trustedzoneHash: this.trustedZoneImageIPFSHash,
       unsafe: this.isUnsafe()
@@ -586,12 +539,9 @@ class EthernityCloudRunner extends EventTarget {
   }
 
   async checkAllowance() {
-    // A PoX apart from the token (hasSeparateProtocol: the ecld family, the
-    // bloxberg testnet) pulls the DO request's escrow from the wallet with
+    // The PoX pulls the DO request's escrow from the wallet with
     // transferFrom, so the wallet's allowance for it on the token is raised
-    // to the escrow first when it is below it. Bloxberg mainnet's PoX is the
-    // token's own proxy and takes the escrow in the request itself.
-    if (!hasSeparateProtocol(this.networkConfig, this.networkAddress)) return;
+    // to the escrow first when it is below it.
     this.dispatchECEvent('Checking allowance on the current wallet...');
     // The escrow is the exact amount the PoX pulls: a V2 request's escrowWei
     // at addDORequestV2, a legacy request's taskPrice x validators x duration
@@ -661,10 +611,6 @@ class EthernityCloudRunner extends EventTarget {
     throw error;
   }
 
-  // ... (other methods remain the same)
-
-  isMainnet = () => !!(this.networkConfig && this.networkConfig.isMainnet);
-
   getLog = () => {
     return this.log;
   }
@@ -697,41 +643,32 @@ class EthernityCloudRunner extends EventTarget {
     this.dispatchEvent(customEvent);
   };
 
-  // Whether setNetwork() chose an -unsafe network.
-  isUnsafe = () => !!this.networkType && this.networkType.endsWith(UNSAFE_NETWORK_SUFFIX);
+  // Whether the runner's network is an -unsafe network (setNetwork()).
+  isUnsafe = () => !!this.entry && this.entry.type.endsWith(UNSAFE_NETWORK_SUFFIX);
 
-  // The trustedzone a run uses: the run's own trustedZoneEnclave, else the one
-  // setNetwork() chose, else the pynithy variant of the resolved network, else
-  // the legacy Bloxberg testnet name. An -unsafe trustedzone runs without a
-  // CAS, and runs only on an -unsafe network, which runs no other.
+  // The trustedzone a run uses: the run's own trustedZoneEnclave, else the
+  // network's (the entry's pynithy trustedzone). An -unsafe trustedzone runs
+  // without a CAS, and runs only on an -unsafe network, which runs no other.
   selectTrustedZone(trustedZoneEnclave) {
     this.runTrustedZoneImage = trustedZoneEnclave || null;
     const name = this.resolveTrustedZoneImage();
     const unsafeZone = name.endsWith(UNSAFE_TRUSTEDZONE_SUFFIX);
     if (unsafeZone && !this.isUnsafe()) {
-      const key = this.networkConfig && this.networkConfig.networkKey;
-      const twin = !this.isMainnet() && key && ECRunner[key] &&
-        ECRunner[key][`PYNITHY_RUNNER_TESTNET${UNSAFE_NETWORK_SUFFIX}`];
+      const key = this.entry.networkKey;
+      const twin = ECNetworkTable[key] && ECNetworkTable[key][`${this.entry.type}${UNSAFE_NETWORK_SUFFIX}`];
       throw new Error(twin
-        ? `${name} runs without a CAS: run it on the -unsafe network, setNetwork('${key}', 'TESTNET${UNSAFE_NETWORK_SUFFIX}')`
+        ? `${name} runs without a CAS: run it on the -unsafe network, setNetwork('${key}', '${this.entry.type}${UNSAFE_NETWORK_SUFFIX}')`
         : `${name} runs without a CAS, and this network has no -unsafe network`);
     }
     if (!unsafeZone && this.isUnsafe()) {
       throw new Error(
-        `${this.network} runs only -unsafe trustedzones, and ${name} is provisioned by a CAS: ` +
-        `run it on setNetwork(<network>, '${this.networkType.slice(0, -UNSAFE_NETWORK_SUFFIX.length)}')`);
+        `${this.entry.name} runs only -unsafe trustedzones, and ${name} is provisioned by a CAS: ` +
+        `run it on setNetwork('${this.entry.networkKey}', '${this.entry.type.slice(0, -UNSAFE_NETWORK_SUFFIX.length)}')`);
     }
   }
 
   resolveTrustedZoneImage() {
-    if (this.runTrustedZoneImage) return this.runTrustedZoneImage;
-    if (this.trustedZoneImage) return this.trustedZoneImage;
-    const key = this.networkConfig && this.networkConfig.networkKey;
-    if (key && ECRunner[key]) {
-      const suffix = this.networkConfig.isMainnet ? 'PYNITHY_RUNNER' : 'PYNITHY_RUNNER_TESTNET';
-      if (ECRunner[key][suffix]) return ECRunner[key][suffix];
-    }
-    return 'etny-pynithy-testnet';
+    return this.runTrustedZoneImage || this.entry.trustedZone;
   }
 
   async getEnclaveDetails() {
@@ -984,11 +921,10 @@ class EthernityCloudRunner extends EventTarget {
     return { chainId: BigInt(chainId), pox, account };
   }
 
-  // The PoX's session functions and events (contract/abi/poxSessionAbi.js)
-  // at the protocol contract's address, with the wallet's signer.
+  // The PoX's session functions and events (contract/abi/poxAbi.js), with
+  // the wallet's signer.
   async sessionContract() {
-    const { provider, signer } = contractRunners(this.walletContext);
-    return new ethers.Contract(await this.protocolContract.getContract().getAddress(), poxSessionAbi, signer || provider);
+    return this.pox.getContract();
   }
 
   // The name of the result key of the run's request in the result key store.
@@ -1297,7 +1233,7 @@ class EthernityCloudRunner extends EventTarget {
 
   parseTransactionBytes(bytes) {
     try {
-      const result = parseTransactionBytes(this.protocolAbi, bytes);
+      const result = parseTransactionBytes(OLDER_CALLS_ABI, bytes);
       const arr = result.result.split(':');
       return {
         version: arr[0],
@@ -1900,9 +1836,7 @@ class EthernityCloudRunner extends EventTarget {
     if (ipfsClient.isInitialized()) return;
     const cfg = this.networkConfig;
     if (!(cfg && cfg.agentNetwork)) {
-      const network = cfg && cfg.networkKey
-        ? `${cfg.networkKey} ${cfg.isMainnet ? 'MAINNET' : 'TESTNET'}`
-        : 'This network';
+      const network = cfg ? cfg.name : 'This network';
       throw new Error(
         `${network} has no payload intake route: configure the storage before submitting a task, with ` +
           "initializeStorage('http://127.0.0.1:5001') for your own Kubo RPC API, or " +
@@ -1919,52 +1853,23 @@ class EthernityCloudRunner extends EventTarget {
   }
 
 
-  // The network a run names, by ECRunner's keys: ('BLOXBERG', 'TESTNET'),
-  // ('BLOXBERG', 'MAINNET'), or an -unsafe network such as
-  // ('BLOXBERG', 'TESTNET_UNSAFE'), whose trustedzones run without a CAS. It
-  // sets the default trustedzone; the chain stays the one the constructor's
-  // address resolved, and a network of another chain is refused.
-  async setNetwork(network, type) {
-    const key = network.toUpperCase();
-    const kind = type.toUpperCase();
-    const trustedZone = ECRunner[key] &&
-      ECRunner[key][kind === 'MAINNET' ? 'PYNITHY_RUNNER' : `PYNITHY_RUNNER_${kind}`];
-    if (!trustedZone) {
-      throw new Error(`setNetwork: ${network} ${type} is not a network this runner knows`);
+  // The network a run names, by the table's keys (enums.ECNetworkTable):
+  // ('BLOXBERG', 'TESTNET'), or an -unsafe network such as
+  // ('BLOXBERG', 'TESTNET_UNSAFE'), whose trustedzones run without a CAS, with
+  // `contracts`, { pox, token }, for a deployment the table does not hold. It
+  // sets the default trustedzone and the contracts; the chain stays the one
+  // the constructor's word names, and a network of another word or chain is
+  // refused. A 1.x word throws, naming the package that serves it.
+  async setNetwork(network, type, contracts = undefined) {
+    const entry = networkEntry(network, type);
+    if (String(ECAddress[entry.networkKey].TESTNET_ADDRESS).toLowerCase() !== String(this.networkAddress).toLowerCase() ||
+        (this.entry && this.entry.chainId !== entry.chainId)) {
+      throw new Error(`setNetwork: ${entry.name} is not on the chain of this runner's address${this.entry ? ` (${this.entry.name})` : ''}`);
     }
-    const cfg = this.networkConfig;
-    if (cfg && cfg.networkKey && (cfg.networkKey !== key || cfg.isMainnet !== (kind === 'MAINNET'))) {
-      throw new Error(
-        `setNetwork: ${network} ${type} is not on the chain of this runner's address ` +
-        `(${cfg.networkKey} ${cfg.isMainnet ? 'MAINNET' : 'TESTNET'})`);
-    }
-    this.network = `${network.toLowerCase()}_${kind}`;
-    this.networkType = kind;
-    this.trustedZoneImage = trustedZone;
-  }
-
-  async checkNetwork() {
-    try {
-      // checking network
-      const networkName = await this.tokenContract.getNetworkName();
-      const expected = this.networkConfig && this.networkConfig.networkName;
-      if (expected && networkName !== expected) {
-        this.status = ECStatus.ERROR;
-        const label = (this.networkConfig.networkKey || expected).toString();
-        this.dispatchECEvent(`Please switch Web3 network and use ${label}!`);
-        throw new Error(`Please switch Web3 network and use ${label}!`);
-      }
-      return networkName === expected;
-    } catch (e) {
-      this.status = ECStatus.ERROR;
-      this.dispatchECEvent(
-        `Error while connecting web3 client: ${e.message}`,
-      );
-      throw new Error(
-        `Error while connecting web3 client: ${e.message}`,
-      );
-      return false;
-    }
+    deploymentOf(entry, contracts);
+    this.entry = entry;
+    this.contracts = contracts;
+    this.initializeContracts();
   }
 
   // trustedZoneEnclave: the trustedzone the securelock was built against, e.g.

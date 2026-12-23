@@ -106,12 +106,10 @@ export const ECOrderTaskStatusCode = {
 
 export const ECNetworkByChainId = {
   BLOXBERG: {
-    TESTNET: 8995,
-    MAINNET: 8995
+    TESTNET: 8995
   },
   POLYGON: {
-    TESTNET: 80002,
-    MAINNET: 137
+    TESTNET: 80002
   },
   IOTEX: {
     TESTNET: 4690
@@ -124,32 +122,21 @@ export const ECNetworkByChainId = {
   }
 };
 
-export const ECNetworkByChainIdDictionary = {
-  8995: 'bloxberg',
-  80002: 'amoy',
-  137: 'matic',
-  4690: 'iotex',
-  11155111: 'sepolia',
-  4441: 'litvm'
-};
-
-// An -unsafe network: a network type ending in _UNSAFE, with the chain and
-// contracts of the type it is named after and the trustedzones that run without
-// a CAS, whose names end in -unsafe. The runner runs an -unsafe trustedzone only
-// on an -unsafe network, chosen with setNetwork(), and no other trustedzone there.
+// An -unsafe network: a network type ending in _UNSAFE, with the chain of the
+// type it is named after and the trustedzones that run without a CAS, whose
+// names end in -unsafe. The runner runs an -unsafe trustedzone only on an
+// -unsafe network, chosen with setNetwork(), and no other trustedzone there.
 export const UNSAFE_NETWORK_SUFFIX = '_UNSAFE';
 export const UNSAFE_TRUSTEDZONE_SUFFIX = '-unsafe';
 
 export const ECNetwork = {
   BLOXBERG: {
     TESTNET: 'Bloxberg TESTNET',
-    TESTNET_UNSAFE: 'Bloxberg TESTNET_UNSAFE',
-    MAINNET: 'Bloxberg MAINNET'
+    TESTNET_UNSAFE: 'Bloxberg TESTNET_UNSAFE'
   },
   POLYGON: {
     TESTNET: 'Polygon TESTNET',
-    TESTNET_UNSAFE: 'Polygon TESTNET_UNSAFE',
-    MAINNET: 'Polygon MAINNET'
+    TESTNET_UNSAFE: 'Polygon TESTNET_UNSAFE'
   },
   IOTEX: {
     TESTNET: 'IoTeX TESTNET'
@@ -164,349 +151,274 @@ export const ECNetwork = {
   }
 };
 
+// The trustedzones of the PoX 2.0 line, by network: the pynithy one, the
+// runner's default, and the nodenithy one, which a dApp built on it names;
+// each -unsafe network's twins.
 export const ECRunner = {
   BLOXBERG: {
-    PYNITHY_RUNNER_TESTNET: 'etny-pynithy-testnet',
-    NODENITHY_RUNNER_TESTNET: 'etny-nodenithy-testnet',
-    PYNITHY_RUNNER_TESTNET_UNSAFE: 'etny-pynithy-testnet-unsafe',
-    NODENITHY_RUNNER_TESTNET_UNSAFE: 'etny-nodenithy-testnet-unsafe',
-    PYNITHY_RUNNER: 'etny-pynithy',
-    NODENITHY_RUNNER: 'etny-nodenithy'
+    PYNITHY_RUNNER_TESTNET: 'etny-pynithy-testnet-pox20',
+    NODENITHY_RUNNER_TESTNET: 'etny-nodenithy-testnet-pox20',
+    PYNITHY_RUNNER_TESTNET_UNSAFE: 'etny-pynithy-testnet-pox20-unsafe',
+    NODENITHY_RUNNER_TESTNET_UNSAFE: 'etny-nodenithy-testnet-pox20-unsafe'
   },
   POLYGON: {
-    PYNITHY_RUNNER_TESTNET: 'ecld-pynithy-amoy',
-    NODENITHY_RUNNER_TESTNET: 'ecld-nodenithy-amoy',
-    PYNITHY_RUNNER_TESTNET_UNSAFE: 'ecld-pynithy-amoy-unsafe',
-    NODENITHY_RUNNER_TESTNET_UNSAFE: 'ecld-nodenithy-amoy-unsafe',
-    PYNITHY_RUNNER: 'ecld-pynithy',
-    NODENITHY_RUNNER: 'ecld-nodenithy'
+    PYNITHY_RUNNER_TESTNET: 'ecld-pynithy-amoy-pox20',
+    NODENITHY_RUNNER_TESTNET: 'ecld-nodenithy-amoy-pox20',
+    PYNITHY_RUNNER_TESTNET_UNSAFE: 'ecld-pynithy-amoy-pox20-unsafe',
+    NODENITHY_RUNNER_TESTNET_UNSAFE: 'ecld-nodenithy-amoy-pox20-unsafe'
   },
   IOTEX: {
-    PYNITHY_RUNNER_TESTNET: 'ecld-pynithy-iotex-testnet',
-    NODENITHY_RUNNER_TESTNET: 'ecld-nodenithy-iotex-testnet'
+    PYNITHY_RUNNER_TESTNET: 'ecld-pynithy-iotex-testnet-pox20',
+    NODENITHY_RUNNER_TESTNET: 'ecld-nodenithy-iotex-testnet-pox20'
   },
   SEPOLIA: {
-    PYNITHY_RUNNER_TESTNET: 'ecld-pynithy-ethereum-sepolia',
-    NODENITHY_RUNNER_TESTNET: 'ecld-nodenithy-ethereum-sepolia',
-    PYNITHY_RUNNER_TESTNET_UNSAFE: 'ecld-pynithy-ethereum-sepolia-unsafe',
-    NODENITHY_RUNNER_TESTNET_UNSAFE: 'ecld-nodenithy-ethereum-sepolia-unsafe'
+    PYNITHY_RUNNER_TESTNET: 'ecld-pynithy-ethereum-sepolia-pox20',
+    NODENITHY_RUNNER_TESTNET: 'ecld-nodenithy-ethereum-sepolia-pox20',
+    PYNITHY_RUNNER_TESTNET_UNSAFE: 'ecld-pynithy-ethereum-sepolia-pox20-unsafe',
+    NODENITHY_RUNNER_TESTNET_UNSAFE: 'ecld-nodenithy-ethereum-sepolia-pox20-unsafe'
   },
   LITVM: {
-    PYNITHY_RUNNER_TESTNET: 'ecld-pynithy-litvm-testnet',
-    NODENITHY_RUNNER_TESTNET: 'ecld-nodenithy-litvm-testnet',
-    PYNITHY_RUNNER_TESTNET_UNSAFE: 'ecld-pynithy-litvm-testnet-unsafe',
-    NODENITHY_RUNNER_TESTNET_UNSAFE: 'ecld-nodenithy-litvm-testnet-unsafe'
+    PYNITHY_RUNNER_TESTNET: 'ecld-pynithy-litvm-testnet-pox20',
+    NODENITHY_RUNNER_TESTNET: 'ecld-nodenithy-litvm-testnet-pox20',
+    PYNITHY_RUNNER_TESTNET_UNSAFE: 'ecld-pynithy-litvm-testnet-pox20-unsafe',
+    NODENITHY_RUNNER_TESTNET_UNSAFE: 'ecld-nodenithy-litvm-testnet-pox20-unsafe'
   }
 };
 
-// Shared image-registry contract for the whole ECLD family (Polygon + all
-// EVM testnets deployed from pox-smart-contract). Bloxberg keeps its own.
-const ECLD_IMAGE_REGISTRY = '0x689f3806874d3c8A973f419a4eB24e6fBA7E830F';
-
+// The words a runner names its network by, the constructor's first argument:
+// each TESTNET_ADDRESS names that network's testnet (the IoTeX and the LitVM
+// testnets share one, told apart by the constructor's chain id or the
+// provider's). TESTNET_PROTOCOL_ADDRESS is the PoX of the network's PoX 2.0
+// deployment, null where this release holds none. A MAINNET_ADDRESS names a
+// network of the PoX 1.x contracts, which this release does not serve
+// (POX10_PACKAGE).
 export const ECAddress = {
   BLOXBERG: {
-    // TESTNET_ADDRESS is the tETNY token: the legacy proxy, which is also the
-    // PoX of the orders placed through it and is not served by the PoX 2.0.
-    // TESTNET_PROTOCOL_ADDRESS is the testnet's PoX, the PoX 2.0
-    // implementation of pox-smart-contract-litvm deployed
-    // 2026-11-18, whose compute figures are whole GFLOPS, on the
-    // EthernityCloudStorage 0xEE3aAa1A7a8C00BeBBb5DfC570F80f6FA12a968d of
-    // 2026-11-14; its erc20Address() is the token, and it pulls a DO request's
-    // escrow from the client with transferFrom, so the client approves it on
-    // the token before the request (runner.checkAllowance). MAINNET_ADDRESS is
-    // the ETNY token and the mainnet's PoX in one proxy.
+    // The token tETNY of the bloxberg testnet's deployment of 2026-12-22,
+    // whose PoX is TESTNET_PROTOCOL_ADDRESS.
     TESTNET_ADDRESS: '0x02882F03097fE8cD31afbdFbB5D72a498B41112c',
-    TESTNET_PROTOCOL_ADDRESS: '0x830c781F0352050343211B6BFA83600B3e77647C',
-    MAINNET_ADDRESS: '0x549A6E06BB2084100148D50F51CF77a3436C3Ae7',
-    // The testnet reads ECImageRegistryV3, where its trustedzones and the
-    // securelocks published against them are registered: the deployment of
-    // 2026-10-06, whose securelock names belong to their publishers.
-    IMAGE_REGISTRY: {
-      PYNITHY: {
-        TESTNET_ADDRESS: '0xa372a6e1Eb7Fcf343AF6b91E809b900C55001CD1',
-        MAINNET_ADDRESS: '0x15D73a742529C3fb11f3FA32EF7f0CC3870ACA31'
-      },
-      NODENITHY: {
-        TESTNET_ADDRESS: '0xa372a6e1Eb7Fcf343AF6b91E809b900C55001CD1',
-        MAINNET_ADDRESS: '0x15D73a742529C3fb11f3FA32EF7f0CC3870ACA31'
-      }
-    }
+    TESTNET_PROTOCOL_ADDRESS: '0x692De5b4AB4f782a97CCBf795903824710D4DB71',
+    MAINNET_ADDRESS: '0x549A6E06BB2084100148D50F51CF77a3436C3Ae7'
   },
   POLYGON: {
-    // TESTNET_ADDRESS is the ERC-20 token (tECLD) contract; TESTNET_PROTOCOL_ADDRESS
-    // is the PoX protocol contract. Testnet = Polygon Amoy (Mumbai is sunset).
-    // The protocol is the PoX 2.0 implementation deployed 2026-11-18,
-    // whose compute figures are whole GFLOPS, on the storage and token of the
-    // implementations 1.1 0xB8f46D2B943fFbe2A061Ae8be087ef5055AD96A3
-    // and 0x1579b37C5a69ae02dDd23263A2b1318DE66a27C3 (a DO request is escrowed
-    // by the implementation it was posted through, so only this one is served);
-    // its erc20Address() is the token below. The image registry is the
-    // ECImageRegistryV3 of 2026-10-28.
     TESTNET_ADDRESS: '0x9927809B61122B2af3f3b3A3303875e0687b8eE3',
-    TESTNET_PROTOCOL_ADDRESS: '0xd1182deA61CDa785C320cdBE5888EaC4178cAAF2',
-    MAINNET_ADDRESS: '0xc6920888988cAcEeA7ACCA0c96f2D65b05eE22Ba',
-    MAINNET_PROTOCOL_ADDRESS: '0x439945BE73fD86fcC172179021991E96Beff3Cc4',
-    IMAGE_REGISTRY: {
-      PYNITHY: {
-        TESTNET_ADDRESS: '0x0C0f52ebd72cd2d2cBe94F385c9e23cec528b706',
-        MAINNET_ADDRESS: ECLD_IMAGE_REGISTRY
-      },
-      NODENITHY: {
-        TESTNET_ADDRESS: '0x0C0f52ebd72cd2d2cBe94F385c9e23cec528b706',
-        MAINNET_ADDRESS: ECLD_IMAGE_REGISTRY
-      }
-    }
+    TESTNET_PROTOCOL_ADDRESS: null,
+    MAINNET_ADDRESS: '0xc6920888988cAcEeA7ACCA0c96f2D65b05eE22Ba'
   },
   IOTEX: {
-    // ECLD-family token shared across the EVM testnets.
     TESTNET_ADDRESS: '0x95Aa17fCFaAB75e8ed7d7DF218045795dCeB9c50',
-    TESTNET_PROTOCOL_ADDRESS: '0xD56385A97413Ed80E28B1b54A193b98F2C49c975',
-    IMAGE_REGISTRY: {
-      PYNITHY: { TESTNET_ADDRESS: '0xa7467A6391816be9367a1cC52E0ef0c15FfE3cCC' },
-      NODENITHY: { TESTNET_ADDRESS: '0xa7467A6391816be9367a1cC52E0ef0c15FfE3cCC' }
-    }
+    TESTNET_PROTOCOL_ADDRESS: null
   },
   SEPOLIA: {
-    // Ethereum Sepolia: the PoX is the EthernityImplementationV2 1.1 of
-    // 2026-10-14, the one Sepolia's CAS set validates orders on; the token is
-    // that family's own tECLD (the previous family's 0x95Aa17fC... is the
-    // address IoTeX and LitVM still use), and the image registry is the
-    // ECImageRegistryV3 of the same day.
     TESTNET_ADDRESS: '0x2E27677fb67531eb09134fE331C27899f87ADe10',
-    TESTNET_PROTOCOL_ADDRESS: '0x798975F9FdD90A21Cb11Ac26F1377e1542c58f9c',
-    IMAGE_REGISTRY: {
-      PYNITHY: { TESTNET_ADDRESS: '0xa7E43a269E3307cf9d246b07df2B89CAA1b4C42F' },
-      NODENITHY: { TESTNET_ADDRESS: '0xa7E43a269E3307cf9d246b07df2B89CAA1b4C42F' }
-    }
+    TESTNET_PROTOCOL_ADDRESS: null
   },
   LITVM: {
-    // LitVM LiteForge: the PoX is the EthernityImplementationV2 1.1 of
-    // 2026-10-11, the one LitVM's CAS set validates orders on; the token and
-    // the image registry are the Sepolia-family deployments on chain 4441.
     TESTNET_ADDRESS: '0x95Aa17fCFaAB75e8ed7d7DF218045795dCeB9c50',
-    TESTNET_PROTOCOL_ADDRESS: '0xE35991de1f2A435e29E70406FA2781b1AffCb168',
-    // The ECImageRegistryV3 of 2026-10-12.
-    IMAGE_REGISTRY: {
-      PYNITHY: { TESTNET_ADDRESS: '0xAf8Ce29103E1f59feDD49688ff070Ffc2346AF1D' },
-      NODENITHY: { TESTNET_ADDRESS: '0xAf8Ce29103E1f59feDD49688ff070Ffc2346AF1D' }
-    }
+    TESTNET_PROTOCOL_ADDRESS: null
   }
 };
 
-export const ECNetworkName = {
-  BLOXBERG: 'bloxberg',
-  AMOY: 'amoy',
-  POLYGON: 'matic',
-  IOTEX: 'iotex',
-  SEPOLIA: 'sepolia',
-  LITVM: 'litvm',
-  OTHER: 'other'
+// What a 1.x word names: the package that serves the PoX 1.x contracts.
+export const POX10_PACKAGE = 'npm install @ethernity-cloud/runner@1';
+
+// The error of a word of a network of the PoX 1.x contracts.
+export const pox10Error = (name, type) =>
+  new Error(`${name} ${type} is a network of the PoX 1.x contracts, which this release does not serve: ${POX10_PACKAGE} installs the release that does.`);
+
+// The networks of the PoX 2.0 release, by name and type. An entry holds:
+//   name             its name and type, as the runner's messages give it.
+//   chainId, rpcUrl  its chain and the RPC a private key is bound to.
+//   tokenName        the token's name in the runner's messages.
+//   pox, token       the PoX and the token of the network's deployment, null
+//                    where this release holds none (a run there takes
+//                    walletOptions.contracts or setNetwork's contracts).
+//   trustedZone      the pynithy trustedzone, a run's default.
+//   specName         the network's name in pox-smart-contract-litvm's
+//                    gas-table.json, null for a network it names no row of.
+//   contractBlocks   whether its contracts count its own blocks ('own') or
+//                    its parent chain's ('parent'): contract-blocks.json
+//                    networks.
+//   readingDepth     the blocks below the head at which a lost send is
+//                    judged, or 'finalized' for the block the RPC names so
+//                    (contract-blocks.json readingDepth).
+//   runAllowance     the seconds and the blocks a program may start after
+//                    its order's start was recorded (result-fields.json
+//                    v6.run.networks, else v6.run.unlisted).
+//   eip1559          whether a send of a key the program holds is of type 2;
+//   gasPriceWei      else its gas price;
+//   maxFeePerGasGwei the fee ceiling of a type-2 send where neither
+//                    setMaxFeePerGas() nor ECLD_MAX_FEE_PER_GAS names one;
+//   priorityFeeGwei  the priority fee of a type-2 send.
+//   faucetBelow      the token balance, in whole tokens, below which the
+//                    token's faucet() gives (null: at any balance).
+//   agentNetwork     the network's name in the route of the bootnode's
+//                    payload intake (initializePublicIntake).
+// An -unsafe entry takes its chain's figures and holds no deployment.
+const BLOXBERG_TESTNET = {
+  name: 'BLOXBERG TESTNET',
+  chainId: 8995,
+  rpcUrl: 'https://bloxberg.ethernity.cloud',
+  tokenName: 'tETNY',
+  pox: ECAddress.BLOXBERG.TESTNET_PROTOCOL_ADDRESS,
+  token: ECAddress.BLOXBERG.TESTNET_ADDRESS,
+  trustedZone: ECRunner.BLOXBERG.PYNITHY_RUNNER_TESTNET,
+  specName: 'bloxberg_testnet',
+  contractBlocks: 'own',
+  readingDepth: 8,
+  runAllowance: { seconds: 600, blocks: 10 },
+  eip1559: false,
+  gasPriceWei: 2000000n,
+  maxFeePerGasGwei: 0,
+  priorityFeeGwei: 0,
+  faucetBelow: null,
+  agentNetwork: 'bloxberg_testnet'
 };
 
-export const ECNetworkNameDictionary = {
-  [ECAddress.BLOXBERG.MAINNET_ADDRESS]: 'bloxberg',
-  [ECAddress.BLOXBERG.TESTNET_ADDRESS]: 'bloxberg',
-  [ECAddress.POLYGON.MAINNET_ADDRESS]: 'matic',
-  [ECAddress.POLYGON.TESTNET_ADDRESS]: 'amoy',
-  [ECAddress.IOTEX.TESTNET_ADDRESS]: 'iotex',
-  [ECAddress.SEPOLIA.TESTNET_ADDRESS]: 'sepolia',
-  [ECAddress.LITVM.TESTNET_ADDRESS]: 'litvm'
-};
-
-export const ECNetworkName1Dictionary = {
-  [ECAddress.BLOXBERG.MAINNET_ADDRESS]: 'BLOXBERG',
-  [ECAddress.BLOXBERG.TESTNET_ADDRESS]: 'BLOXBERG',
-  [ECAddress.POLYGON.MAINNET_ADDRESS]: 'POLYGON',
-  [ECAddress.POLYGON.TESTNET_ADDRESS]: 'AMOY',
-  [ECAddress.IOTEX.TESTNET_ADDRESS]: 'IOTEX',
-  [ECAddress.SEPOLIA.TESTNET_ADDRESS]: 'SEPOLIA',
-  [ECAddress.LITVM.TESTNET_ADDRESS]: 'LITVM'
-};
-
-// ---------------------------------------------------------------------------
-// Network resolver
-//
-// Historically the runner branched on `networkAddress` (the ERC-20 token
-// address) with 2-network switch statements (Bloxberg / Polygon). Adding the
-// ECLD-family EVM testnets (Amoy / IoTeX / Sepolia / LitVM) makes that
-// unmaintainable, so every network is described once, here, keyed by its token
-// address. `resolveNetworkConfig(networkAddress)` returns that descriptor and
-// the runner/contracts consume it instead of hardcoding pairs.
-//
-//   family:          'bloxberg' (the ETNY token, EtnyContract) or 'ecld' (the
-//                    ECLD token, EcldContract): the token contract the task is
-//                    paid with.
-//   tokenName:       the token's name in the runner's messages (tETNY, ETNY,
-//                    tECLD, ECLD), as the Python runner's TOKEN_NAME names it.
-//   protocolAddress: the PoX contract. Equal to the token address where the
-//                    PoX is the token's own proxy (bloxberg mainnet), read
-//                    with the legacy ABI; otherwise an EthernityImplementationV2
-//                    apart from the token (the ecld family, the bloxberg
-//                    testnet), read with the V2 ABI, which pulls a DO request's
-//                    escrow with transferFrom and is approved on the token
-//                    before the request (hasSeparateProtocol,
-//                    runner.checkAllowance).
-//   imageRegistry:   { PYNITHY, NODENITHY } on-chain Image Registry addresses.
-//   isMainnet:       production network (CAS attestation, real funds).
-//   networkName:     short name returned by getNetworkName() (chain-id dict).
-//   agentNetwork:    the network's name in the node agent (mvp-pox-node
-//                    config.py), which is its segment of the bootnode's payload
-//                    intake route, POST /payload/<agentNetwork>/<doRequestId>/<cid>.
-//                    Carried only by the networks the public intake serves in
-//                    this release: the Bloxberg testnet, Polygon Amoy, LitVM
-//                    LiteForge and Ethereum Sepolia (each with its -unsafe twin,
-//                    which the intake takes under the same route). A run on a
-//                    descriptor without it has no default storage and is refused
-//                    before any transaction until initializeStorage() is called
-//                    (runner.initializeDefaultStorage).
-// ---------------------------------------------------------------------------
-export const ECNetworkConfig = {
-  [ECAddress.BLOXBERG.TESTNET_ADDRESS]: {
-    family: 'bloxberg',
-    tokenName: 'tETNY',
-    protocolAddress: ECAddress.BLOXBERG.TESTNET_PROTOCOL_ADDRESS,
-    imageRegistry: {
-      PYNITHY: ECAddress.BLOXBERG.IMAGE_REGISTRY.PYNITHY.TESTNET_ADDRESS,
-      NODENITHY: ECAddress.BLOXBERG.IMAGE_REGISTRY.NODENITHY.TESTNET_ADDRESS
-    },
-    isMainnet: false,
-    networkName: 'bloxberg',
-    networkKey: 'BLOXBERG',
-    agentNetwork: 'bloxberg_testnet'
-  },
-  [ECAddress.BLOXBERG.MAINNET_ADDRESS]: {
-    family: 'bloxberg',
-    tokenName: 'ETNY',
-    protocolAddress: ECAddress.BLOXBERG.MAINNET_ADDRESS,
-    imageRegistry: {
-      PYNITHY: ECAddress.BLOXBERG.IMAGE_REGISTRY.PYNITHY.MAINNET_ADDRESS,
-      NODENITHY: ECAddress.BLOXBERG.IMAGE_REGISTRY.NODENITHY.MAINNET_ADDRESS
-    },
-    isMainnet: true,
-    networkName: 'bloxberg',
-    networkKey: 'BLOXBERG'
-  },
-  [ECAddress.POLYGON.MAINNET_ADDRESS]: {
-    family: 'ecld',
-    tokenName: 'ECLD',
-    protocolAddress: ECAddress.POLYGON.MAINNET_PROTOCOL_ADDRESS,
-    imageRegistry: {
-      PYNITHY: ECAddress.POLYGON.IMAGE_REGISTRY.PYNITHY.MAINNET_ADDRESS,
-      NODENITHY: ECAddress.POLYGON.IMAGE_REGISTRY.NODENITHY.MAINNET_ADDRESS
-    },
-    isMainnet: true,
-    networkName: 'matic',
-    networkKey: 'POLYGON'
-  },
-  [ECAddress.POLYGON.TESTNET_ADDRESS]: {
-    family: 'ecld',
-    tokenName: 'tECLD',
-    protocolAddress: ECAddress.POLYGON.TESTNET_PROTOCOL_ADDRESS,
-    imageRegistry: {
-      PYNITHY: ECAddress.POLYGON.IMAGE_REGISTRY.PYNITHY.TESTNET_ADDRESS,
-      NODENITHY: ECAddress.POLYGON.IMAGE_REGISTRY.NODENITHY.TESTNET_ADDRESS
-    },
-    isMainnet: false,
-    networkName: 'amoy',
-    networkKey: 'POLYGON',
-    agentNetwork: 'polygon_amoy'
-  }
-};
-
-// IOTEX and LITVM share the same tECLD address (0x95Aa17fC..., Sepolia's too
-// until its family of 2026-10-14), so these testnets cannot be keyed by token
-// address alone. They are resolved by (chainId) at runtime; see
-// resolveNetworkConfig. Their descriptors:
-export const ECEcldTestnetConfig = {
-  4690: {
-    family: 'ecld',
-    tokenName: 'tECLD',
-    protocolAddress: ECAddress.IOTEX.TESTNET_PROTOCOL_ADDRESS,
-    imageRegistry: {
-      PYNITHY: ECAddress.IOTEX.IMAGE_REGISTRY.PYNITHY.TESTNET_ADDRESS,
-      NODENITHY: ECAddress.IOTEX.IMAGE_REGISTRY.NODENITHY.TESTNET_ADDRESS
-    },
-    isMainnet: false,
-    networkName: 'iotex',
-    networkKey: 'IOTEX'
-  },
-  11155111: {
-    family: 'ecld',
-    tokenName: 'tECLD',
-    protocolAddress: ECAddress.SEPOLIA.TESTNET_PROTOCOL_ADDRESS,
-    imageRegistry: {
-      PYNITHY: ECAddress.SEPOLIA.IMAGE_REGISTRY.PYNITHY.TESTNET_ADDRESS,
-      NODENITHY: ECAddress.SEPOLIA.IMAGE_REGISTRY.NODENITHY.TESTNET_ADDRESS
-    },
-    isMainnet: false,
-    networkName: 'sepolia',
-    networkKey: 'SEPOLIA',
-    agentNetwork: 'ethereum_sepolia'
-  },
-  4441: {
-    family: 'ecld',
-    tokenName: 'tECLD',
-    protocolAddress: ECAddress.LITVM.TESTNET_PROTOCOL_ADDRESS,
-    imageRegistry: {
-      PYNITHY: ECAddress.LITVM.IMAGE_REGISTRY.PYNITHY.TESTNET_ADDRESS,
-      NODENITHY: ECAddress.LITVM.IMAGE_REGISTRY.NODENITHY.TESTNET_ADDRESS
-    },
-    isMainnet: false,
-    networkName: 'litvm',
-    networkKey: 'LITVM',
-    agentNetwork: 'litvm_liteforge'
-  }
-};
-
-// The ERC-20 token address shared by the ECLD-family testnets deployed from
-// pox-smart-contract by the same wallet (IoTeX / LitVM; Sepolia's too until its
-// family of 2026-10-14). It cannot be mapped to a single network, so it
-// resolves to a provisional descriptor until a chainId is known.
-export const ECLD_SHARED_TESTNET_TOKEN = ECAddress.IOTEX.TESTNET_ADDRESS;
-
-// Provisional descriptor for the shared-token ECLD testnets before the chainId
-// is known. Enough to build the token contract (EcldContract) in the sync
-// constructor; the protocol/registry are finalised by resolveNetworkContext().
-const ECLD_PROVISIONAL_CONFIG = {
-  family: 'ecld',
+const AMOY = {
+  name: 'POLYGON TESTNET',
+  chainId: 80002,
+  rpcUrl: 'https://polygon-amoy-bor-rpc.publicnode.com',
   tokenName: 'tECLD',
-  protocolAddress: undefined,
-  imageRegistry: { PYNITHY: undefined, NODENITHY: undefined },
-  isMainnet: false,
-  networkName: undefined,
-  networkKey: undefined,
-  provisional: true
+  pox: ECAddress.POLYGON.TESTNET_PROTOCOL_ADDRESS,
+  token: null,
+  trustedZone: ECRunner.POLYGON.PYNITHY_RUNNER_TESTNET,
+  specName: 'amoy',
+  contractBlocks: 'own',
+  readingDepth: 'finalized',
+  runAllowance: { seconds: 360, blocks: 180 },
+  eip1559: true,
+  gasPriceWei: 0n,
+  // The ceiling of 500 gwei admits a base fee up to 425.45 gwei: maxFeePerGas
+  // is the base fee and a tenth of it, plus the priority fee of 32 gwei.
+  maxFeePerGasGwei: 500,
+  priorityFeeGwei: 32,
+  faucetBelow: 100,
+  agentNetwork: 'polygon_amoy'
 };
 
-/**
- * Resolve a network descriptor from the token `networkAddress`, optionally
- * disambiguated by `chainId` for the ECLD-family testnets that share a token
- * address (IoTeX / LitVM). Sepolia's token is its own since 2026-10-14 and
- * names its descriptor directly. When the shared token is used without a
- * chainId, returns a provisional ECLD descriptor (protocol/registry unresolved)
- * so the token contract can still be built; call again with a chainId to get the
- * full descriptor. Returns undefined for genuinely unknown networks.
- */
-export function resolveNetworkConfig(networkAddress, chainId) {
-  if (chainId && ECEcldTestnetConfig[chainId]) return ECEcldTestnetConfig[chainId];
-  const direct = ECNetworkConfig[networkAddress];
-  if (direct) return direct;
-  if (networkAddress === ECAddress.SEPOLIA.TESTNET_ADDRESS) return ECEcldTestnetConfig[ECNetworkByChainId.SEPOLIA.TESTNET];
-  if (networkAddress === ECLD_SHARED_TESTNET_TOKEN) return ECLD_PROVISIONAL_CONFIG;
-  return undefined;
-}
+const IOTEX_TESTNET = {
+  name: 'IOTEX TESTNET',
+  chainId: 4690,
+  rpcUrl: 'https://babel-api.testnet.iotex.io',
+  tokenName: 'tECLD',
+  pox: ECAddress.IOTEX.TESTNET_PROTOCOL_ADDRESS,
+  token: null,
+  trustedZone: ECRunner.IOTEX.PYNITHY_RUNNER_TESTNET,
+  specName: null,
+  contractBlocks: 'own',
+  readingDepth: 'finalized',
+  runAllowance: { seconds: 360, blocks: 0 },
+  eip1559: true,
+  gasPriceWei: 0n,
+  maxFeePerGasGwei: 1500,
+  priorityFeeGwei: 1,
+  faucetBelow: null,
+  agentNetwork: null
+};
 
-// Whether the descriptor's PoX is a contract apart from the token at
-// `tokenAddress`. Such a PoX is an EthernityImplementationV2 (the ecld family,
-// the bloxberg testnet's PoX 2.0 deployed 2026-11-18): it pulls a DO request's
-// escrow from the client with transferFrom, so the runner approves it on the
-// token before the request and reads it with the V2 ABI. Where the PoX is the
-// token's own proxy (bloxberg mainnet) the request takes the escrow in the same
-// call and the proxy is read with the legacy ABI. False while the protocol
-// address is unresolved (a shared-token testnet before its chainId is known).
-export const hasSeparateProtocol = (cfg, tokenAddress) =>
-  Boolean(cfg && cfg.protocolAddress && tokenAddress) &&
-  cfg.protocolAddress.toLowerCase() !== String(tokenAddress).toLowerCase();
+const SEPOLIA_TESTNET = {
+  name: 'SEPOLIA TESTNET',
+  chainId: 11155111,
+  rpcUrl: 'https://ethereum-sepolia-rpc.publicnode.com',
+  tokenName: 'tECLD',
+  pox: ECAddress.SEPOLIA.TESTNET_PROTOCOL_ADDRESS,
+  token: null,
+  trustedZone: ECRunner.SEPOLIA.PYNITHY_RUNNER_TESTNET,
+  specName: 'sepolia',
+  contractBlocks: 'own',
+  readingDepth: 'finalized',
+  runAllowance: { seconds: 360, blocks: 20 },
+  eip1559: true,
+  gasPriceWei: 0n,
+  maxFeePerGasGwei: 15,
+  priorityFeeGwei: 1,
+  faucetBelow: null,
+  agentNetwork: 'ethereum_sepolia'
+};
+
+const LITVM_TESTNET = {
+  name: 'LITVM TESTNET',
+  chainId: 4441,
+  // Hosted by Zeeve; its eth_getLogs serves at most 3000 blocks a call
+  // (utils.LOG_RANGE_BLOCKS).
+  rpcUrl: 'https://rpc.testnet.liteforge.zeeve.net/',
+  tokenName: 'tECLD',
+  pox: ECAddress.LITVM.TESTNET_PROTOCOL_ADDRESS,
+  token: null,
+  trustedZone: ECRunner.LITVM.PYNITHY_RUNNER_TESTNET,
+  specName: 'litvm_liteforge',
+  contractBlocks: 'parent',
+  readingDepth: 8,
+  runAllowance: { seconds: 360, blocks: 0 },
+  eip1559: true,
+  gasPriceWei: 0n,
+  maxFeePerGasGwei: 2,
+  priorityFeeGwei: 0,
+  faucetBelow: null,
+  agentNetwork: 'litvm_liteforge'
+};
+
+// The twin of `entry`: its chain's figures, no deployment, the -unsafe
+// trustedzone.
+const unsafeTwin = (entry, trustedZone) => ({
+  ...entry,
+  name: `${entry.name}${UNSAFE_NETWORK_SUFFIX}`,
+  pox: null,
+  token: null,
+  trustedZone
+});
+
+export const ECNetworkTable = {
+  BLOXBERG: {
+    TESTNET: BLOXBERG_TESTNET,
+    TESTNET_UNSAFE: unsafeTwin(BLOXBERG_TESTNET, ECRunner.BLOXBERG.PYNITHY_RUNNER_TESTNET_UNSAFE)
+  },
+  POLYGON: {
+    TESTNET: AMOY,
+    TESTNET_UNSAFE: unsafeTwin(AMOY, ECRunner.POLYGON.PYNITHY_RUNNER_TESTNET_UNSAFE)
+  },
+  IOTEX: {
+    TESTNET: IOTEX_TESTNET
+  },
+  SEPOLIA: {
+    TESTNET: SEPOLIA_TESTNET,
+    TESTNET_UNSAFE: unsafeTwin(SEPOLIA_TESTNET, ECRunner.SEPOLIA.PYNITHY_RUNNER_TESTNET_UNSAFE)
+  },
+  LITVM: {
+    TESTNET: LITVM_TESTNET,
+    TESTNET_UNSAFE: unsafeTwin(LITVM_TESTNET, ECRunner.LITVM.PYNITHY_RUNNER_TESTNET_UNSAFE)
+  }
+};
+
+// The entry of network `name` and `type`, in any case. A 1.x word
+// (MAINNET) throws pox10Error; a name or a type the table does not hold
+// throws its own error.
+export const networkEntry = (name, type) => {
+  const key = String(name).toUpperCase();
+  const kind = String(type).toUpperCase();
+  if (kind === 'MAINNET' && (key === 'BLOXBERG' || key === 'POLYGON')) throw pox10Error(key, kind);
+  const entry = ECNetworkTable[key] && ECNetworkTable[key][kind];
+  if (!entry) throw new Error(`${name} ${type} is not a network of this release`);
+  return { ...entry, networkKey: key, type: kind };
+};
+
+// The network a constructor's word names: { entry } of the testnet whose
+// TESTNET_ADDRESS it is, the shared word of the IoTeX and LitVM testnets
+// told apart by `chainId`; { provisional: true } for the shared word without
+// a chain id; null for a word the table does not hold. A 1.x word throws
+// pox10Error.
+export const resolveNetworkWord = (networkAddress, chainId) => {
+  const word = String(networkAddress || '').toLowerCase();
+  for (const key of ['BLOXBERG', 'POLYGON']) {
+    if (word === ECAddress[key].MAINNET_ADDRESS.toLowerCase()) throw pox10Error(key, 'MAINNET');
+  }
+  const keys = Object.keys(ECAddress).filter((key) => ECAddress[key].TESTNET_ADDRESS.toLowerCase() === word);
+  if (keys.length === 0) return null;
+  const chosen = keys.length === 1 ? keys[0] : keys.find((key) => ECNetworkTable[key].TESTNET.chainId === Number(chainId));
+  if (!chosen) return chainId ? null : { provisional: true };
+  return { entry: networkEntry(chosen, 'TESTNET') };
+};
 
 export const ZERO_CHECKSUM = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 
@@ -514,8 +426,10 @@ export const ECError = {
   PARSE_ERROR: 'EtnyParseError',
   IPFS_DOWNLOAD_ERROR: 'ECIPFSDownloadError',
   // No node placed an order on the DO request within the wait; the request
-  // was cancelled and its escrow returned.
-  NO_NODE: 'ECNoNodeError'
+  // was cancelled and its escrow is in the wallet's balance inside the PoX.
+  NO_NODE: 'ECNoNodeError',
+  // The runner was closed (close()): no further send, and the wait ended.
+  CLOSED: 'ECClosedError'
 };
 
 

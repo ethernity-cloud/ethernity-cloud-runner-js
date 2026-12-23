@@ -10,7 +10,7 @@ import { ethers } from 'ethers';
 import EthernityCloudRunner from '../runner.js';
 import { ECOrderTaskStatus, OPERATOR_FAULT_CODES, isOperatorFaultCode, taskStatusName } from '../enums.js';
 import { SESSION_ERROR_CODE_NAMES } from '../session.js';
-import contractBloxberg from '../contract/abi/etnyAbi.js';
+import { OLDER_CALLS_ABI } from '../contract/abi/olderCallsAbi.js';
 import { specOrSkip } from './helpers/litvmSpec.js';
 
 const resultV5 = (t) => specOrSkip(t, 'result-v5.json');
@@ -21,7 +21,7 @@ const wallet = ethers.Wallet.createRandom();
 // The embedded result transaction of a trustedzone: _addResultToOrder(orderId,
 // result), signed by the task wallet.
 const signedResult = async (result) => {
-  const iface = new ethers.Interface(contractBloxberg.abi);
+  const iface = new ethers.Interface(OLDER_CALLS_ABI);
   return wallet.signTransaction({
     to: POX,
     chainId: 8995,
@@ -81,7 +81,6 @@ test('parseTransactionBytes reads every v5 example to its version, task code, ch
   const fixture = resultV5(t);
   if (!fixture) return;
   const runner = new EthernityCloudRunner('LOCAL');
-  runner.protocolAbi = contractBloxberg.abi;
   for (const example of Object.values(fixture.examples)) {
     const parsed = runner.parseTransactionBytes(await signedResult(example.result));
     const field = (name) => example.fields.find((f) => f.name === name).value;
@@ -103,7 +102,6 @@ test('a transferred and a forced-transfer result are reported by name', async (t
   const fixture = resultV5(t);
   if (!fixture) return;
   const runner = new EthernityCloudRunner('LOCAL');
-  runner.protocolAbi = contractBloxberg.abi;
   const byCode = {};
   for (const example of Object.values(fixture.examples)) {
     byCode[example.inputs.taskCode] = example;

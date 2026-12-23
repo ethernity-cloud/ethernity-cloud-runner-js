@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import EthernityCloudRunner from '../runner.js';
-import contractBloxberg from '../contract/abi/etnyAbi.js';
+import { OLDER_CALLS_ABI } from '../contract/abi/olderCallsAbi.js';
 import * as ipfs from '../ipfs.js';
 import { configureHeldCache } from '../heldCache.js';
 import { MemoryResultKeyStore, configureResultKeyStore, resultKeyName } from '../resultKeyStore.js';
@@ -108,7 +108,7 @@ const storedResult = async ({ challenge, enclaveChallenge, code, field2, version
   const order = { chainId: 31337n, pox: POX, orderId: 7, taskWallet: wallet.address };
   const tagHex = bytesToHex(await tag(await proofKey(challenge), await resultTagMessage(order, body)));
   const result = `${body}:${tagOf(tagHex)}`;
-  const iface = new ethers.Interface(contractBloxberg.abi);
+  const iface = new ethers.Interface(OLDER_CALLS_ABI);
   const tx = await wallet.signTransaction({
     to: POX, chainId: 31337, nonce: 0, gasLimit: 1000000, gasPrice: 1000000, data: iface.encodeFunctionData('_addResultToOrder', [7, result])
   });
@@ -121,7 +121,6 @@ const resultRunner = (stored, resultTxt, reads) => {
   const runner = new EthernityCloudRunner('LOCAL');
   runner.dispatchECEvent = () => {};
   runner.orderId = 7;
-  runner.protocolAbi = contractBloxberg.abi;
   runner.binding = { chainId: 31337n, pox: POX, account: ACCOUNT };
   runner.challengeDigest = DIGEST;
   runner.resultDeadline = Date.now() - 1;

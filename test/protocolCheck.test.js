@@ -247,31 +247,6 @@ const runnerOn = async (address, call) => {
   return runner;
 };
 
-test('both protocol contract classes read _getOrdersCount (0x246439e6) at their own address, and an answer passes the check', async () => {
-  for (const [address, Class, pox] of [[TOKEN, PolygonProtocolContract, POX], [MAINNET, BloxbergProtocolContract, MAINNET]]) {
-    const calls = [];
-    const runner = await runnerOn(address, async (tx) => {
-      calls.push([tx.to, tx.data]);
-      return coder.encode(['uint256'], [162n]);
-    });
-    assert.ok(runner.protocolContract instanceof Class);
-    await runner.verifyProtocol();
-    assert.deepEqual(calls, [[pox, ORDERS_COUNT]]);
-  }
-  assert.equal(ethers.id('_getOrdersCount()').slice(0, 10), ORDERS_COUNT);
-});
-
-test('bloxberg mainnet\'s PoX, the token\'s own proxy, has no storage to ask: its failed read is tried three times and reported with the provider\'s message', async () => {
-  const calls = [];
-  const runner = await runnerOn(MAINNET, async (tx) => {
-    calls.push([tx.to, tx.data]);
-    throw fetchFailed();
-  });
-  assert.equal(typeof runner.protocolContract.storageAdmission, 'undefined');
-  await assert.rejects(throughRetries(() => runner.verifyProtocol()), { message: unanswered(MAINNET, FETCH_FAILED) });
-  assert.deepEqual(calls, [[MAINNET, ORDERS_COUNT], [MAINNET, ORDERS_COUNT], [MAINNET, ORDERS_COUNT]]);
-});
-
 // The contracts of the chain below by address: a name, and the interface
 // their functions are named with.
 const CONTRACTS = {

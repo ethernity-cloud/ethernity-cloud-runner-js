@@ -9,7 +9,7 @@ import { specOrSkip } from './helpers/litvmSpec.js';
 import { bytesToHex, hexToBytes, suite2Label, utf8Bytes } from '../suite2Crypto.js';
 import { hkdfSha256, proofKey, resultTagMessage, tag, v6tCheck } from '../proofTags.js';
 import { parseTransactionBytes } from '../utils.js';
-import contractBloxberg from '../contract/abi/etnyAbi.js';
+import { OLDER_CALLS_ABI } from '../contract/abi/olderCallsAbi.js';
 
 const hex = (bytes) => `0x${bytesToHex(bytes)}`;
 
@@ -41,7 +41,7 @@ test('every label of proof-tags.json is its ASCII and 0x00', (t) => {
 // The order of a v6t vector: the result's transaction, its chain, its signer
 // and its target.
 const orderOf = (r, v) => {
-  const tx = parseTransactionBytes(contractBloxberg.abi, v.stored.split(':')[1]);
+  const tx = parseTransactionBytes(OLDER_CALLS_ABI, v.stored.split(':')[1]);
   assert.equal(tx.from.toLowerCase(), r.v6t.taskWallet);
   assert.equal(tx.to.toLowerCase(), r.v6t.pox);
   assert.equal(tx.chainId, 31337n);
@@ -71,7 +71,7 @@ test('the longest v6t result of result-fields.json reads as tagged', async (t) =
   if (!r) return;
   const key = await proofKey(r.v6t.proofKeyChallenge);
   const l = r.v6t.longest;
-  const tx = parseTransactionBytes(contractBloxberg.abi, l.stored.split(':')[1]);
+  const tx = parseTransactionBytes(OLDER_CALLS_ABI, l.stored.split(':')[1]);
   assert.equal(tx.result, l.result);
   assert.equal(tx.chainId, BigInt(l.transaction.chainId));
   assert.equal(await v6tCheck(l.result, key, { chainId: tx.chainId, pox: tx.to, orderId: tx.orderId, taskWallet: tx.from }), l.expected.tag ? null : 'tag');

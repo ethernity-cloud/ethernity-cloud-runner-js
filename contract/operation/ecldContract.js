@@ -1,6 +1,5 @@
 import { ethers } from 'ethers';
 import contract from '../abi/ecldAbi.js';
-import { ECNetworkByChainIdDictionary } from '../../enums.js';
 import { contractRunners } from '../../walletContext.js';
 import { checkAndSetAllowance } from './tokenAllowance.js';
 import { readTokenBalance } from './tokenBalance.js';
@@ -59,17 +58,6 @@ class EcldContract {
       console.log(e);
       return null;
     }
-  }
-
-  async getNetworkName() {
-    // Get the network information
-    const network = await this.provider.getNetwork();
-
-    // Access the network name
-    const networkName = network.name;
-    console.log('Current network:', networkName);
-
-    return ECNetworkByChainIdDictionary[network.chainId];
   }
 
   // The wallet's allowance for the PoX at `protocolAddress` on the token,
