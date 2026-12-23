@@ -24,16 +24,11 @@ import { configureHeldCache, openHeldCache } from '../heldCache.js';
 import { pointerCid, unixfsCid } from '../ipfs.js';
 import { placeOrder } from './helpers/poxModels.js';
 import { COMPOSE_CID, IMAGE_CID, NAMED, POX, SECURELOCK, TOKEN, TRUSTEDZONE, WALLET, parameterSet, runnerWorld } from './helpers/runnerWorld.js';
-import { API, Kubo } from './helpers/kubo.js';
+import { API } from './helpers/kubo.js';
+import { CODE, ETHER, NODE, OPTIONS, OTHER_NODE, RESOURCES, flowWorld, runOf, worldOrSkip } from './helpers/flowWorld.js';
 import { counting, signWithNonce } from './helpers/nonceSigner.js';
 import { specOrSkip } from './helpers/litvmSpec.js';
 
-const ETHER = 10n ** 18n;
-const NODE = ethers.getAddress(`0x${'22'.repeat(20)}`);
-const OTHER_NODE = ethers.getAddress(`0x${'33'.repeat(20)}`);
-const CODE = '___etny_result___("hello")';
-const RESOURCES = { cpu: 1, memory: 1, storage: 40, bandwidth: 1, execution: { maxGflops: 100 } };
-const OPTIONS = { v2: { maxPricePerCuHourWei: 5n * ETHER } };
 // The escrow of a request on RESOURCES and OPTIONS: the work 5 tETNY, 5 %,
 // 2 % and the template's 10 % of it, and the world's chain fee.
 const ESCROW = 5_850_000_000_000_000_000n + 10n ** 15n;
@@ -50,48 +45,6 @@ after(async () => {
   await rm(heldDirectory, { recursive: true, force: true });
 });
 beforeEach(() => configureResultKeyStore({ store: new MemoryResultKeyStore() }));
-
-// The world with the caller's Kubo and a node that places an order on each
-// request once it is on chain and AVAILABLE (`place`, by `pinned` or NODE);
-// the wait for the result and its reading stand in for themselves, and the
-// record of each request that reached them is kept.
-const flowWorld = async (t, ks, { place = true, pinned = null } = {}) => {
-  const w = runnerWorld({ keySets: ks });
-  w.kubo = new Kubo().install(t);
-  w.placed = [];
-  w.records = [];
-  w.runner.waitforTaskToBeProcessed = async () => true;
-  w.runner.getOrderResult = async (record) => {
-    w.records.push(record);
-    w.runner.result = 'ok';
-    w.runner.status = ECStatus.SUCCESS;
-  };
-  w.clock.waits.push(() => {
-    const { requests } = w.pox.state;
-    const id = requests.length - 1;
-    if (place && id >= 0 && !w.placed.includes(id) && requests[id].status === 0) {
-      w.placed.push(id);
-      w.chain.actions.push((ctx) => placeOrder(w.pox, id, pinned || NODE, ctx.timestamp));
-    }
-  });
-  await w.runner.initializeStorage(API, undefined, undefined, 'writer-token');
-  return w;
-};
-
-// The error run() ends with, null where it ends without one.
-const runOf = async (w, { resources = RESOURCES, options = OPTIONS, node = '', code = CODE } = {}) => {
-  try {
-    await w.runner.run(resources, SECURELOCK, code, node, null, options);
-    return null;
-  } catch (error) {
-    return error;
-  }
-};
-
-const worldOrSkip = async (t, settings) => {
-  const ks = specOrSkip(t, 'key-set.json');
-  return ks ? flowWorld(t, ks, settings) : null;
-};
 
 // The block of the first transaction that called `name`.
 const blockOf = (w, name) => {
@@ -572,4 +525,57 @@ test('each run and each session seals a challenge of its own, of 64 lower-case h
   for (const challenge of challenges) assert.match(challenge, /^[0-9a-f]{64}$/);
   assert.equal(new Set(challenges).size, 3);
   assert.equal(w.pox.state.requests[2].strings[2], 'v4s::e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+});
+
+// ---- cancelRequest ----
+
+test('cancelRequest rejects an open order and cancels its request', async (t) => {
+  const w = await worldOrSkip(t);
+  if (!w) return;
+  w.runner.approveTask = async () => {};
+  assert.equal(await runOf(w), null);
+  assert.equal(await w.runner.cancelRequest(0), true);
+  assert.equal(w.pox.state.orders[0].outcome, 4);
+  assert.equal(w.pox.state.requests[0].status, 2);
+  assert.equal(await w.runner.cancelRequest(0), true);
+});
+
+test('cancelRequest of a request a node books between the rejection and the cancel', async (t) => {
+  const w = await worldOrSkip(t);
+  if (!w) return;
+  w.runner.approveTask = async () => {};
+  assert.equal(await runOf(w), null);
+  // A node places in the block of the first rejection, after it: armed when
+  // the rejection is handed over, the placement follows its execution.
+  const placed = [];
+  let armed = false;
+  w.chain.sendHooks.push((hash, handed, tx) => {
+    if (!placed.length && w.pox.iface.parseTransaction({ data: tx.data }).name === 'rejectOrder') armed = true;
+    return null;
+  });
+  const reject = w.pox.sends.rejectOrder;
+  w.pox.sends.rejectOrder = (s, args, ctx) => {
+    reject(s, args, ctx);
+    if (armed) {
+      armed = false;
+      placed.push(1);
+      placeOrder(w.pox, 0, OTHER_NODE, ctx.timestamp);
+    }
+  };
+  assert.equal(await w.runner.cancelRequest(0), true);
+  assert.deepEqual(w.pox.state.orders.map((o) => o.outcome), [4, 4]);
+  assert.equal(w.pox.state.requests[0].status, 2);
+  assert.deepEqual(w.chain.sentNames().slice(-3), ['rejectOrder', 'rejectOrder', '_cancelDORequest']);
+});
+
+test('cancelRequest refuses a request whose order runs', async (t) => {
+  const w = await worldOrSkip(t);
+  if (!w) return;
+  assert.equal(await runOf(w), null);
+  const sent = w.chain.sent.length;
+  const error = await w.runner.cancelRequest(0).catch((e) => e);
+  assert.ok(error instanceof RequestError);
+  assert.match(error.message, /the PoX's terminateOrder\(0\) ends it, cancelRequest does not\.$/);
+  assert.deepEqual([error.doRequestId, error.orderId], [0, 0]);
+  assert.equal(w.chain.sent.length, sent);
 });

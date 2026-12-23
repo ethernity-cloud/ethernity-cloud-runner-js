@@ -41,13 +41,15 @@ export class TestClock {
 }
 
 // A replica: `lag` blocks behind the head, or holding no block past
-// `frozen`; `emptyLogs`, a log query answered empty; `hidesPool`, a pending
+// `frozen`; `emptyLogs`, a log query answered empty; `emptyRanges`, a log
+// query over more than one block answered empty; `hidesPool`, a pending
 // count that leaves the pool out.
 export class Replica {
   constructor() {
     this.lag = 0;
     this.frozen = null;
     this.emptyLogs = false;
+    this.emptyRanges = false;
     this.hidesPool = false;
   }
 }
@@ -285,10 +287,10 @@ export class Chain {
         return { hash: params[0], nonce: hex(tx.nonce), blockNumber: tx.block === null || tx.block > top ? null : hex(tx.block) };
       }
       case 'eth_getLogs': {
-        if (replica.emptyLogs) return [];
         const filter = params[0];
         const from = blockOf(filter.fromBlock);
         const to = Math.min(blockOf(filter.toBlock), top);
+        if (replica.emptyLogs || (replica.emptyRanges && to > from)) return [];
         const logs = [];
         for (let n = from; n <= to; n += 1) {
           for (const log of this.blocks[n].logs) {

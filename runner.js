@@ -18,7 +18,7 @@ import { bytesToHex, utf8Bytes } from './suite2Crypto.js';
 import { KIND, challengeLine, challengeLineRefs, sealEnvelope } from './suite2Envelope.js';
 import { challengeBlob } from './challengeBlob.js';
 import { newResultKey, openResult } from './resultSeal.js';
-import { KeyRing, mayLose, openResultKeyStore, resultKeySeal } from './resultKeyStore.js';
+import { KeyRing, ResultKeyStoreError, mayLose, openResultKeyStore, resultKeySeal } from './resultKeyStore.js';
 
 export { configureResultKeyStore, openResultKeyStore } from './resultKeyStore.js';
 export { KeySetRefusedError } from './keySet.js';
@@ -46,11 +46,11 @@ import {
 } from './enums.js';
 import PoxContract, { deploymentOf } from './contract/operation/poxContract.js';
 import { OLDER_CALLS_ABI } from './contract/abi/olderCallsAbi.js';
-import { PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS, REGISTRY_ABI } from './contract/abi/poxAbi.js';
+import { PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS, PRICING_ABI, REGISTRY_ABI } from './contract/abi/poxAbi.js';
 import { ChainReads, Clock, challengeOf, requestOf, requestStrings } from './chainReads.js';
 import { FeeCeilingError, SendRefused, SendReverted, Sender, runEnded } from './sends.js';
 import {
-  CLAIMS_ON, LARGE_FILE, NO_COMMITS, ORDER_OPEN, ORDER_PROCESSING, QUOTE_PAGE, QUOTE_PAGE_DEFAULT, REQUEST_CANCELED, T3,
+  CLAIMS_ON, LARGE_FILE, NO_COMMITS, ORDER_OPEN, ORDER_PROCESSING, QUOTE_PAGE, QUOTE_PAGE_DEFAULT, REQUEST_AVAILABLE, REQUEST_CANCELED, T3,
   TermsReads, TermsRefused, addArguments, addTerms, addedBy, bidOfQuote, blockAtTime, epcUnits, escrowOf, fileMaxBytes,
   ledgerCharge, recordsText, settingsOf
 } from './requestTerms.js';
@@ -137,8 +137,12 @@ export const APPROVAL_MARGIN_SECONDS = 600;
 // settlementOutcome of a rejected order.
 export const OUTCOME_REJECTED = 4;
 // How many times an add refused or reverted is tried again once the escrow
-// or the funds moved.
+// or the funds moved, and a cancelRequest whose request a node booked.
 export const ADD_ATTEMPTS = 3;
+export const CANCEL_ATTEMPTS = 3;
+// The hours listRequests looks back past the longest order where it is
+// given none: a day.
+export const LIST_REQUESTS_EXTRA_HOURS = 24;
 // How often the chain is read while the order a node places on the request
 // and its approval are waited for, and a read of a wait that failed is made
 // again.
@@ -1247,6 +1251,137 @@ class EthernityCloudRunner extends EventTarget {
       this.dispatchECEvent(`Order ${orderId} ends at ${end}, too near to run its start time-out of ${startTimeout} s: it is rejected, and the request waits for another node.`, ECLog.WARNING);
       await this.reject(orderId);
       await this.waitForOrder(record, head.timestamp);
+    }
+  }
+
+  // Cancels request `id` of this wallet, whose escrow returns to its balance
+  // inside the PoX: an AVAILABLE request is cancelled; one BOOKED by an OPEN
+  // order has the order rejected and is then cancelled, again where a node
+  // placed in between, CANCEL_ATTEMPTS times at most. True once cancelled,
+  // or where it is cancelled already. RequestError for a request whose
+  // order is running (the PoX's terminateOrder ends it, not this call) or
+  // has ended, and after CANCEL_ATTEMPTS placements. Nothing is sent where
+  // the request's state refuses.
+  async cancelRequest(id) {
+    await this.resolveNetworkContext();
+    this.pox.requireDeployment();
+    const pox = this.pox.getContract();
+    const reads = this.chainReads();
+    for (let attempt = 0; attempt < CANCEL_ATTEMPTS; attempt += 1) {
+      const head = await this.polled(() => reads.head());
+      const status = Number((await this.polled(() => reads.call(head.number, pox, 'getDORequestStamp', id)))[9]);
+      if (status === REQUEST_CANCELED) return true;
+      if (status === REQUEST_AVAILABLE) {
+        if (await this.cancelAvailable(id)) return true;
+        continue;
+      }
+      const [, ordered] = await this.polled(() => reads.call(head.number, pox, 'orderOfDORequest', id));
+      const orderId = Number(ordered);
+      const orderStatus = Number(await this.polled(() => reads.call(head.number, pox, 'getOrderStatus', orderId)));
+      if (orderStatus === ORDER_OPEN) {
+        await this.reject(orderId);
+        continue;
+      }
+      if (orderStatus === ORDER_PROCESSING) {
+        throw new RequestError(`Request ${id}'s order ${orderId} is running: the PoX's terminateOrder(${orderId}) ends it, cancelRequest does not.`, Number(id), orderId);
+      }
+      throw new RequestError(`Request ${id}'s order ${orderId} has ended (status ${orderStatus}): the request is not cancelled.`, Number(id), orderId);
+    }
+    throw new RequestError(`Request ${id} was booked by a node each of ${CANCEL_ATTEMPTS} times it was to be cancelled: cancelRequest again.`, Number(id), null);
+  }
+
+  // This wallet's requests added in the last `hours` of chain time, by
+  // default the longest order (params().maxOrderHours) and
+  // LIST_REQUESTS_EXTRA_HOURS, read at one block B, the head read first,
+  // and nothing sent. The ids: the wallet's _addDORequestEV logs from the
+  // first block at or past the start time (requestTerms.blockAtTime) to the
+  // network's reading depth below B, in queries of at most LOG_RANGE_BLOCKS
+  // blocks (requestTerms.addedBy), and, of the requests added above that
+  // depth (from the count at that block to the count at B), those whose
+  // owner at B is the wallet and whose createdAt is at or past the start
+  // time. A replica that answers a log query empty leaves out the requests
+  // below that depth. An entry for each, in the order of the ids, read at B:
+  // doRequestId; status (getDORequestStamp's: requestTerms.REQUEST_AVAILABLE,
+  // REQUEST_BOOKED, REQUEST_CANCELED); escrowWei (escrowOf); orderId, the
+  // order orderOfDORequest names where that order is the request's (a
+  // request a rejection freed keeps the rejected order's id), else null;
+  // orderStatus (getOrderStatus) and outcome (settlementOutcome) of that
+  // order, null without one; session, whether metadata3 of the request's
+  // DORequestData, read in its createdBlock, names a session; keysHeld,
+  // whether the key store gives the keys of the challenge field 4 of its
+  // metadata1 names (the wallet's signature is asked for a sealed entry).
+  // TypeError for `hours` that is no whole number of 1 or more, before any
+  // read; a read that fails throws its error.
+  async listRequests({ hours } = {}) {
+    if (hours !== undefined && hours !== null && (!Number.isInteger(hours) || hours < 1)) {
+      throw new TypeError(`hours is a whole number of 1 or more, not ${typeof hours === 'string' ? JSON.stringify(hours) : String(hours)}`);
+    }
+    await this.resolveNetworkContext();
+    this.pox.requireDeployment();
+    const pox = this.pox.getContract();
+    const wallet = await this.pox.getSigner().getAddress();
+    const reads = this.chainReads();
+    const head = await reads.head();
+    const block = head.number;
+    let span = hours;
+    if (span === undefined || span === null) {
+      const pricing = this.pox.at(await reads.call(block, pox, 'pricingAddress'), PRICING_ABI);
+      span = Number((await reads.call(block, pricing, 'params'))[PARAM_MAX_ORDER_HOURS]) + LIST_REQUESTS_EXTRA_HOURS;
+    }
+    const since = head.timestamp - span * 3600;
+    const depth = this.entry.readingDepth;
+    const settled = Math.min(block, depth === 'finalized' ? await reads.judged(depth) : Math.max(0, block - Number(depth)));
+    const start = await blockAtTime(reads, since, head);
+    const ids = start <= settled ? await addedBy(pox, wallet, start, settled, LOG_RANGE_BLOCKS) : [];
+    const first = Number(await reads.call(settled, pox, '_getDORequestsCount'));
+    const count = Number(await reads.call(block, pox, '_getDORequestsCount'));
+    for (let id = first; id < count; id += 1) {
+      if (String((await reads.call(block, pox, '_getDORequest', id))[0]).toLowerCase() !== wallet.toLowerCase()) continue;
+      if (Number((await reads.call(block, pox, 'getDORequestStamp', id))[6]) >= since) ids.push(id);
+    }
+    const entries = [];
+    for (const id of [...new Set(ids)].sort((a, b) => a - b)) entries.push(await this.requestEntry(reads, id, block));
+    return entries;
+  }
+
+  // listRequests' entry of request `id`, read at `block`.
+  async requestEntry(reads, id, block) {
+    const pox = this.pox.getContract();
+    const status = Number((await reads.call(block, pox, 'getDORequestStamp', id))[9]);
+    const escrowWei = BigInt(await reads.call(block, pox, 'escrowOf', id));
+    const [booked, ordered] = await reads.call(block, pox, 'orderOfDORequest', id);
+    let orderId = Number(ordered);
+    if (!booked) {
+      let order = null;
+      try {
+        order = await reads.call(block, pox, '_getOrder', orderId);
+      } catch (error) {
+        if (error.code !== 'CALL_EXCEPTION') throw error;
+      }
+      if (order === null || Number(order[2]) !== id) orderId = null;
+    }
+    let orderStatus = null;
+    let outcome = null;
+    if (orderId !== null) {
+      orderStatus = Number(await reads.call(block, pox, 'getOrderStatus', orderId));
+      outcome = Number(await reads.call(block, pox, 'settlementOutcome', orderId));
+    }
+    const [metadata1, , metadata3] = await reads.at(block, (number) => requestStrings(reads, pox, id, number));
+    return {
+      doRequestId: id, status, escrowWei, orderId, orderStatus, outcome,
+      session: readSuitePrefix(String(metadata3 || '')).session,
+      keysHeld: await this.keysHeld(challengeOf(metadata1))
+    };
+  }
+
+  // Whether the key store gives the keys kept under `challengeCid`.
+  async keysHeld(challengeCid) {
+    if (!challengeCid) return false;
+    try {
+      return (await (await this.keyRing()).find(challengeCid)) !== null;
+    } catch (error) {
+      if (error instanceof ResultKeyStoreError) return false;
+      throw error;
     }
   }
 

@@ -216,6 +216,10 @@ By providing these resource requirements in the `resources` object, the task exe
 
 When no node places an order on the request within `options.orderWaitSeconds` of chain time (the sixth argument of `run`, default 1800), the runner cancels the request, whose escrow goes to the wallet's balance inside the PoX, and the task fails with an error whose `code` is `ECError.NO_NODE`. If a node booked the request just before the cancel, the cancel is refused by the contract and the task goes on with that node's order. An order is approved while its end lies its start time-out and ten minutes ahead; one whose end lies nearer is rejected, and the request waits for another node. An error after the request is on chain names it (`doRequestId`, and `orderId` once an order is placed) and says how its escrow comes back.
 
+### A wallet's requests
+
+`await runner.listRequests({ hours })` lists the wallet's requests of the last `hours` of chain time (by default the longest order the network takes and a day), read at one block, and sends nothing. Each entry is `{ doRequestId, status, escrowWei, orderId, orderStatus, outcome, session, keysHeld }`: the request's status and escrow, its order's id, status and outcome (null without an order), whether it is a session's, and whether the key store holds its keys. The ids come from the wallet's `_addDORequestEV` logs up to the network's reading depth below that block, and from calls above it: a replica that answers a log query empty leaves out the requests below that depth. `await runner.cancelRequest(id)` cancels a request no order of which runs, and its escrow goes to the wallet's balance inside the PoX; an open order on it is rejected first. A request whose order runs is refused: the PoX's `terminateOrder(<order>)` ends it.
+
 ### Networks
 
 The network is chosen by passing the network's token contract address (from `ECAddress`) as the first argument to the constructor. With no argument, the runner targets the **Bloxberg testnet**.
