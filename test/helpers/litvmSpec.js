@@ -1,13 +1,15 @@
 // The specification of pox-smart-contract-litvm the tests read: spec/<file>
 // at a named commit. A file is read from its local copy in the directory of
-// its commit (COPY_DIRS), else with `git show <commit>:spec/<file>` from a
+// its commit (copyDir), else with `git show <commit>:spec/<file>` from a
 // checkout of that repository (POX_SMART_CONTRACT_LITVM, else the first
 // pox-smart-contract-litvm beside this repository or beside a directory above
 // it), never from a checkout's working tree (spec/README.md "Pinning a
 // copy"), and then written to its local copy. A file is held to its line of
 // spec/MANIFEST.sha256 at the same commit, read the same way; a file that
-// does not hash to its line throws. The local copies are ignored by git
-// (.gitignore) and never committed.
+// does not hash to its line throws. An ABI file of the same commit,
+// abi/<file>, is read the same way from the abi/ folder of the commit's
+// directory and held to the SHA-256 its test names (abiOrSkip). The local
+// copies are ignored by git (.gitignore) and never committed.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
@@ -15,20 +17,20 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const LITVM_ENV = 'POX_SMART_CONTRACT_LITVM';
-// The commit of pox-smart-contract-litvm whose spec/ the suite-2 tests read.
-export const SPEC_COMMIT = 'c7e8f4a9';
-// The commit of pox-smart-contract-litvm whose spec/result-v5.json the result
-// tests read.
-export const RESULT_V5_COMMIT = '4ec996e6';
+// The commit of pox-smart-contract-litvm whose spec/ and abi/ the tests read:
+// the specification of the PoX 2.0 release.
+export const SPEC_COMMIT = '33153c03';
 export const MANIFEST = 'MANIFEST.sha256';
 export const REPOSITORY = fileURLToPath(new URL('../..', import.meta.url));
-// The directory of the local copies of each commit's spec/ files.
-export const COPY_DIRS = {
-  [SPEC_COMMIT]: fileURLToPath(new URL('../spec/', import.meta.url)),
-  [RESULT_V5_COMMIT]: fileURLToPath(new URL('../fixtures/', import.meta.url))
-};
+// The directory under which each commit's local copies stand, one folder a
+// commit.
+export const COPY_ROOT = fileURLToPath(new URL('../spec/', import.meta.url));
 
 export const sha256Hex = (bytes) => createHash('sha256').update(bytes).digest('hex');
+
+// The directory of the local copies of `commit`'s spec/ files; its abi/
+// folder holds the copies of the commit's ABI files.
+export const copyDir = (commit) => path.join(COPY_ROOT, commit);
 
 // The checkout named by POX_SMART_CONTRACT_LITVM, else the first
 // pox-smart-contract-litvm beside this repository or beside a directory
@@ -70,15 +72,17 @@ export const manifestEntries = (text) => {
 };
 
 // The path of the local copy of spec/<name> at `commit`.
-export const copyPath = (name, commit) => path.join(COPY_DIRS[commit], name);
+export const copyPath = (name, commit) => path.join(copyDir(commit), name);
 
-// spec/<name> at `commit` as { bytes, file, local }: its local copy, else the
-// checkout's; null where neither holds it.
-const found = (name, commit) => {
-  const file = copyPath(name, commit);
+// The path of the local copy of abi/<name> at `commit`.
+export const abiCopyPath = (name, commit) => path.join(copyDir(commit), 'abi', name);
+
+// `<folder>/<name>` at `commit` as { bytes, file, local }: its local copy at
+// `file`, else the checkout's; null where neither holds it.
+const found = (folder, name, commit, file) => {
   if (existsSync(file)) return { bytes: readFileSync(file), file, local: true };
   const checkout = litvmCheckout();
-  const bytes = checkout ? shownAt(checkout, `spec/${name}`, commit) : null;
+  const bytes = checkout ? shownAt(checkout, `${folder}/${name}`, commit) : null;
   return bytes === null ? null : { bytes, file, local: false };
 };
 
@@ -104,7 +108,7 @@ const manifests = new Map();
 // checkout's (then written to the local copy); null where neither holds it.
 export const specManifest = (commit) => {
   if (manifests.has(commit)) return manifests.get(commit);
-  const manifest = found(MANIFEST, commit);
+  const manifest = found('spec', MANIFEST, commit, copyPath(MANIFEST, commit));
   const entries = manifest === null ? null : manifestEntries(manifest.bytes.toString('latin1'));
   if (manifest !== null) keep(manifest);
   manifests.set(commit, entries);
@@ -120,7 +124,7 @@ const loaded = new Map();
 export const specBytes = (name, commit = SPEC_COMMIT) => {
   const key = `${commit}:${name}`;
   if (loaded.has(key)) return loaded.get(key);
-  const file = found(name, commit);
+  const file = found('spec', name, commit, copyPath(name, commit));
   if (file !== null) {
     const entries = specManifest(commit);
     if (entries === null || sha256Hex(file.bytes) !== entries[name]) {
@@ -149,4 +153,28 @@ export const specOrSkip = (t, name, commit = SPEC_COMMIT) => {
   const json = specJson(name, commit);
   if (json === null) t.skip(notHeld(commit));
   return json;
+};
+
+// The bytes of abi/<name> at `commit`, its local copy else the checkout's
+// (then written to the local copy), held to `sha256`; null where neither
+// holds it. Bytes of another SHA-256 throw.
+export const abiBytes = (name, sha256, commit = SPEC_COMMIT) => {
+  const file = found('abi', name, commit, abiCopyPath(name, commit));
+  if (file === null) return null;
+  if (sha256Hex(file.bytes) !== sha256) {
+    throw new Error(`${file.local ? file.file : `abi/${name}`} at ${commit} does not hash to ${sha256}`);
+  }
+  keep(file);
+  return file.bytes;
+};
+
+// The parsed JSON of abi/<name> at `commit` for test context `t`, held to
+// `sha256`, or null after t.skip() naming what is missing.
+export const abiOrSkip = (t, name, sha256, commit = SPEC_COMMIT) => {
+  const bytes = abiBytes(name, sha256, commit);
+  if (bytes === null) {
+    t.skip(notHeld(commit));
+    return null;
+  }
+  return JSON.parse(bytes.toString('utf8'));
 };

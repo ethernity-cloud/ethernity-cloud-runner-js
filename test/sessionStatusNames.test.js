@@ -1,14 +1,14 @@
 // SESSION_STATUS_NAMES names the session status byte of a v5 result (field 11)
 // exactly as constants.sessionStatusCodes of pox-smart-contract-litvm
-// spec/result-v5.json at RESULT_V5_COMMIT (test/helpers/litvmSpec.js) does,
+// spec/result-v5.json at SPEC_COMMIT (test/helpers/litvmSpec.js) does,
 // with transferred 6 and transfer-forced 7, and the fixture's handover
 // examples carry those two statuses.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { SESSION_STATUS_NAMES } from '../session.js';
-import { RESULT_V5_COMMIT, specOrSkip } from './helpers/litvmSpec.js';
+import { specOrSkip } from './helpers/litvmSpec.js';
 
-const resultV5 = (t) => specOrSkip(t, 'result-v5.json', RESULT_V5_COMMIT);
+const resultV5 = (t) => specOrSkip(t, 'result-v5.json');
 
 test('the session status names are the fixture table inverted', (t) => {
   const fixture = resultV5(t);

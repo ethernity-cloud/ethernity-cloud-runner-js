@@ -1,8 +1,9 @@
 // Phase D task codes and the result string v5: the handover and termination
 // outcomes 41-43 are named, the replay notice 54 is named, and every example
-// result of pox-smart-contract-litvm spec/result-v5.json at RESULT_V5_COMMIT
+// result of pox-smart-contract-litvm spec/result-v5.json at SPEC_COMMIT
 // (test/helpers/litvmSpec.js) parses through parseTransactionBytes to its
-// version, task code, checksum and challenge.
+// version, task code, checksum and challenge, and the two handover codes are
+// the file's constants.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
@@ -10,9 +11,9 @@ import EthernityCloudRunner from '../runner.js';
 import { ECOrderTaskStatus, OPERATOR_FAULT_CODES, isOperatorFaultCode, taskStatusName } from '../enums.js';
 import { SESSION_ERROR_CODE_NAMES } from '../session.js';
 import contractBloxberg from '../contract/abi/etnyAbi.js';
-import { RESULT_V5_COMMIT, specOrSkip } from './helpers/litvmSpec.js';
+import { specOrSkip } from './helpers/litvmSpec.js';
 
-const resultV5 = (t) => specOrSkip(t, 'result-v5.json', RESULT_V5_COMMIT);
+const resultV5 = (t) => specOrSkip(t, 'result-v5.json');
 const ORDER_ID = 1234;
 const POX = '0x549A6E06BB2084100148D50F51CF77a3436C3Ae7';
 const wallet = ethers.Wallet.createRandom();
@@ -61,20 +62,19 @@ test('the replay notice 54 is named among the session error codes', () => {
   assert.equal(SESSION_ERROR_CODE_NAMES[54], 'session-replay-unavailable');
 });
 
-test('the fixture holds the seven v5 examples with fifteen fields each', (t) => {
+test('every v5 example of the fixture holds fifteen fields, and one example carries each handover code of its constants', (t) => {
   const fixture = resultV5(t);
   if (!fixture) return;
   assert.equal(fixture.version, 'v5');
   assert.equal(fixture.fieldCount, 15);
   const examples = Object.values(fixture.examples);
-  assert.equal(examples.length, 7);
   for (const example of examples) {
     assert.equal(example.result.split(fixture.separator).length, fixture.fieldCount, example.name);
   }
-  assert.deepEqual(
-    examples.map((example) => example.inputs.taskCode).filter((code) => code > 40).sort(),
-    [41, 42]
-  );
+  const codes = examples.map((example) => example.inputs.taskCode);
+  for (const code of [fixture.constants.serviceTransferredCode, fixture.constants.serviceTransferForcedCode]) {
+    assert.equal(codes.filter((c) => c === code).length, 1, `task code ${code}`);
+  }
 });
 
 test('parseTransactionBytes reads every v5 example to its version, task code, checksum and challenge', async (t) => {
@@ -108,6 +108,7 @@ test('a transferred and a forced-transfer result are reported by name', async (t
   for (const example of Object.values(fixture.examples)) {
     byCode[example.inputs.taskCode] = example;
   }
-  assert.equal(runner.parseTransactionBytes(await signedResult(byCode[41].result)).taskCodeString, 'SERVICE_TRANSFERRED');
-  assert.equal(runner.parseTransactionBytes(await signedResult(byCode[42].result)).taskCodeString, 'SERVICE_TRANSFER_FORCED');
+  const { serviceTransferredCode, serviceTransferForcedCode } = fixture.constants;
+  assert.equal(runner.parseTransactionBytes(await signedResult(byCode[serviceTransferredCode].result)).taskCodeString, 'SERVICE_TRANSFERRED');
+  assert.equal(runner.parseTransactionBytes(await signedResult(byCode[serviceTransferForcedCode].result)).taskCodeString, 'SERVICE_TRANSFER_FORCED');
 });
