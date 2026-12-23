@@ -5,14 +5,13 @@ import {
   formatDate,
   generateClientChallenge,
   generateWallet,
-  isAddress,
-  isNullOrEmpty,
+  LOG_RANGE_BLOCKS,
   normalizeNodeAddress,
   parseTransactionBytes,
   providerMessage,
   queryFilterChunked,
   READ_ATTEMPTS,
-  retryRead,
+  READ_RETRY_MS,
   waitForReceipt
 } from './utils.js';
 import { sha256 } from './crypto.js';
@@ -26,9 +25,7 @@ export { configureResultKeyStore, openResultKeyStore, resultKeyName } from './re
 export { KeySetRefusedError } from './keySet.js';
 import { inputString, payloadString, readSuitePrefix } from './suitePrefix.js';
 import { proofKey, v6tCheck } from './proofTags.js';
-import { contractRunners, resolveWalletContext } from './walletContext.js';
-import EcldContract from './contract/operation/ecldContract.js';
-import ImageRegistryContract from './contract/operation/imageRegistryContract.js';
+import { resolveWalletContext } from './walletContext.js';
 import ESRContract from './contract/operation/esrContract.js';
 import { StateCache, parseResultEnvelope } from './stateCache.js';
 import { EthernityCloudSession } from './session.js';
@@ -50,11 +47,15 @@ import {
 } from './enums.js';
 import PoxContract, { deploymentOf } from './contract/operation/poxContract.js';
 import { OLDER_CALLS_ABI } from './contract/abi/olderCallsAbi.js';
+import { PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS, REGISTRY_ABI } from './contract/abi/poxAbi.js';
 import { ChainReads, Clock } from './chainReads.js';
-import { Sender } from './sends.js';
+import { Sender, runEnded } from './sends.js';
+import {
+  CLAIMS_ON, NO_COMMITS, QUOTE_PAGE, QUOTE_PAGE_DEFAULT, T3, TermsReads, TermsRefused, addTerms, addedBy, bidOfQuote,
+  blockAtTime, epcUnits, escrowOf, fileMaxBytes, recordsText, settingsOf
+} from './requestTerms.js';
 import PolygonProtocolContract from './contract/operation/polygonProtocolContract.js';
-import { requestEscrow } from './contract/operation/requestTerms.js';
-import { REGISTRY_KEY_SET_ABI, readKeySets, resolveKeyStore } from './keySet.js';
+import { readKeySets, resolveKeyStore } from './keySet.js';
 
 // Deep, browser-safe object dump for DEBUG events. Replaces node's util.inspect
 // so the runner no longer pulls in the `util` polyfill — that polyfill does
@@ -158,41 +159,21 @@ export const orderStartVerdict = (rows, orderId, block, windowEnd) => {
   return block > windowEnd ? 'late' : 'waiting';
 };
 
-// The V2 terms of a run, options.v2 of run() and runSession(), as bigints:
-// maxPricePerCuHourWei (the most paid per CU-hour, token weis), maxGflops (the
-// largest node paid for, in GFLOPS, one CU being 100 GFLOPS; 0 for any node),
-// relaysPerHour and gasLevel (1e18 fixed) of the chain fee, and escrowWei, the
-// escrow the PoX 2.0 pulls at addDORequestV2 (the work, maxPricePerCuHourWei x
-// maxGflops / 100 x the duration's hours, with the pricing's gflopsMaxDefault
-// for maxGflops 0, plus the publishers' and the network's fees on it, plus the
-// chain fee), which the run approves on the token before the request. Each
-// field is a bigint, a string of decimal digits (surrounding whitespace
-// allowed) or a safe integer; the empty string, a boolean and a hex string are
-// refused. Null when `v2` is not given.
-export const V2_TERM_FIELDS = ['maxPricePerCuHourWei', 'maxGflops', 'relaysPerHour', 'gasLevel', 'escrowWei'];
-export const v2TermsOf = (v2) => {
-  if (v2 === undefined || v2 === null) return null;
-  if (typeof v2 !== 'object') throw new TypeError('options.v2 must be an object with the V2 terms');
-  const terms = {};
-  for (const field of V2_TERM_FIELDS) {
-    const value = v2[field];
-    let parsed;
-    if (typeof value === 'bigint') {
-      parsed = value;
-    } else if (typeof value === 'string' && /^\d+$/.test(value.trim())) {
-      parsed = BigInt(value.trim());
-    } else if (typeof value === 'number' && Number.isSafeInteger(value)) {
-      parsed = BigInt(value);
-    } else {
-      throw new TypeError(`options.v2.${field} must be an integer (a bigint, a decimal string or a safe integer)`);
-    }
-    if (parsed < 0n) throw new TypeError(`options.v2.${field} must not be negative`);
-    terms[field] = parsed;
-  }
-  if (terms.maxPricePerCuHourWei === 0n) throw new TypeError('options.v2.maxPricePerCuHourWei must be above 0');
-  if (terms.escrowWei === 0n) throw new TypeError('options.v2.escrowWei must be above 0');
-  return terms;
-};
+// The VERSION() of the PoX of this release (Ethernity20.sol).
+export const RELEASE_VERSION = '2.0';
+// The bit of suitesAdmitted() that admits suite 2: bit s - 1 for suite s.
+export const SUITE2_BIT = 2;
+// The contracts the PoX names, by the record's key and the PoX's function.
+export const RELEASE_POINTERS = [
+  ['imageRegistry', 'imageRegistryAddress'], ['stateRegistry', 'stateRegistryAddress'], ['approvals', 'approvalsAddress'],
+  ['matching', 'matchingAddress'], ['pricing', 'pricingAddress'], ['reader', 'readerAddress'],
+  ['reservationBroker', 'reservationBrokerAddress']
+];
+// The chain time back from the head in which the wallet's open requests are
+// told before an add (requestTerms.T3).
+export const OPEN_REQUESTS_SECONDS = 7200;
+// The requests the runners of this process hold, as '<chain id>|<pox>|<id>'.
+const HELD_REQUESTS = new Set();
 
 // Whether the runner reads result.txt of a result whose signer passed, by its
 // task code. Under CONFIG_ERROR (32) it does not: an order whose challenge
@@ -336,7 +317,6 @@ class EthernityCloudRunner extends EventTarget {
     const deployment = deploymentOf(this.entry, this.contracts);
     this.networkConfig = this.entry;
     this.pox = new PoxContract(this.entry, wc, deployment);
-    this.tokenContract = deployment ? new EcldContract(deployment.token, wc, this.entry.tokenName) : null;
     this.protocolContract = deployment ? new PolygonProtocolContract(deployment.pox, wc) : null;
   }
 
@@ -389,15 +369,17 @@ class EthernityCloudRunner extends EventTarget {
   // submission, empty at its start. The gate fills the PoX's contracts, the
   // images and their key sets; the request fills its binding (chain id, PoX,
   // account), its secrets, its challenge, its files, its add and its order.
-  // `base` gives what the caller asked for: the resources and terms, the
-  // securelock's and the trustedzone's names, the node asked for, the input,
-  // whether it is a session's.
-  newRecord({ resources = null, terms = null, secureLock = null, trustedZone = null, node = '', inputData = null, session = false } = {}) {
+  // `base` gives what the caller asked for: the resources and the settings
+  // of the request (requestTerms.settingsOf), the securelock's and the
+  // trustedzone's names, the node asked for, the input, whether it is a
+  // session's. checkTerms fills the terms the PoX's reads give.
+  newRecord({ resources = null, settings = null, secureLock = null, trustedZone = null, node = '', inputData = null, session = false } = {}) {
     return {
       storage: this.storage,
       poxContract: this.pox || null,
       resources,
-      terms,
+      settings,
+      terms: null,
       session,
       inputData,
       chainId: null,
@@ -436,171 +418,244 @@ class EthernityCloudRunner extends EventTarget {
   }
 
 
-  // The wallet's token balance against the request's escrow: a V2 request's
-  // escrowWei, or a legacy request's taskPrice x validators x duration tokens
-  // (requestEscrow), the amount the PoX pulls or requires the balance to
-  // cover. The wallet's address is resolved once, before the read: a browser
-  // wallet whose account is not connected yet is asked for it here, and a
-  // refused request is thrown as it is, asked no second time. The balance is
-  // then read up to READ_ATTEMPTS times (utils.retryRead), each failed try a
-  // WARNING event; when every try fails the last try's error, which names
-  // the token, the wallet and the provider's message
-  // (tokenBalance.readTokenBalance), is thrown as it is: a wallet whose
-  // balance cannot be read is never reported as empty.
-  async checkWalletBalance(record) {
-    this.dispatchECEvent('Checking wallet balance....');
-    const wallet = await this.tokenContract.getSigner().getAddress();
-    const balance = await retryRead(() => this.tokenContract.getBalance(wallet), {
-      onError: (error, attempt) =>
-        this.dispatchECEvent(`Wallet balance read failed (try ${attempt} of ${READ_ATTEMPTS}), retrying: ${error.message}`, ECLog.WARNING)
-    });
-    if (record.terms) {
-      // A V2 request's escrow is a wei figure, compared in wei.
-      if (ethers.parseEther(String(balance)) < record.terms.escrowWei) {
-        throw new Error(`Insufficient wallet balance (${balance} tokens for an escrow of ${ethers.formatEther(record.terms.escrowWei)})`);
-      }
-      return;
-    }
-    const escrow = requestEscrow(record.resources);
-    if (parseInt(balance, 10) < escrow) {
-      throw new Error(`Insufficient wallet balance (${balance}/${escrow})`);
-    }
-  }
-
-  // The out-of-service message of this run's protocol contract, or null. A
-  // protocol contract class with storageAdmission (PolygonProtocolContract)
-  // answers the storage the contract names and whether that storage lists
-  // the contract as an allowed caller. The storage refuses every call, reads
-  // included, made through a contract it does not list, and its owner takes
-  // a contract off the list when another one replaces it: the message names
-  // the contract and the storage and advises the release that carries the
-  // network's current contract. Null when the storage lists the contract,
-  // when its answer cannot be read, and for a class without storageAdmission
-  // (BloxbergProtocolContract, the token's own proxy). The one diagnosis of
-  // a read the protocol contract fails, which verifyProtocol and
-  // nodeCheckFailure share.
-  async outOfServiceMessage() {
-    const protocol = this.protocolContract;
-    const admission = typeof protocol.storageAdmission === 'function' ? await protocol.storageAdmission() : null;
-    if (!admission || admission.admitted !== false) return null;
-    const address = await protocol.getContract().getAddress();
-    return `The protocol contract ${address} is out of service: its storage ${admission.storage} does not list it as an allowed caller, so every call through it is refused. That is the state of a contract another one has replaced: upgrade @ethernity-cloud/runner to a release that carries the network's current contract.`;
-  }
-
-  // The protocol check of a run, made before anything is sent: the PoX's
-  // _getOrdersCount, a read every PoX generation carries, which a PoX apart
-  // from the token (PolygonProtocolContract) answers from the storage it
-  // names. A read that answers lets the run go on. A read that fails
-  // on a contract its storage does not list (outOfServiceMessage) throws
-  // that message at once, with no other try: the run ends before
-  // checkAllowance sends an approval for that contract. Any other failure is
-  // taken as possibly transient, as checkWalletBalance takes a failed
-  // balance read: the read is tried up to READ_ATTEMPTS times, READ_RETRY_MS
-  // apart (utils.retryRead), each failed try before the last a WARNING
-  // event, and when every try fails the error names the contract and the
-  // provider's message (utils.providerMessage). Both errors carry the failed
-  // read's error as their cause.
-  async verifyProtocol() {
-    this.dispatchECEvent('Checking the protocol contract...');
-    const contract = this.protocolContract.getContract();
-    // One try, as retryRead takes it: null when the order count is read; the
-    // out-of-service Error when the read fails on a contract its storage
-    // does not list, an answer that ends the tries; any other failure is
-    // thrown, to be tried again.
-    const read = async () => {
+  // A read a request depends on: `read` tried READ_ATTEMPTS times
+  // READ_RETRY_MS apart on the runner's clock, the last error thrown after
+  // that; a run close() ended ends it with ECError.CLOSED.
+  async readBeforeRequest(read) {
+    for (let attempt = 1; ; attempt += 1) {
+      if (this.closed) throw runEnded();
       try {
-        await contract._getOrdersCount();
-        return null;
+        return await read();
       } catch (error) {
-        const message = await this.outOfServiceMessage();
-        if (!message) throw error;
-        return new Error(message, { cause: error });
+        if (attempt >= READ_ATTEMPTS || error.code === ECError.CLOSED) throw error;
       }
-    };
-    let outOfService;
+      await this.clock.sleep(READ_RETRY_MS / 1000);
+    }
+  }
+
+  // The check of the PoX before anything of a request is sent, made at one
+  // block, the head read first: VERSION() is RELEASE_VERSION, erc20Address()
+  // is the deployment's token and suitesAdmitted() holds SUITE2_BIT; then the
+  // contracts the PoX names (RELEASE_POINTERS), kept in `record` and
+  // answered. The reads are tried as the reads before a request are; a read
+  // no try answers throws naming the PoX and the provider's message, and
+  // each refusal names what was read; each message says nothing was sent.
+  async verifyProtocol(record = this.newRecord()) {
+    this.dispatchECEvent('Checking the protocol contract...');
+    const { pox: poxAddress, token: tokenAddress } = this.pox.requireDeployment();
+    const pox = this.pox.getContract();
+    const reads = this.chainReads();
+    let version;
+    let token;
+    let suites;
+    let named;
     try {
-      outOfService = await retryRead(read, {
-        onError: (error, attempt) =>
-          this.dispatchECEvent(`Protocol contract read failed (try ${attempt} of ${READ_ATTEMPTS}), retrying: ${providerMessage(error)}`, ECLog.WARNING)
+      [version, token, suites, named] = await this.readBeforeRequest(async () => {
+        const block = (await reads.head()).number;
+        const words = [
+          await reads.call(block, pox, 'VERSION'),
+          await reads.call(block, pox, 'erc20Address'),
+          await reads.call(block, pox, 'suitesAdmitted')
+        ];
+        const addresses = {};
+        for (const [key, name] of RELEASE_POINTERS) addresses[key] = ethers.getAddress(await reads.call(block, pox, name));
+        return [...words, addresses];
       });
     } catch (error) {
-      throw new Error(
-        `The protocol contract ${await contract.getAddress()} did not answer the read of its order count (${providerMessage(error)}).`,
-        { cause: error }
-      );
+      if (error.code === ECError.CLOSED) throw error;
+      throw new Error(`The PoX ${poxAddress} did not answer the reads of its version, its token and its suites (${providerMessage(error)}). Nothing was sent.`, { cause: error });
     }
-    if (outOfService) throw outOfService;
-  }
-
-  async verifyNodeAddress(nodeAddress) {
-    this.dispatchECEvent('Verifying node address...');
-    const node = normalizeNodeAddress(nodeAddress);
-    if (!await this.isNodeOperatorAddress(node)) {
-      throw new Error('Invalid node operator address');
+    if (version !== RELEASE_VERSION) {
+      throw new Error(`The PoX ${poxAddress} answers VERSION() '${version}', not '${RELEASE_VERSION}': it is no PoX of this release. Nothing was sent.`);
     }
-    // The node the caller asked for, '' for any: every DO request of this
-    // run, a resubmission included, is pinned to it.
-    return node;
+    if (String(token).toLowerCase() !== tokenAddress.toLowerCase()) {
+      throw new Error(`The PoX ${poxAddress} names the token ${token} (erc20Address()), not ${tokenAddress}, the token of ${this.entry.name}. Nothing was sent.`);
+    }
+    if ((Number(suites) & SUITE2_BIT) === 0) {
+      throw new Error(`The PoX ${poxAddress} admits the suites 0x${Number(suites).toString(16).padStart(2, '0')} (suitesAdmitted()), and not suite 2, which this release seals. Nothing was sent.`);
+    }
+    record.contracts = named;
+    return named;
   }
 
-  async initializeImageRegistry(record) {
-    this.dispatchECEvent('Checking image registry...');
-    const registryAddress =
-      (this.networkConfig && this.networkConfig.imageRegistry &&
-        this.networkConfig.imageRegistry.PYNITHY) || undefined;
-    const imageRegistry = new ImageRegistryContract(
-      this.networkAddress,
-      record.trustedZone.name,
-      this.walletContext,
-      registryAddress
-    );
-    await this.getEnclaveDetails(record, imageRegistry);
-    await this.readEnclaveKeySet(record, imageRegistry);
-  }
-
-  // The gate of a request (keySet.readKeySets): the suite-2 key sets of the
-  // securelock image and of the trustedzone image, read in the Image
-  // Registry and, on a network that is not -unsafe, held to the validators'
-  // records in the key store the PoX's approvals contract names. Records the
-  // trustedzone's { publicKey, keyVersion }, which every seal of the request
-  // is made to; throws keySet.KeySetRefusedError, naming each refused image
-  // and why, before anything is sealed or sent.
-  async readEnclaveKeySet(record, imageRegistry) {
+  // The newest certified images of the request's securelock and trustedzone
+  // at VERSION, read at one block through the image registry the PoX names,
+  // then the gate of their suite-2 key sets (keySet.readKeySets) at the same
+  // block, on that registry and on the key store the PoX's approvals
+  // contract leads to; recorded in `record`. A read that fails fills nothing
+  // and ends the attempt; a key set the gate refuses throws
+  // keySet.KeySetRefusedError before anything is sealed or sent.
+  async readImages(record) {
+    this.dispatchECEvent(`Checking the images ${record.secureLock.name} and ${record.trustedZone.name} in the registry...`);
+    const address = record.contracts.imageRegistry;
+    const registry = this.pox.at(address, REGISTRY_ABI);
+    const reads = this.chainReads();
+    let block;
+    let image;
+    let zone;
+    try {
+      [block, image, zone] = await this.readBeforeRequest(async () => {
+        const at = (await reads.head()).number;
+        return [
+          at,
+          await reads.call(at, registry, 'getLatestImageVersionPublicKey', record.secureLock.name, VERSION),
+          await reads.call(at, registry, 'getLatestTrustedZoneImageCertPublicKey', record.trustedZone.name, VERSION)
+        ];
+      });
+    } catch (error) {
+      if (error.code === ECError.CLOSED) throw error;
+      throw new Error(`The image registry ${address} did not give the newest certified images of ${record.secureLock.name} and ${record.trustedZone.name} at ${VERSION} (${providerMessage(error)}). Nothing was sent.`, { cause: error });
+    }
+    this.dispatchECEvent(`ENCLAVE_IMAGE_IPFS_HASH:${image[0]}`, ECLog.DEBUG);
+    this.dispatchECEvent(`TRUSTEDZONE_IMAGE_IPFS_HASH:${zone[0]}`, ECLog.DEBUG);
+    this.dispatchECEvent(`ENCLAVE_DOCKER_COMPOSE_IPFS_HASH:${image[2]}`, ECLog.DEBUG);
     this.dispatchECEvent('Checking the suite-2 key sets of the images...');
-    const provider = imageRegistry.getProvider();
-    const registry = new ethers.Contract(await imageRegistry.getContract().getAddress(), REGISTRY_KEY_SET_ABI, provider);
-    record.trustedZone.keySet = await readKeySets({
+    const provider = this.pox.getProvider();
+    const keySet = await readKeySets({
       registry,
-      keyStore: () => resolveKeyStore(this.pox.requireDeployment().pox, provider),
-      securelockHash: record.secureLock.imageHash,
-      trustedzoneHash: record.trustedZone.imageHash,
-      unsafe: this.isUnsafe()
+      keyStore: () => resolveKeyStore(record.contracts.approvals, provider, block),
+      securelockHash: image[0],
+      trustedzoneHash: zone[0],
+      unsafe: this.isUnsafe(),
+      blockTag: block
     });
-    this.dispatchECEvent(`Suite-2 key sets accepted; sealing to the trustedzone's key version ${record.trustedZone.keySet.keyVersion}`);
+    record.secureLock.imageHash = image[0];
+    record.secureLock.compose = image[2];
+    record.trustedZone.imageHash = zone[0];
+    record.trustedZone.certificate = zone[1];
+    record.trustedZone.keySet = keySet;
+    this.dispatchECEvent(`Suite-2 key sets accepted; sealing to the trustedzone's key version ${keySet.keyVersion}`);
   }
 
-  async initializeWeb3Connection() {
-    await this.tokenContract.initialize();
-    if (!await this.handleWeb3Connection()) {
-      throw new Error('Unable to connect to Web3');
+  // The reads of a request's terms on the runner's PoX and the contracts it
+  // names (record.contracts, verifyProtocol).
+  termsReads(record) {
+    return new TermsReads(this.chainReads(), this.pox.getContract(), this.pox.getToken(), (address, abi) => this.pox.at(address, abi), record.contracts);
+  }
+
+  // The reads of the request's terms at one block, the head read first,
+  // before anything of the request is sealed or sent (tried as the reads
+  // before a request are): claimsOn() of the PoxMatching the PoX names, the
+  // pricing's params(), the securelock image's records and EPC units, the
+  // matching's mark of the image, a pinned node's standing, the price of
+  // quote() and the parameter sets. What is read is told: the image's
+  // records, the bid where none was given, the run that declares no commits,
+  // and each request of this wallet of the last two hours that is still
+  // open (requestTerms.T3). Refused before anything is sent
+  // (requestTerms.TermsRefused, or an Error where the network serves
+  // requests by claims): settings the add would revert on, an EPC above its
+  // bound, a marked image without options.allowMarkedImage, a pinned node
+  // that gets no order. The terms are kept in record.terms.
+  async checkTerms(record) {
+    const terms = record.settings;
+    const reads = this.termsReads(record);
+    const registry = this.pox.at(record.contracts.imageRegistry, REGISTRY_ABI);
+    const node = record.requestedNode;
+    const image = record.secureLock.imageHash;
+    const [head, claims, params, [records, imageUnits], marked, nodeRefusal, price, sets] = await this.readBeforeRequest(async () => {
+      const at = await reads.reads.head();
+      const block = at.number;
+      return [at, await reads.claimsOn(block), await reads.params(block), await reads.image(block, registry, image),
+        await reads.marked(block, image), node ? await reads.nodeRefusal(block, node, at.timestamp) : null,
+        await reads.price(block), await reads.parameterSets(block)];
+    });
+    if (claims) throw new Error(CLAIMS_ON);
+    this.dispatchECEvent(recordsText(image, records));
+    const memory = Math.max(terms.memory, Number(records[3]));
+    const epc = epcUnits(imageUnits, terms.epcMiB);
+    if (marked && !terms.allowMarkedImage) {
+      throw new TermsRefused(`the network's matching marks the image ${image} (imageHealth); options.allowMarkedImage true takes it`);
+    }
+    if (nodeRefusal !== null) throw new TermsRefused(nodeRefusal);
+    let { bid } = terms;
+    if (bid === null) {
+      bid = bidOfQuote(price, terms.headroom);
+      this.dispatchECEvent(`No bid was given: the bid is the quote's price of ${price} wei a CU-hour and ${terms.headroom} % of it, ${bid} wei.`, ECLog.WARNING);
+    }
+    addTerms(terms, epc, memory, bid, ['', '', '', ''], false, Number(params[PARAM_GFLOPS_MAX]), Number(params[PARAM_MAX_ORDER_HOURS]));
+    for (const key of terms.passedOver) {
+      if (key === 'validators' && terms.instances !== 1) continue;
+      this.dispatchECEvent(`The setting ${key} is passed over: a request of this release takes neither a task price nor validators of its own.`, ECLog.WARNING);
+    }
+    if (terms.commits === 0) this.dispatchECEvent(NO_COMMITS, ECLog.WARNING);
+    record.terms = {
+      settings: terms, memory, epc, bid, reads,
+      gflopsMax: Number(params[PARAM_GFLOPS_MAX]), maxOrderHours: Number(params[PARAM_MAX_ORDER_HOURS]),
+      gflopsDefault: Number(params[PARAM_GFLOPS_MAX_DEFAULT]), fileMaxBytes: fileMaxBytes(sets, head.timestamp)
+    };
+    await this.tellOpenRequests(reads, head);
+  }
+
+  // requestTerms.T3 for each request of this wallet added in the last
+  // OPEN_REQUESTS_SECONDS of chain time that is AVAILABLE or whose order is
+  // OPEN and that no runner of this process holds; a read that fails tells
+  // nothing.
+  async tellOpenRequests(reads, head) {
+    try {
+      const wallet = await this.pox.getSigner().getAddress();
+      const start = await blockAtTime(reads.reads, head.timestamp - OPEN_REQUESTS_SECONDS, head);
+      const ids = await addedBy(this.pox.getContract(), wallet, start, head.number, LOG_RANGE_BLOCKS);
+      const held = new Set([...HELD_REQUESTS].filter((key) => key.startsWith(`${this.requestsKey()}|`)).map((key) => Number(key.split('|').pop())));
+      for (const [id, escrow] of await reads.openRequests(head.number, ids, held)) this.dispatchECEvent(T3(id, escrow), ECLog.WARNING);
+    } catch (error) {
+      this.dispatchECEvent(`The open requests of this wallet were not read (${providerMessage(error)})`, ECLog.DEBUG);
     }
   }
 
-  async checkAllowance(record) {
-    // The PoX pulls the DO request's escrow from the wallet with
-    // transferFrom, so the wallet's allowance for it on the token is raised
-    // to the escrow first when it is below it.
-    this.dispatchECEvent('Checking allowance on the current wallet...');
-    const escrow = record.terms ? ethers.formatEther(record.terms.escrowWei) : String(requestEscrow(record.resources));
-    const covered = await this.tokenContract.checkAndSetAllowance(
-      this.pox.requireDeployment().pox,
-      escrow,
-      (message) => this.dispatchECEvent(message)
-    );
-    if (!covered) {
-      throw new Error('Allowance approval failed');
+  // The chain and the PoX a request id of this runner names.
+  requestsKey() {
+    return `${this.entry.chainId}|${this.pox.requireDeployment().pox.toLowerCase()}`;
+  }
+
+  // What a run of `resources` on the securelock `secureLock` would take,
+  // read at one block, the head read first, and nothing sent: the
+  // trustedzone is options.trustedZoneEnclave, the network's where none is
+  // given; { pricePerCuHourWei, the first value of the reader's quote();
+  // bidWei, the bid of options.v2 or that price and the execution object's
+  // headroomPercent of it, rounded down; lowestBidWei, the lowest bid at
+  // which a listed node matches (null where the PoX names no PoxMatching or
+  // no node is listed); escrowWei and its parts (requestTerms.escrowOf);
+  // servingGas, the gas units of the chain fee (chainFeeOf's third value) }.
+  // requestTerms.TermsRefused for settings the release does not take, before
+  // any read; a read that fails throws its error.
+  async quoteTask(resources, secureLock, options = {}) {
+    const terms = settingsOf(resources, options, false);
+    await this.resolveNetworkContext();
+    const trustedZone = this.selectTrustedZone(options && options.trustedZoneEnclave);
+    const record = this.newRecord({ secureLock, trustedZone });
+    await this.verifyProtocol(record);
+    const reads = this.termsReads(record);
+    const registry = this.pox.at(record.contracts.imageRegistry, REGISTRY_ABI);
+    const block = (await reads.reads.head()).number;
+    const [image, , compose] = await reads.call(block, registry, 'getLatestImageVersionPublicKey', secureLock, VERSION);
+    const params = await reads.params(block);
+    const [records, imageUnits] = await reads.image(block, registry, image);
+    const memory = Math.max(terms.memory, Number(records[3]));
+    const epc = epcUnits(imageUnits, terms.epcMiB);
+    const price = await reads.price(block);
+    const bid = terms.bid !== null ? terms.bid : bidOfQuote(price, terms.headroom);
+    const [networkFee, validatorFee, publisher] = await reads.fees(block, `${VERSION}:${image}:${trustedZone}:${compose}::`);
+    const [chainFee, servingGas] = await reads.chainFee(block, terms);
+    const [escrow, parts] = escrowOf(bid, terms.maxGflops, Number(params[PARAM_GFLOPS_MAX_DEFAULT]), terms.hours, networkFee, validatorFee, publisher, chainFee);
+    const page = QUOTE_PAGE[this.entry.specName] || QUOTE_PAGE_DEFAULT;
+    return {
+      pricePerCuHourWei: price,
+      bidWei: bid,
+      lowestBidWei: await reads.lowestBid(block, terms, memory, epc, trustedZone, page),
+      escrowWei: escrow,
+      parts,
+      servingGas
+    };
+  }
+
+  // The wallet's connection: a browser wallet (window.ethereum) is asked for
+  // its accounts, and a signer that gives no account refuses the run.
+  async connect() {
+    if (this.walletContext && this.walletContext.usesWindowEthereum) {
+      await this.pox.getProvider().send('eth_requestAccounts', []);
     }
-    this.dispatchECEvent('Allowance check completed.');
+    const signer = this.pox.getSigner();
+    if (!signer || !(await signer.getAddress())) throw new Error('Unable to connect to Web3');
   }
 
   // The run of a task: an attempt after another while the one before failed
@@ -629,8 +684,9 @@ class EthernityCloudRunner extends EventTarget {
 
   // One attempt of a task, its request recorded in `record`.
   async processTaskAttempt(record, code) {
-    await this.initializeImageRegistry(record);
-    await this.checkAllowance(record);
+    await this.verifyProtocol(record);
+    await this.readImages(record);
+    await this.checkTerms(record);
     record.clientChallenge = generateClientChallenge();
     const imageMetadata = await this.getV3ImageMetadata(record);
     const codeMetadata = await this.getV3CodeMetadata(record, code);
@@ -712,56 +768,6 @@ class EthernityCloudRunner extends EventTarget {
     return trustedZoneEnclave || this.entry.trustedZone;
   }
 
-  // The newest certified images of the request's securelock and trustedzone,
-  // recorded in `record`: a read that fails fills nothing and ends the
-  // attempt.
-  async getEnclaveDetails(record, imageRegistry) {
-    const details = await imageRegistry.getEnclaveDetailsV3(record.secureLock.name, VERSION, record.trustedZone.name);
-    if (!details) {
-      throw new Error(`The image registry did not give the newest certified images of ${record.secureLock.name} and ${record.trustedZone.name} at ${VERSION}. Nothing was sent.`);
-    }
-    const [imageHash, certificate, compose, trustedZoneHash] = details;
-    record.secureLock.imageHash = imageHash;
-    record.secureLock.compose = compose;
-    record.trustedZone.certificate = certificate;
-    record.trustedZone.imageHash = trustedZoneHash;
-    this.dispatchECEvent(`ENCLAVE_IMAGE_IPFS_HASH:${imageHash}`, ECLog.DEBUG);
-    this.dispatchECEvent(`TRUSTEDZONE_IMAGE_IPFS_HASH:${trustedZoneHash}`, ECLog.DEBUG);
-    this.dispatchECEvent(`ENCLAVE_PUBLIC_KEY:${certificate}`, ECLog.DEBUG);
-    this.dispatchECEvent(`ENCLAVE_DOCKER_COMPOSE_IPFS_HASH:${compose}`, ECLog.DEBUG);
-  }
-
-  getTokensFromFaucet = async () => {
-    const account = this.tokenContract.getCurrentWallet();
-    const balance = await this.tokenContract.getBalance(account);
-    if (parseInt(balance, 10) <= 100) {
-      const tx = await this.tokenContract.getFaucetTokens(account);
-      const transactionHash = tx.hash;
-      const isProcessed = await this.waitForTransactionToBeProcessed(this.tokenContract, transactionHash);
-      if (!isProcessed) {
-        return { success: false, message: 'Unable to create request, please check connectivity with Bloxberg node.' };
-      }
-      return { success: true };
-    }
-    return { success: true };
-  };
-
-  // The revert reason of a mined transaction: its call replayed at its block.
-  // eslint-disable-next-line class-methods-use-this
-  async getReason(contract, txHash) {
-    const provider = contract.getProvider();
-    const tx = await provider.getTransaction(txHash);
-    if (!tx) {
-      return 'Transaction hash not found';
-    }
-    try {
-      await provider.call({ to: tx.to, from: tx.from, data: tx.data, value: tx.value, blockTag: tx.blockNumber });
-      return '';
-    } catch (e) {
-      return (e.reason || e.shortMessage || e.message || '').trim();
-    }
-  }
-
   // Waits for `tx` to be mined and returns { receipt, result }, result being
   // the arguments of the protocolEvent it emitted. The receipt is polled by
   // utils.waitForReceipt: a reverted transaction ends the wait with an error,
@@ -781,22 +787,6 @@ class EthernityCloudRunner extends EventTarget {
     return { receipt: txReceipt, result: event.args };
   }
 
-
-  async handleWeb3Connection() {
-    try {
-      // eth_requestAccounts is a MetaMask connection prompt and is only
-      // meaningful for window.ethereum. With a raw key / injected signer the
-      // account is already known, and a public JsonRpcProvider rejects
-      // eth_requestAccounts, so skip it in that case.
-      if (!this.walletContext || this.walletContext.usesWindowEthereum) {
-        await this.tokenContract.getProvider().send('eth_requestAccounts', []);
-      }
-      const walletAddress = this.tokenContract.getCurrentWallet();
-      return walletAddress !== null && walletAddress !== undefined;
-    } catch (e) {
-      return false;
-    }
-  }
 
   async approveOrder(record) {
     while (true) {
@@ -1737,44 +1727,6 @@ class EthernityCloudRunner extends EventTarget {
     return { wallet, version: Number(onchain.version || 0), cid: onchain.cid || null };
   }
 
-  // Why the read of a node's DP requests failed, for the event and the error:
-  // the out-of-service message when the PoX's storage does not list it as an
-  // allowed caller (outOfServiceMessage); for any other failure the
-  // contract's address and the provider's message (utils.providerMessage:
-  // ethers reports "missing revert data" for an RPC error answer it reads no
-  // revert data from and for a browser wallet's rejection, and keeps the
-  // provider's own message in the error's info.error).
-  nodeCheckFailure = async (error) => {
-    const outOfService = await this.outOfServiceMessage();
-    if (outOfService) return outOfService;
-    const address = await this.protocolContract.getContract().getAddress();
-    return `Could not verify the node address: the protocol contract ${address} did not answer the read of the node's requests (${providerMessage(error)}).`;
-  };
-
-  isNodeOperatorAddress = async (nodeAddress) => {
-    if (isNullOrEmpty(nodeAddress)) return true;
-    if (isAddress(nodeAddress)) {
-      let isNode;
-      try {
-        isNode = await this.protocolContract.isNodeOperator(nodeAddress);
-      } catch (error) {
-        const message = await this.nodeCheckFailure(error);
-        this.status = ECStatus.ERROR;
-        this.dispatchECEvent(message);
-        throw new Error(message, { cause: error });
-      }
-      if (!isNode) {
-        this.status = ECStatus.ERROR;
-        this.dispatchECEvent('Introduced address is not a valid node operator address.');
-        throw new Error('Introduced address is not a valid node operator address.');
-      }
-      return true;
-    }
-    this.status = ECStatus.ERROR;
-    this.dispatchECEvent('Introduced address is not a valid wallet address.');
-    throw new Error('Introduced address is not a valid wallet address.');
-  };
-
   // The held cache's key of an artefact (suite2-envelope.json binding.heldCache):
   // the account, the chain id, the PoX and the challenge digest of the
   // request it is sealed for, the kind of its envelope and, for a session
@@ -1973,8 +1925,9 @@ class EthernityCloudRunner extends EventTarget {
     this._runInFlight = true;
     try {
       const record = await this._submission(resources, secureLockEnclave, nodeAddress, trustedZoneEnclave, options, true);
-      await this.initializeImageRegistry(record);
-      await this.checkAllowance(record);
+      await this.verifyProtocol(record);
+      await this.readImages(record);
+      await this.checkTerms(record);
       record.clientChallenge = generateClientChallenge();
       const imageMetadata = await this.getV3ImageMetadata(record);
       const codeMetadata = await this.getV3CodeMetadata(record, code);
@@ -2029,7 +1982,8 @@ class EthernityCloudRunner extends EventTarget {
     record.doRequestId = Number(order[2]);
     if (secureLockEnclave) {
       this.selectTrustedZone(record.trustedZone.name);
-      await this.initializeImageRegistry(record);
+      await this.verifyProtocol(record);
+      await this.readImages(record);
     }
     return EthernityCloudSession.create(this, record);
   }
@@ -2062,24 +2016,21 @@ class EthernityCloudRunner extends EventTarget {
     return sessions;
   }
 
-  // What a run and a session's submission read and check before their
-  // request, and the record their request starts from: the network, the
-  // terms, the storage, the trustedzone, the wallet's balance, the PoX, the
-  // node asked for and the wallet's connection.
+  // What a run and a session's submission check before their request, and
+  // the record their request starts from: the settings (refused before
+  // anything is read), the network, the storage, the trustedzone, the node
+  // asked for and the wallet's connection.
   async _submission(resources, secureLockEnclave, nodeAddress, trustedZoneEnclave, options, session) {
+    const settings = settingsOf(resources, options, session);
     // Disambiguate the shared word of the IoTeX and the LitVM testnets from
     // the live provider before any contract call depends on the PoX address.
     await this.resolveNetworkContext();
-    const terms = v2TermsOf(options.v2);
+    this.pox.requireDeployment();
     this.initializeDefaultStorage();
     const trustedZone = this.selectTrustedZone(trustedZoneEnclave);
     this.secureLockEnclave = secureLockEnclave;
-    const base = { resources, terms, secureLock: secureLockEnclave, trustedZone, inputData: options.inputData || null, session };
-    await this.checkWalletBalance(base);
-    await this.verifyProtocol();
-    const node = await this.verifyNodeAddress(nodeAddress);
-    await this.initializeWeb3Connection();
-    return this.newRecord({ ...base, node });
+    await this.connect();
+    return this.newRecord({ resources, settings, secureLock: secureLockEnclave, trustedZone, node: normalizeNodeAddress(nodeAddress), inputData: options.inputData || null, session });
   }
 
   async _runExclusive(resources, secureLockEnclave, code, nodeAddress, trustedZoneEnclave, options) {
@@ -2091,7 +2042,7 @@ class EthernityCloudRunner extends EventTarget {
       this.orderWaitSeconds = Number.isFinite(options.orderWaitSeconds) ? options.orderWaitSeconds : DEFAULT_ORDER_WAIT_SECONDS;
       const record = await this._submission(resources, secureLockEnclave, nodeAddress, trustedZoneEnclave, options, false);
       await this.processTask(code, {
-        resources, terms: record.terms, secureLock: secureLockEnclave, trustedZone: record.trustedZone.name,
+        resources, settings: record.settings, secureLock: secureLockEnclave, trustedZone: record.trustedZone.name,
         node: record.requestedNode, inputData: record.inputData, session: false
       });
     } catch (error) {

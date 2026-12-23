@@ -44,10 +44,9 @@ const runnerOn = async () => {
   const runner = new EthernityCloudRunner(ECAddress.BLOXBERG.TESTNET_ADDRESS, { provider: providerOn(8995), signer: { getAddress: async () => '0xF79648481c486406F0872401bDCfdA2d6152a6E1' } });
   runner.events = [];
   runner.dispatchECEvent = (message) => runner.events.push(message);
-  runner.checkWalletBalance = async () => {};
+  runner.connect = async () => {};
   runner.verifyProtocol = async () => {};
-  runner.verifyNodeAddress = async () => '';
-  runner.initializeWeb3Connection = async () => {};
+  runner.checkTerms = async () => {};
   await runner.initializeStorage('http://127.0.0.1:9');
   return runner;
 };
@@ -69,7 +68,7 @@ test('a second run whose image read fails ends there and names no image of the f
   const runner = await runnerOn();
   const records = [];
   let reads = 0;
-  runner.initializeImageRegistry = async (record) => {
+  runner.readImages = async (record) => {
     records.push(record);
     reads += 1;
     if (reads === 2) throw new Error('the registry did not answer');
@@ -77,7 +76,6 @@ test('a second run whose image read fails ends there and names no image of the f
     record.trustedZone.imageHash = 'bafkreifirstzone';
   };
   const added = [];
-  runner.checkAllowance = async () => {};
   runner.getV3ImageMetadata = async (record) => `v3:${record.secureLock.imageHash}`;
   runner.getV3CodeMetadata = async () => 'v4:code';
   runner.getV3InputMedata = async () => 'v4::';
@@ -95,11 +93,11 @@ test('the gate is read at each attempt: a trustedzone registered between two att
   runner.taskRetryDelayMs = 0;
   const zones = ['bafkreizoneone', 'bafkreizonetwo'];
   const sealedFor = [];
-  runner.initializeImageRegistry = async (record) => {
+  runner.readImages = async (record) => {
     record.trustedZone.imageHash = zones.shift();
   };
   runner.processTaskAttempt = async function attempt(record, code) {
-    await this.initializeImageRegistry(record);
+    await this.readImages(record);
     sealedFor.push(record.trustedZone.imageHash);
     if (sealedFor.length === 1) throw Object.assign(new Error('the node failed the order'), { operatorFault: true });
     return true;

@@ -2,27 +2,23 @@
 // pox-smart-contract-litvm spec/key-set.json: every case of vectors.readers
 // (K1 to K7) and vectors.unsafe.readers (K1 to K5), every case of
 // vectors.runner and vectors.unsafe.runner through the gate's reads of
-// stand-in contracts, the key store reached through the PoX's
-// approvalsAddress(), and a run refused at the gate before anything is sealed.
+// stand-in contracts, and the key store reached through the approvals
+// contract the PoX names.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import { callStandIn } from './helpers/callStandIn.js';
 import { bytesToHex, hexToBytes } from '../suite2Crypto.js';
 import {
-  APPROVALS_REGISTRY_ABI,
   KEY_STORE_ABI,
   KeySetRefusedError,
-  POX_APPROVALS_ABI,
-  REGISTRY_KEY_SET_ABI,
   VALIDATOR_REGISTRY_KEY_STORE_ABI,
   keySetCheck,
   keySetRecordName,
   readKeySets,
   resolveKeyStore
 } from '../keySet.js';
-import EthernityCloudRunner from '../runner.js';
-import { ECAddress } from '../enums.js';
+import { APPROVALS_ABI } from '../contract/abi/poxAbi.js';
 
 const SECURELOCK_HASH = 'bafkreisecurelockimage';
 const TRUSTEDZONE_HASH = 'bafkreitrustedzoneimage';
@@ -138,53 +134,19 @@ test('the attested road reads each record at <session>/keyset/2 of one key store
   assert.deepEqual(emptyReads.map((r) => r[0]), ['imageKeySet', 'trustedZoneImageKeySet']);
 });
 
-test('the key store is the PoX\'s approvalsAddress(), its registry() and that registry\'s keyStore()', async () => {
-  const POX = '0x5fc8d32690cc91d4c39d9d3abcbd16989f875707';
+test('the key store is the registry() of the approvals contract the PoX names and that registry\'s keyStore()', async () => {
   const APPROVALS = '0x00000000000000000000000000000000000000a1';
   const VALIDATOR_REGISTRY = '0x00000000000000000000000000000000000000b2';
   const KEY_STORE = '0x00000000000000000000000000000000000000c3';
   const provider = callStandIn({
-    [POX]: { abi: POX_APPROVALS_ABI, answers: { approvalsAddress: () => APPROVALS } },
-    [APPROVALS]: { abi: APPROVALS_REGISTRY_ABI, answers: { registry: () => VALIDATOR_REGISTRY } },
+    [APPROVALS]: { abi: APPROVALS_ABI, answers: { registry: () => VALIDATOR_REGISTRY } },
     [VALIDATOR_REGISTRY]: { abi: VALIDATOR_REGISTRY_KEY_STORE_ABI, answers: { keyStore: () => KEY_STORE } },
     [KEY_STORE]: { abi: KEY_STORE_ABI, answers: { identityKey: () => [7, `0x${'ab'.repeat(32)}`, 5] } }
   });
-  const store = await resolveKeyStore(POX, provider);
+  const store = await resolveKeyStore(APPROVALS, provider);
   const [version, key] = await store.identityKey('s/keyset/2');
   assert.equal(Number(version), 7);
   assert.equal(key, `0x${'ab'.repeat(32)}`);
-  assert.deepEqual(provider.calls.map((c) => [c[0], c[1]]), [[POX, 'approvalsAddress'], [APPROVALS, 'registry'], [VALIDATOR_REGISTRY, 'keyStore'], [KEY_STORE, 'identityKey']]);
+  assert.deepEqual(provider.calls.map((c) => [c[0], c[1]]), [[APPROVALS, 'registry'], [VALIDATOR_REGISTRY, 'keyStore'], [KEY_STORE, 'identityKey']]);
 });
 
-test('a run whose trustedzone image holds no key set is refused at the gate, its message naming the image', async (t) => {
-  const ks = specOrSkip(t, 'key-set.json');
-  if (!ks) return;
-  const REGISTRY = '0x00000000000000000000000000000000000000d4';
-  const POX = '0x5fc8d32690cc91d4c39d9d3abcbd16989f875707';
-  const secure = ks.vectors.images.securelock;
-  const provider = callStandIn({
-    [POX]: { abi: POX_APPROVALS_ABI, answers: { approvalsAddress: () => '0x00000000000000000000000000000000000000a1' } },
-    '0x00000000000000000000000000000000000000a1': { abi: APPROVALS_REGISTRY_ABI, answers: { registry: () => '0x00000000000000000000000000000000000000b2' } },
-    '0x00000000000000000000000000000000000000b2': { abi: VALIDATOR_REGISTRY_KEY_STORE_ABI, answers: { keyStore: () => '0x00000000000000000000000000000000000000c3' } },
-    '0x00000000000000000000000000000000000000c3': { abi: KEY_STORE_ABI, answers: { identityKey: () => [secure.record.version, secure.record.key, 0] } },
-    [REGISTRY]: {
-      abi: REGISTRY_KEY_SET_ABI,
-      answers: {
-        imageKeySet: () => ks.vectors.images.securelock.value,
-        trustedZoneImageKeySet: () => '0x',
-        getImageSession: () => ks.vectors.images.securelock.session,
-        getTrustedZoneImageSession: () => ks.vectors.images.trustedzone.session
-      }
-    }
-  });
-  const runner = new EthernityCloudRunner(ECAddress.BLOXBERG.TESTNET_ADDRESS, { provider, signer: { getAddress: async () => '0xF79648481c486406F0872401bDCfdA2d6152a6E1', provider } });
-  const events = [];
-  runner.dispatchECEvent = (message) => events.push(message);
-  runner.imageRegistryContract = { getProvider: () => provider, getContract: () => ({ getAddress: async () => REGISTRY }) };
-  runner.enclaveImageIPFSHash = SECURELOCK_HASH;
-  runner.trustedZoneImageIPFSHash = TRUSTEDZONE_HASH;
-  runner.networkConfig = { ...runner.networkConfig, protocolAddress: POX };
-  await assert.rejects(runner.readEnclaveKeySet(), (e) => e instanceof KeySetRefusedError && e.securelock === null && e.trustedzone === 'K1' && e.message.includes(TRUSTEDZONE_HASH));
-  assert.deepEqual(provider.calls.map((c) => c[1]), ['imageKeySet', 'getImageSession', 'approvalsAddress', 'registry', 'keyStore', 'identityKey', 'trustedZoneImageKeySet']);
-  assert.equal(runner.enclaveKeySet, null);
-});

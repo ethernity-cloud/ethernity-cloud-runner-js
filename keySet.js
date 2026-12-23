@@ -1,7 +1,7 @@
 // An image's suite-2 key set and the runner's gate before a request
-// (pox-smart-contract-litvm spec/key-set.json; MATCHING-DESIGN.md D303, D306,
-// D308). The Image Registry (ECImageRegistryV4) holds a securelock image's
-// key set by imageKeySet(hash, 2) and a trustedzone image's by
+// (pox-smart-contract-litvm spec/key-set.json). The Image Registry
+// (ECImageRegistryV4) holds a securelock image's key set by
+// imageKeySet(hash, 2) and a trustedzone image's by
 // trustedZoneImageKeySet(hash, 2); the validators' members record the SHA-256
 // of a session's value in their key store under the session's name followed
 // by /keyset/2. Before it seals anything the runner reads both images' values
@@ -11,6 +11,7 @@
 // request otherwise: an image with no key set takes no order.
 import { ethers } from 'ethers';
 import { KEM_MLKEM1024_P384, equalBytes, hexToBytes, modulusCheck, p384PointCheck, readBe, sha256, utf8Bytes } from './suite2Crypto.js';
+import { APPROVALS_ABI } from './contract/abi/poxAbi.js';
 
 export const SUITE2 = 2;
 export const KEY_SET_BYTES = 1677;
@@ -18,17 +19,11 @@ const PUBLIC_KEY_AT = 12;
 const MLKEM1024_COEFFICIENT_BYTES = 1536;
 const SESSION_NAME_MAX_BYTES = 247;
 
-// The ABI fragments of the reads (ECImageRegistryV4 and IPoxApprovals at
-// pox-smart-contract-litvm c7e8f4a9; the ValidatorRegistry's keyStore() and
-// CasKeyStore's identityKey at ethernity-cas d5bf498).
-export const REGISTRY_KEY_SET_ABI = [
-  'function imageKeySet(string ipfsHash, uint8 suite) view returns (bytes)',
-  'function trustedZoneImageKeySet(string ipfsHash, uint8 suite) view returns (bytes)',
-  'function getImageSession(string ipfsHash) view returns (string)',
-  'function getTrustedZoneImageSession(string ipfsHash) view returns (string)'
-];
-export const POX_APPROVALS_ABI = ['function approvalsAddress() view returns (address)'];
-export const APPROVALS_REGISTRY_ABI = ['function registry() view returns (address)'];
+// The fragments of the validators' contracts the gate reads, which no file
+// of the PoX's specification holds: the ValidatorRegistry's keyStore() and
+// CasKeyStore's identityKey(string) (ethernity-cas: the newest recorded
+// version, its key and the time it was recorded; version 0 and an empty key
+// for none).
 export const VALIDATOR_REGISTRY_KEY_STORE_ABI = ['function keyStore() view returns (address)'];
 export const KEY_STORE_ABI = ['function identityKey(string name) view returns (uint32 version, bytes publicKey, uint64 recordedAt)'];
 
@@ -106,22 +101,24 @@ const imageOutcome = async ({ value, session, record, unsafe }) => {
 
 // The runner's gate (key-set.json readers.runner): reads the securelock
 // image's and the trustedzone image's values through `registry` (an ethers
-// contract of REGISTRY_KEY_SET_ABI) and, on the attested road, their session
+// contract of poxAbi.REGISTRY_ABI) and, on the attested road, their session
 // names and the records of the key store `keyStore()` resolves to (an ethers
-// contract of KEY_STORE_ABI). Returns { publicKey, keyVersion } of the
+// contract of KEY_STORE_ABI), each call at `blockTag` (the default block
+// where none is given). Returns { publicKey, keyVersion } of the
 // trustedzone's value where both pass; throws KeySetRefusedError otherwise.
-export const readKeySets = async ({ registry, keyStore = null, securelockHash, trustedzoneHash, unsafe }) => {
+export const readKeySets = async ({ registry, keyStore = null, securelockHash, trustedzoneHash, unsafe, blockTag = undefined }) => {
+  const at = blockTag === undefined ? [] : [{ blockTag }];
   let store = null;
   const recordOf = async (session) => {
     if (!store) store = await keyStore();
-    const [version, key] = await store.identityKey(keySetRecordName(session));
+    const [version, key] = await store.identityKey(keySetRecordName(session), ...at);
     return { version, key: hexToBytes(key) };
   };
   const securelock = {
     hash: securelockHash,
     ...await imageOutcome({
-      value: () => registry.imageKeySet(securelockHash, SUITE2),
-      session: () => registry.getImageSession(securelockHash),
+      value: () => registry.imageKeySet(securelockHash, SUITE2, ...at),
+      session: () => registry.getImageSession(securelockHash, ...at),
       record: recordOf,
       unsafe
     })
@@ -129,8 +126,8 @@ export const readKeySets = async ({ registry, keyStore = null, securelockHash, t
   const trustedzone = {
     hash: trustedzoneHash,
     ...await imageOutcome({
-      value: () => registry.trustedZoneImageKeySet(trustedzoneHash, SUITE2),
-      session: () => registry.getTrustedZoneImageSession(trustedzoneHash),
+      value: () => registry.trustedZoneImageKeySet(trustedzoneHash, SUITE2, ...at),
+      session: () => registry.getTrustedZoneImageSession(trustedzoneHash, ...at),
       record: recordOf,
       unsafe
     })
@@ -139,12 +136,13 @@ export const readKeySets = async ({ registry, keyStore = null, securelockHash, t
   return keySetKey(trustedzone.value);
 };
 
-// The key store the validators' members record into, through the PoX's
-// approvalsAddress(), that contract's registry() and the registry's
-// keyStore(): an ethers contract of KEY_STORE_ABI on `runner`.
-export const resolveKeyStore = async (poxAddress, runner) => {
-  const approvals = await new ethers.Contract(poxAddress, POX_APPROVALS_ABI, runner).approvalsAddress();
-  const validatorRegistry = await new ethers.Contract(approvals, APPROVALS_REGISTRY_ABI, runner).registry();
-  const keyStore = await new ethers.Contract(validatorRegistry, VALIDATOR_REGISTRY_KEY_STORE_ABI, runner).keyStore();
+// The key store the validators' members record into, through the approvals
+// contract `approvals` the PoX names (approvalsAddress()), that contract's
+// registry() and the registry's keyStore(), read at `blockTag`: an ethers
+// contract of KEY_STORE_ABI on `runner`.
+export const resolveKeyStore = async (approvals, runner, blockTag = undefined) => {
+  const at = blockTag === undefined ? [] : [{ blockTag }];
+  const validatorRegistry = await new ethers.Contract(approvals, APPROVALS_ABI, runner).registry(...at);
+  const keyStore = await new ethers.Contract(validatorRegistry, VALIDATOR_REGISTRY_KEY_STORE_ABI, runner).keyStore(...at);
   return new ethers.Contract(keyStore, KEY_STORE_ABI, runner);
 };
