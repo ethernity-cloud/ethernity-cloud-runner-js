@@ -1,6 +1,7 @@
 // A run pins every DO request to the node the caller asked for ('' for any
-// node), a request sent again after a node's fault included, and approves
-// the order of every open request. Over the stand-in chain with the release's
+// node), a request sent again after a node's fault included, sent after
+// options.retryDelayMs of the runner's clock, and approves the order of
+// every open request. Over the stand-in chain with the release's
 // contracts and a Kubo API of the caller's own (flowWorld.js): the first
 // attempt's order ends under code 40, a node's fault whose row sends the task
 // again, the second's under 0.
@@ -35,6 +36,16 @@ test('an open request is sent again open and its order approved, not pinned to t
   assert.equal(w.runner.getStatus(), ECStatus.SUCCESS);
   assert.deepEqual(w.pox.state.requests.map((r) => r.strings[3]), ['', '']);
   assert.equal(w.chain.sentNames().filter((name) => name === '_approveOrder').length, 2);
+});
+
+test('the pause before a request sent again is options.retryDelayMs on the runner\'s clock', async (t) => {
+  const w = await resubmitting(t);
+  if (!w) return;
+  await w.runner.run(RESOURCES, SECURELOCK, 'code', '', null, { ...OPTIONS, retryDelayMs: 30000 });
+  assert.equal(w.runner.getStatus(), ECStatus.SUCCESS);
+  assert.ok(w.clock.slept.includes(30));
+  const [first, second] = w.pox.state.requests;
+  assert.ok(second.createdAt >= w.pox.state.orders[first.order].resultAt + 30);
 });
 
 test('a request pinned by the caller is sent again to that node and never approved', async (t) => {
