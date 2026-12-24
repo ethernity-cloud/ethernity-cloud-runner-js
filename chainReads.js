@@ -15,9 +15,13 @@
 // - What was read stays: a count or an order's status below one already read
 //   is a replica behind and is dropped (Highest).
 // - Time is the chain's: the timestamp of B.
+// - A node's error answer to a call or to a block, other than one of a block
+//   not held and other than a revert, is NodeError, which names the read and
+//   the node's message.
 //
 // requestOf is the effect of an add: whether the request of a wallet that
 // names a challenge stands on chain at B.
+import { ethers } from 'ethers';
 import { providerMessage } from './utils.js';
 
 // The texts of an RPC's answer for a block a replica does not hold, in lower
@@ -50,6 +54,60 @@ export const notHeld = (error) => {
   const message = String(providerMessage(error)).toLowerCase();
   return NOT_HELD_TEXTS.some((text) => message.includes(text));
 };
+
+// The JSON-RPC error object a node answered, as ethers 6 carries it: in
+// info.error of a CALL_EXCEPTION (eth_call, eth_estimateGas) and of an error
+// whose kind ethers names, in `error` of an UNKNOWN_ERROR; an object with a
+// whole-number code. Where it relays another under its data (a browser
+// wallet's "Internal JSON-RPC error."), the relayed one, which is a node's
+// answer only where it holds a whole-number code too. Null where the error
+// carries none: no node answered (a fetch that failed, relayed or not).
+const nodeAnswer = (error) => {
+  const whole = (answer) => Boolean(answer) && typeof answer === 'object' && Number.isInteger(answer.code);
+  const answer = error?.info?.error ?? error?.error;
+  if (!whole(answer)) return null;
+  if (answer.data && typeof answer.data === 'object') return whole(answer.data) ? answer.data : null;
+  return answer;
+};
+
+// Whether the node's error object `answer` names a revert: its message or
+// its data says so (geth's "execution reverted" with no data, OpenEthereum's
+// data "Reverted 0x…").
+const namesRevert = (answer) => [answer.message, answer.data].some((text) => typeof text === 'string' && /revert/i.test(text));
+
+// The node's message of a node's error answer to a read or a send that is no
+// revert and not of a block a replica does not hold, null for every other
+// error: a CALL_EXCEPTION that carries revert data, or whose answer names a
+// revert, is the contract's; an error that carries no node's answer is no
+// node's (a fetch that failed, a wallet that gave none).
+export const nodeErrorMessage = (error) => {
+  if (error instanceof NodeError) return error.nodeMessage;
+  if (!error || notHeld(error)) return null;
+  if (error.code === 'CALL_EXCEPTION' && error.data != null) return null;
+  const answer = nodeAnswer(error);
+  return answer === null || namesRevert(answer) ? null : providerMessage(error);
+};
+
+// A read's name in a NodeError: a contract's function and its arguments,
+// bytes as 0x and their hex, a tuple between parentheses.
+const shown = (value) => {
+  if (value instanceof Uint8Array) return ethers.hexlify(value);
+  if (Array.isArray(value)) return `(${value.map(shown).join(', ')})`;
+  return String(value);
+};
+const readName = (name, args) => `${name}(${args.map(shown).join(', ')})`;
+
+// A node's error answer to a read, other than one of a block not held and
+// other than a revert: `read`, the read (a contract's function with its
+// arguments, readName, or `the block <tag>`), and `nodeMessage`, the node's.
+export class NodeError extends Error {
+  constructor(read, nodeMessage) {
+    super(`The read of ${read} met the node's error (${nodeMessage})`);
+    this.name = 'NodeError';
+    this.read = read;
+    this.nodeMessage = nodeMessage;
+  }
+}
 
 // The contract's answer to a read of an id the caller passed: a call that
 // reverts with the contract's reason at a block not below the highest head
@@ -92,13 +150,16 @@ export class ChainReads {
 
   // The block `tag` names (a number, 'latest' or 'finalized') as
   // { number, timestamp, baseFee } (baseFee null on a chain without one);
-  // NotHeld where the replica does not hold it.
+  // NotHeld where the replica does not hold it, NodeError for another error
+  // the node answers.
   async block(tag = 'latest') {
     let block;
     try {
       block = await this.provider.send('eth_getBlockByNumber', [typeof tag === 'number' ? hex(tag) : tag, false]);
     } catch (error) {
       if (notHeld(error)) throw new NotHeld(providerMessage(error));
+      const message = nodeErrorMessage(error);
+      if (message !== null) throw new NodeError(`the block ${tag}`, message);
       throw error;
     }
     if (!block) throw new NotHeld(`no block ${tag}`);
@@ -148,9 +209,17 @@ export class ChainReads {
     return new ReadReverted(error.reason, error.readBlock);
   }
 
-  // The call of `contract`'s function `name` with `args` at `block` (at).
-  call(block, contract, name, ...args) {
-    return this.at(block, (number) => contract.getFunction(name).staticCall(...args, { blockTag: number }));
+  // The call of `contract`'s function `name` with `args` at `block` (at);
+  // NodeError, naming the call, for an error the node answers that is no
+  // revert.
+  async call(block, contract, name, ...args) {
+    try {
+      return await this.at(block, (number) => contract.getFunction(name).staticCall(...args, { blockTag: number }));
+    } catch (error) {
+      const message = nodeErrorMessage(error);
+      if (message === null) throw error;
+      throw new NodeError(readName(name, args), message);
+    }
   }
 
   // The one log of `contract`'s event `name` whose indexed arguments are

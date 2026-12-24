@@ -130,6 +130,18 @@ test('a state\'s read, a commit\'s log and a commit the PoX passed over are the 
   }
 });
 
+test('the wait for a node reads the PoX\'s count of DP requests and the reader\'s cheapest offer of the release', (t) => {
+  const sel = specOrSkip(t, 'abi-selectors.json');
+  if (!sel) return;
+  for (const [abi, file, signature, selector] of [
+    [POX_ABI, 'EthernityImplementationV2_2_0.json', '_getDPRequestsCount()', '0xe780ada1'],
+    [READER_ABI, 'IPoxReader.json', 'cheapestOffer(uint256,uint256,(uint16,uint16,uint16,uint16,uint16,uint16,uint32),uint32)', '0x40c7c586']
+  ]) {
+    assert.equal(new ethers.Interface(abi).getFunction(signature).selector, selector, signature);
+    assert.equal(sel.entries.find((e) => e.abi === file && e.signature === signature).selector, selector, signature);
+  }
+});
+
 test('the session\'s events are session-rows.json\'s, and the add\'s selector is runner-terms.json\'s', (t) => {
   const sr = specOrSkip(t, 'session-rows.json');
   const terms = specOrSkip(t, 'runner-terms.json');

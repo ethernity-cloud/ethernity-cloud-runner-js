@@ -89,15 +89,19 @@ const requireSendable = (s, o, ctx) => {
 // (a function of the add's arguments, the state and the context), taken from
 // the owner's ledger balance first and the rest pulled from the token. Its
 // end terms are [bondPerOffer, noticeSeconds, judgingSeconds, unbondSeconds,
-// graceSeconds]; its pricing (`named.pricing`) holds params and baseFee.
+// graceSeconds]; its pricing (`named.pricing`) holds params and baseFee. Its
+// DP requests, `offers`, each { resources, tip, available }: the offer's
+// seven resources in the order of the struct Resources, its tip per CU-hour
+// and whether it is AVAILABLE.
 export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = '2.0', suites = 2, named = {} }) => ({
   iface: new ethers.Interface(POX_ABI),
   address,
   state: {
-    requests: [], orders: [], ledger: {}, version, suites, token: low(token), named, endTerms: [0n, 600, 0, 0, 0], gasCap: 0n, verdicts: {}
+    requests: [], orders: [], ledger: {}, version, suites, token: low(token), named, endTerms: [0n, 600, 0, 0, 0], gasCap: 0n, verdicts: {}, offers: []
   },
   views: {
     VERSION: (s) => s.version,
+    _getDPRequestsCount: (s) => s.offers.length,
     erc20Address: (s) => s.token,
     suitesAdmitted: (s) => s.suites,
     imageRegistryAddress: (s) => s.named.imageRegistry || ZERO,

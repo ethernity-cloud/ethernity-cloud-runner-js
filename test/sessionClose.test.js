@@ -15,7 +15,7 @@ import { specOrSkip } from './helpers/litvmSpec.js';
 import { sessionWorld, texts } from './helpers/sessionWorld.js';
 import { storedOf } from './helpers/resultStandIn.js';
 import { OPTIONS, RESOURCES, CODE, worldOrSkip } from './helpers/flowWorld.js';
-import { SECURELOCK } from './helpers/runnerWorld.js';
+import { SECURELOCK, parameterSet } from './helpers/runnerWorld.js';
 import { hexToBytes } from '../suite2Crypto.js';
 import { NO_INPUT_ACK, closeRow } from '../sessionRows.js';
 import { CLOSED_PAID, COUNTED, ON_ITS_WAY, PROGRAM_ENDED_TEXT, SessionError, TERMINATE_PAYS } from '../session.js';
@@ -134,27 +134,110 @@ test('a session that uses its rows up is terminated by its close, and its result
   assert.ok(texts(w).includes(COUNTED(1)));
 });
 
+// The block time of the input row of position `position` of `w`'s order.
+const landedAt = (w, position = 0) => {
+  for (const block of w.chain.blocks) {
+    for (const log of block.logs) {
+      let parsed = null;
+      try {
+        parsed = w.pox.iface.parseLog(log);
+      } catch (e) {
+        parsed = null;
+      }
+      if (parsed && parsed.name === 'InputRow' && Number(parsed.args.position) === position) return block.timestamp;
+    }
+  }
+  return null;
+};
+
+// terminate() of `w`'s session, the node posting the order's result once it
+// is terminated: { summary, open, head }, open the lowest open input the
+// handle read (_openInput) and head the time of the head it read it at.
+const terminated = async (w) => {
+  const openInput = w.session._openInput.bind(w.session);
+  const seen = {};
+  w.session._openInput = async () => {
+    seen.open = await openInput();
+    seen.head = w.session.state.timestamp;
+    return seen.open;
+  };
+  w.posts({ when: (o) => Boolean(o.terminatedAt), code: 43, text: '' });
+  seen.summary = await w.session.terminate();
+  return seen;
+};
+
+// The seconds terminate() counts of an input that landed at `landed`: from
+// the later of that time and the start's time plus `allowance`, to `head`, 0
+// before it.
+const onItsWay = (head, landed, startedAt, allowance) => Math.max(0, head - Math.max(landed, startedAt + allowance));
+
 test('terminate() of a session with an input open says what it pays and how long the message has been on its way', async (t) => {
   for (const matching of [true, false]) {
     const w = await closing(t, { matching });
     if (!w) return;
     if (matching) {
       const set = w.chain.model(w.record.contracts.matching).state.sets[0];
-      [set[34], set[35]] = [90, 3];
+      [set[34], set[35], set[36]] = [90, 3, 5];
       w.mine();
     }
     const handle = await w.session.sendInput('open');
     w.mine(20);
-    w.posts({ when: (o) => Boolean(o.terminatedAt), code: 43, text: '' });
-    const summary = await w.session.terminate();
+    const { summary, open, head } = await terminated(w);
     const all = texts(w);
     assert.ok(all.includes(TERMINATE_PAYS));
     const limit = matching ? 90 : w.runner.entry.inputLimit.seconds;
-    assert.match(all, new RegExp(`Message 0 has been on its way for \\d+ s\\. Cancelled after ${limit} s you pay up to the last answer alone; cancelled now, up to now\\.`));
+    const allowance = matching ? 5 : w.runner.entry.runAllowance.seconds;
+    const seconds = onItsWay(head, landedAt(w), w.order().startedAt, allowance);
+    assert.equal(open.seconds, seconds);
+    assert.ok(all.includes(ON_ITS_WAY(0, seconds, limit)));
+    assert.match(all, new RegExp(`Message 0 has been on its way for ${seconds} s\\. Cancelled after ${limit} s you pay up to the last answer alone; cancelled now, up to now\\.`));
     assert.ok(w.order().terminatedAt);
     assert.deepEqual(summary.unanswered, [handle]);
     assert.ok(all.includes(COUNTED(0)));
     assert.equal(ON_ITS_WAY(0, 25, limit), `Message 0 has been on its way for 25 s. Cancelled after ${limit} s you pay up to the last answer alone; cancelled now, up to now.`);
+  }
+});
+
+test('terminate() counts an open message from its row\'s block where it landed after the start\'s time and the run\'s allowance, else from that time, and 0 before it', async (t) => {
+  // The set's inputSeconds and allowanceSeconds are uint16s.
+  for (const [extra, from] of [[null, 'row'], [50, 'allowance'], [60000, 'none']]) {
+    const w = await closing(t);
+    if (!w) return;
+    const set = w.chain.model(w.record.contracts.matching).state.sets[0];
+    [set[34], set[36]] = [60000, 1];
+    w.mine();
+    await w.session.sendInput('open');
+    const landed = landedAt(w);
+    const startedAt = w.order().startedAt;
+    const allowance = extra === null ? 1 : landed - startedAt + extra;
+    set[36] = allowance;
+    w.mine(200);
+    const { open, head } = await terminated(w);
+    const seconds = onItsWay(head, landed, startedAt, allowance);
+    assert.equal(open.seconds, seconds, from);
+    if (from === 'row') assert.ok(seconds === head - landed && seconds > 0, from);
+    if (from === 'allowance') assert.ok(seconds === head - startedAt - allowance && seconds > 0 && seconds < head - landed, from);
+    if (from === 'none') assert.equal(seconds, 0, from);
+    assert.ok(texts(w).includes(ON_ITS_WAY(0, seconds, 60000)), from);
+  }
+});
+
+test('the allowance terminate() counts with is the parameter set\'s in force at the order\'s approval, and the entry\'s where none is', async (t) => {
+  for (const inForce of [true, false]) {
+    const w = await closing(t);
+    if (!w) return;
+    const set = parameterSet({ effectAt: inForce ? 0 : w.order().approvedAt + 1, allowance: [1, 0] });
+    set[34] = 60000;
+    w.chain.model(w.record.contracts.matching).state.sets = [set];
+    w.runner.entry = { ...w.runner.entry, runAllowance: { seconds: 100000, blocks: 0 }, inputLimit: { seconds: 60000, blocks: 0 } };
+    w.mine();
+    await w.session.sendInput('open');
+    w.mine(200);
+    const { open, head } = await terminated(w);
+    const landed = landedAt(w);
+    assert.equal(open.seconds, onItsWay(head, landed, w.order().startedAt, inForce ? 1 : 100000));
+    assert.equal(open.seconds, inForce ? head - landed : 0);
+    assert.ok(texts(w).includes(ON_ITS_WAY(0, open.seconds, 60000)));
   }
 });
 

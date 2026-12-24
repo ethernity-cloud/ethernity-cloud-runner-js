@@ -48,12 +48,12 @@ import {
   APPROVALS_ABI, PARAM_EPOCH_SECONDS, PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS, PRICING_ABI, READER_ABI, REGISTRY_ABI,
   SET_ALLOWANCE_BLOCKS, SET_ALLOWANCE_SECONDS, SET_EFFECT_AT
 } from './contract/abi/poxAbi.js';
-import { CHAIN_POLL_SECONDS, ChainReads, Clock, Highest, NotHeld, challengeOf, requestOf, requestStrings } from './chainReads.js';
+import { CHAIN_POLL_SECONDS, ChainReads, Clock, Highest, NodeError, NotHeld, challengeOf, requestOf, requestStrings } from './chainReads.js';
 import { FeeCeilingError, SendRefused, SendReverted, Sender, runEnded } from './sends.js';
 import {
   CLAIMS_ON, LARGE_FILE, NO_COMMITS, ORDER_CANCELED, ORDER_CLOSED, ORDER_OPEN, ORDER_PROCESSING, QUOTE_PAGE, QUOTE_PAGE_DEFAULT, REQUEST_AVAILABLE,
   REQUEST_CANCELED, T3, TermsReads, TermsRefused, addArguments, addTerms, addedBy, bidOfQuote, blockAtTime, epcUnits, escrowOf,
-  fileMaxBytes, ledgerCharge, recordsText, settingsOf
+  fileMaxBytes, ledgerCharge, offerAsk, recordsText, settingsOf
 } from './requestTerms.js';
 import { readKeySets, resolveKeyStore } from './keySet.js';
 
@@ -69,6 +69,19 @@ export const DEFAULT_ORDER_WAIT_SECONDS = 1800;
 export const CANCEL_AFTER_SECONDS = 60;
 // How often the wait for a node is told.
 export const ORDER_WAIT_TOLD_SECONDS = 60;
+// The AVAILABLE offers the wait for a node reads with the PoX's reader
+// (cheapestOffer), at one block: the newest OFFERS_READ DP requests at the
+// most, OFFER_WINDOW a call, when the wait begins and at every
+// OFFERS_EVERY-th line of it after.
+export const OFFERS_READ = 1024;
+export const OFFER_WINDOW = 256;
+export const OFFERS_EVERY = 10;
+// What a line of the wait adds where no AVAILABLE offer covers the request,
+// `scope` the offers read (OFFERS_AT, OFFERS_NEWEST).
+export const NO_OFFER_WITHIN = (scope, ceiling, gflops) => ` No AVAILABLE offer ${scope} covers it within its ceiling of ${ceiling} GFLOPS; the cheapest AVAILABLE offer that covers its resources holds ${gflops} GFLOPS.`;
+export const NO_OFFER = (scope) => ` No AVAILABLE offer ${scope} covers its resources.`;
+export const OFFERS_AT = (block) => `at block ${block}`;
+export const OFFERS_NEWEST = (block) => `among the newest ${OFFERS_READ.toLocaleString('en-US')} offers at block ${block}`;
 // The time past the order's start time-out its end must lie ahead of the
 // block for the order to be approved: the trustedzones' stop margin and
 // start allowance (result-fields.json v6.run.networks startAllowanceSeconds).
@@ -204,6 +217,10 @@ export const RESENT_UNCOVERED = "The task is sent again as a new request with an
 export const KEYS_NOT_HELD = (id, location) => `The keys of request ${id} are not in ${location}: its result could not be opened. Attach where they are, or cancelRequest(${id}).`;
 export const FILE_NOT_SERVED = (cid, id) => `The file ${cid} of request ${id} is served by no endpoint (the caller's IPFS API, the network's gateway, the public one): nothing is approved. cancelRequest(${id}) returns its escrow.`;
 export const TERMINATED = (order) => `Order ${order} is terminated: its result counts the hours served, at least one once it started, and the rest of its escrow returns to your balance inside the PoX with the validators' verdict.`;
+// The end of a run whose result's row is terminated (task code 43), and the
+// hours the reader's settlementOf answers where that read answers.
+export const TERMINATED_END = (order, hours) => `Order ${order} was terminated by its data owner: the hours it served are billed, at least one once it started${hours}. settlement(${order}) reads what the validators' verdict decides.`;
+export const TERMINATED_HOURS = (block, hours) => `; at block ${block} the reader's settlementOf answers hoursBilled ${hours}`;
 export const MONEY_BACK = 'The unused escrow returns to your balance inside the PoX when the validators judged the order; the next request draws on it, withdraw() takes it out.';
 // The settlement outcomes of an order (settlementOutcome, settlementOf).
 export const OUTCOMES = { 0: 'not judged yet', 1: 'validated', 2: 'invalidated', 3: 'expired', 4: 'rejected', 5: 'reclaimed' };
@@ -494,7 +511,8 @@ class EthernityCloudRunner extends EventTarget {
   // of the request (requestTerms.settingsOf), the securelock's and the
   // trustedzone's names, the node asked for, the input, whether it is a
   // session's, how long it waits for a node. checkTerms fills the terms the
-  // PoX's reads give.
+  // PoX's reads give, and addRequest the ask of the add's offers
+  // (requestTerms.offerAsk), by which the wait for a node reads the offers.
   newRecord({
     resources = null, settings = null, secureLock = null, trustedZone = null, node = '', inputData = null, session = false,
     orderWaitSeconds = DEFAULT_ORDER_WAIT_SECONDS
@@ -522,6 +540,7 @@ class EthernityCloudRunner extends EventTarget {
       codeCid: null,
       inputCid: null,
       largeFiles: false,
+      ask: null,
       addHash: null,
       countBefore: null,
       doRequestId: null,
@@ -946,7 +965,9 @@ class EthernityCloudRunner extends EventTarget {
   // read of an id the caller passed names the ChainReads it reads through
   // (`idReads`): a call of it that reverts with the contract's reason at a
   // block not below a head they read is the contract's answer and ends the
-  // read with chainReads.ReadReverted.
+  // read with chainReads.ReadReverted. A node's error answer is told at INFO
+  // with the read it met (chainReads.NodeError), every other failure at
+  // DEBUG.
   async polled(read, idReads = null) {
     for (;;) {
       if (this.closed) throw runEnded();
@@ -956,7 +977,11 @@ class EthernityCloudRunner extends EventTarget {
         if (error.code === ECError.CLOSED) throw error;
         const reverted = idReads === null ? null : idReads.reverted(error);
         if (reverted !== null) throw reverted;
-        this.dispatchECEvent(`A read of the wait failed (${providerMessage(error)}); it is made again`, ECLog.DEBUG);
+        if (error instanceof NodeError) {
+          this.dispatchECEvent(`${error.message}; it is made again in ${CHAIN_POLL_SECONDS} s.`, ECLog.INFO);
+        } else {
+          this.dispatchECEvent(`A read of the wait failed (${providerMessage(error)}); it is made again`, ECLog.DEBUG);
+        }
       }
       await this.clock.sleep(CHAIN_POLL_SECONDS);
     }
@@ -1015,13 +1040,15 @@ class EthernityCloudRunner extends EventTarget {
   // challenge (chainReads.requestOf), judged at the network's reading depth.
   // An add refused at its estimate or mined reverted took nothing: the
   // escrow and the funds are read again, and where one moved the add is
-  // tried again, ADD_ATTEMPTS times at most. The record keeps the add's
-  // hash, the count read before it and the request's id; told: the request,
-  // its escrow and what came from the balance inside the PoX.
+  // tried again, ADD_ATTEMPTS times at most. The record keeps the ask of the
+  // add's offers (requestTerms.offerAsk), the add's hash, the count read
+  // before it and the request's id; told: the request, its escrow and what
+  // came from the balance inside the PoX.
   async addRequest(record, metadata) {
     const t = record.terms;
     const terms = addTerms(t.settings, t.epc, t.memory, t.bid, metadata, false, t.gflopsMax, t.maxOrderHours);
     const args = addArguments(terms, metadata);
+    record.ask = offerAsk(terms);
     const pox = this.pox.getContract();
     const escrowNow = async () => {
       const [networkFee, validatorFee, publisher, chainFee, count] = await this.readBeforeRequest(async () => {
@@ -1136,7 +1163,10 @@ class EthernityCloudRunner extends EventTarget {
   // least CANCEL_AFTER_SECONDS of chain time after the first one read past
   // that time, once it is held to this run's challenge (heldToRequest: where
   // its id names another request, the wait starts again for the request
-  // found again); a cancel a node's placement overtook takes the order. The
+  // found again); a cancel a node's placement overtook takes the order.
+  // Where the record holds the ask of its add (addRequest), each line of the
+  // wait adds what the PoX's reader answered of the AVAILABLE offers when the
+  // wait began and at every OFFERS_EVERY-th line after (offersNote). The
   // record holds the order once one is placed; NoNodeError once the request
   // is cancelled.
   async waitForOrder(record, since = null) {
@@ -1149,6 +1179,8 @@ class EthernityCloudRunner extends EventTarget {
     const started = this.clock.now();
     let told = started;
     let past = null;
+    let note = (await this.offersNote(record)) ?? '';
+    let lines = 0;
     for (;;) {
       const head = await this.polled(() => reads.head());
       const [booked, orderId] = await this.polled(() => reads.call(head.number, pox, 'orderOfDORequest', id));
@@ -1163,10 +1195,41 @@ class EthernityCloudRunner extends EventTarget {
       }
       if (this.clock.now() - told >= ORDER_WAIT_TOLD_SECONDS) {
         told = this.clock.now();
-        this.dispatchECEvent(`Request ${id}: no node has placed an order on it for ${Math.floor((told - started) / 60)} min.`);
+        lines += 1;
+        if (lines % OFFERS_EVERY === 0) note = (await this.offersNote(record)) ?? note;
+        this.dispatchECEvent(`Request ${id}: no node has placed an order on it for ${Math.floor((told - started) / 60)} min.${note}`);
       }
       await this.clock.sleep(CHAIN_POLL_SECONDS);
     }
+  }
+
+  // What a line of the wait for a node adds of the AVAILABLE offers of the
+  // request of `record`, by the ask of its add (record.ask), read with the
+  // PoX's reader (cheapestOffer) at one block, the head read first, over the
+  // newest OFFERS_READ DP requests at the most, OFFER_WINDOW a call: '' where
+  // one covers the request's resources within its ceiling; NO_OFFER_WITHIN,
+  // naming the ceiling and the GFLOPS of the cheapest that covers its
+  // resources under no ceiling; NO_OFFER where none covers them. Null where
+  // the record holds no ask, and where a read fails (told at DEBUG).
+  async offersNote(record) {
+    if (record.ask === null) return null;
+    const [ask, ceiling] = record.ask;
+    const terms = record.terms.reads;
+    let block;
+    let count;
+    let above = null;
+    try {
+      block = (await terms.reads.head()).number;
+      count = await terms.dpRequests(block);
+      const first = Math.max(0, count - OFFERS_READ);
+      if (await terms.cheapestOffer(block, ask, ceiling, first, count, OFFER_WINDOW) !== null) return '';
+      if (ceiling) above = await terms.cheapestOffer(block, ask, 0, first, count, OFFER_WINDOW);
+    } catch (error) {
+      this.dispatchECEvent(`The offers of request ${record.doRequestId} were not read (${providerMessage(error)})`, ECLog.DEBUG);
+      return null;
+    }
+    const scope = count > OFFERS_READ ? OFFERS_NEWEST(block) : OFFERS_AT(block);
+    return above === null ? NO_OFFER(scope) : NO_OFFER_WITHIN(scope, ceiling, above.gflops);
   }
 
   // The order a node placed on the request, read at `block`.
@@ -1748,32 +1811,56 @@ class EthernityCloudRunner extends EventTarget {
     this.structuredResult = { ...this.structuredResult, ...resultMembers(answer) };
     this.resultTaskCode = answer.resultTaskCodeInt;
     this.resultTaskCodeName = answer.resultTaskCode;
-    this.finish(answer);
+    await this.finish(answer, record);
     this.dispatchECEvent(MONEY_BACK, ECLog.WARNING);
   }
 
-  // The end of a run of the result `answer`: SUCCESS where every test of its
-  // stored result stands and its code is 0; else ERROR, the result kept, with
-  // getLastError() the sentence of its end: an order that ended without a
-  // result, a stored result that fails a test, or the task's own failure
-  // (an exception in the dApp, a checksum mismatch, ...), whose result holds
-  // the enclave's error report.
-  finish(answer) {
+  // The end of a run of the result `answer` of the order of `record`:
+  // SUCCESS where every test of its stored result stands and its code is 0;
+  // else ERROR, the result kept, with getLastError() the sentence of its end:
+  // an order that ended without a result, a stored result that fails a test,
+  // a task its data owner terminated (the row terminated, task code 43:
+  // terminatedEnd), or the task's own failure (an exception in the dApp, a
+  // checksum mismatch, ...), whose result holds the enclave's error report.
+  async finish(answer, record) {
+    const sentence = answer.success ? null : await this.failedEnd(answer, record);
     this.progress = ECEvent.FINISHED;
-    if (answer.success) {
+    if (sentence === null) {
       this.status = ECStatus.SUCCESS;
       this.dispatchECEvent('Task completed successfully.');
       return;
     }
     this.status = ECStatus.ERROR;
-    if (answer.ended !== undefined) {
-      this.lastError = `Order ${answer.orderId} ended without a result: ${answer.ended}.`;
-    } else if (answer.resultReading !== null) {
-      this.lastError = `The stored result of order ${answer.orderId} fails its test ${answer.resultReading}: it is not the enclave's result of this order.`;
-    } else {
-      this.lastError = `The task failed in the enclave with ${answer.resultTaskCode} (${answer.resultTaskCodeInt}); the result holds its error report.`;
-    }
+    this.lastError = sentence;
     this.dispatchECEvent(this.lastError, ECLog.ERROR);
+  }
+
+  // The sentence of the end of a run of the result `answer` of the order of
+  // `record` that is no success (finish).
+  async failedEnd(answer, record) {
+    if (answer.ended !== undefined) return `Order ${answer.orderId} ended without a result: ${answer.ended}.`;
+    if (answer.resultReading !== null) {
+      return `The stored result of order ${answer.orderId} fails its test ${answer.resultReading}: it is not the enclave's result of this order.`;
+    }
+    if (answer.report !== null && answer.report.row === ROWS_BY_NAME.terminated.name) return this.terminatedEnd(record);
+    return `The task failed in the enclave with ${answer.resultTaskCode} (${answer.resultTaskCodeInt}); the result holds its error report.`;
+  }
+
+  // TERMINATED_END of the order of `record`, with the hours billed the
+  // reader's settlementOf answers at the head, the reader the PoX names
+  // (record.contracts), where that read answers (TERMINATED_HOURS); else
+  // without them, told at DEBUG.
+  async terminatedEnd(record) {
+    let hours = '';
+    try {
+      const reads = this.chainReads();
+      const block = (await reads.head()).number;
+      const settled = await reads.call(block, this.pox.at(record.contracts.reader, READER_ABI), 'settlementOf', record.orderId);
+      hours = TERMINATED_HOURS(block, Number(settled[0]));
+    } catch (error) {
+      this.dispatchECEvent(`The settlement of order ${record.orderId} was not read (${providerMessage(error)})`, ECLog.DEBUG);
+    }
+    return TERMINATED_END(record.orderId, hours);
   }
 
   // [whether the order of `record`'s request serves it no more: the order

@@ -28,16 +28,21 @@ export const retryRead = async (read, { attempts = READ_ATTEMPTS, delayMs = READ
   }
 };
 
-// The provider's message of a failed RPC call. ethers 6 raises a browser
-// wallet's EIP-1193 rejection of an eth_call as a CALL_EXCEPTION whose
-// shortMessage is "missing revert data" and keeps the rejection in
-// info.error: the message of that rejection's data (a wallet relaying its
-// node's JSON-RPC error under "Internal JSON-RPC error.") or of the rejection
-// itself (a browser's "Failed to fetch"). Without one the message is ethers'
-// shortMessage, else the error's own message (a JsonRpcProvider throws its
-// fetch failure as it is).
+// The provider's message of a failed RPC call: of a chainReads.NodeError the
+// node's message (nodeMessage). ethers 6 raises a node's error answer to an
+// eth_call or an eth_estimateGas, and a browser wallet's EIP-1193 rejection
+// of an eth_call, as a CALL_EXCEPTION whose shortMessage is "missing revert
+// data" and keeps the answer in info.error: the message of that answer's data
+// (a wallet relaying its node's JSON-RPC error under "Internal JSON-RPC
+// error.") or of the answer itself (a node's error, a browser's "Failed to
+// fetch"). A node's error answer to another request is in info.error where
+// ethers names its kind (NONCE_EXPIRED, REPLACEMENT_UNDERPRICED, ...), else
+// in `error` of an UNKNOWN_ERROR ("could not coalesce error"). Without one
+// the message is ethers' shortMessage, else the error's own message (a
+// JsonRpcProvider throws its fetch failure as it is).
 export const providerMessage = (error) =>
-  error?.info?.error?.data?.message ?? error?.info?.error?.message ?? error?.shortMessage ?? error?.message ?? String(error);
+  error?.nodeMessage ?? error?.info?.error?.data?.message ?? error?.info?.error?.message ?? error?.error?.message ??
+  error?.shortMessage ?? error?.message ?? String(error);
 
 // The widest block range one eth_getLogs call spans. The LiteForge testnet's
 // Zeeve RPC (https://rpc.testnet.liteforge.zeeve.net/) refuses a wider one

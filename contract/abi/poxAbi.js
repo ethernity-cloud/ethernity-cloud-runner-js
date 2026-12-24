@@ -26,6 +26,7 @@ export const POX_ABI = [
   'function epochWords() view returns (uint256 price, uint256 tokenPerPol, uint256 avgGasPriceWei, uint16 epoch)',
   'function endTerms() view returns (uint256 bondPerOffer, uint32 noticeSeconds, uint32 judgingSeconds, uint32 unbondSeconds, uint32 graceSeconds)',
   'function _getDORequestsCount() view returns (uint256 _length)',
+  'function _getDPRequestsCount() view returns (uint256 _length)',
   'function _getDORequest(uint256 _requestListItem) view returns (address downer, uint8 cpuRequest, uint8 memoryRequest, uint8 storageRequest, uint8 bandwidthRequest, uint16 duration, uint8 maxPrice, uint256 status)',
   'function getDORequestStamp(uint256 id) view returns (uint8 cpuCores, uint16 ramMemoryGB, uint8 storageGB, uint8 bandwidthMbps, uint32 durationSec, uint8 instances, uint32 createdAt, uint48 createdBlock, bytes22 seedStamp, uint8 status)',
   'function getDORequestImages(uint256 id) view returns (uint32 trustedZoneIndex, uint32 secureLockIndex, bytes32 trustedZoneKey, bool session, address pinnedNode)',
@@ -89,7 +90,8 @@ export const PRICING_ABI = [
 export const READER_ABI = [
   `function quote() view returns (uint256 pricePerCuHourWei, uint256 tokenPerPol, uint256 avgGasPriceWei, uint256 smoothedUtilization, uint256 capacityGflops, uint256 loadGflops, uint256 epochIndex, ${PRICING_PARAMS} params)`,
   'function keysOf(string metadata1) pure returns (bytes32 trustedZoneKey, bytes32 imageKey)',
-  'function settlementOf(uint256 orderId) view returns (uint16 hoursBilled, uint256 workWei, uint256 feesWei, uint256 chainPaidWei, uint256 refundWei, uint8 outcome)'
+  'function settlementOf(uint256 orderId) view returns (uint16 hoursBilled, uint256 workWei, uint256 feesWei, uint256 chainPaidWei, uint256 refundWei, uint8 outcome)',
+  'function cheapestOffer(uint256 fromId, uint256 count, (uint16 cpu, uint16 memGB, uint16 storageGB, uint16 bandwidthMbps, uint16 enclaveGiB, uint16 epcUnits, uint32 gflops) ask, uint32 maxGflops) view returns (uint256 id, uint256 tipPerCuHourWei, uint32 gflops)'
 ];
 
 // The matching's parameterSet(index): one tuple, whose members the runner

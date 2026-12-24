@@ -81,9 +81,26 @@ export const runnerWorld = ({ keySets, matching = true, version = '2.0', token =
     nodeTermsOf: (s, [node]) => (s.nodes && s.nodes[node.toLowerCase()] ? s.nodes[node.toLowerCase()].terms : [false, false, 0, 0, false, 0n, 0, false])
   });
   world.pricing = chain.deploy(NAMED.pricing, model(PRICING_ABI, { params: PARAMS, baseFee: false }, { params: (s) => [s.params], hasBaseFee: (s) => s.baseFee }));
+  // The reader: its quote, each order's settlementOf, and cheapestOffer over
+  // the PoX's offers as PoxReader.cheapestOffer reads them: among DP
+  // requests fromId to fromId + count - 1 (or the last), the AVAILABLE one
+  // whose every resource is at least the ask's and whose GFLOPS are at most
+  // maxGflops (0: any), the lowest tip, between equal tips the lowest id;
+  // zeros where none is.
   world.reader = chain.deploy(NAMED.reader, model(READER_ABI, { settlements: {} }, {
     quote: () => [world.price, 0n, 0n, 0n, 0n, 0n, 0n, PARAMS],
-    settlementOf: (s, [id]) => s.settlements[Number(id)] || [0, 0n, 0n, 0n, 0n, 0]
+    settlementOf: (s, [id]) => s.settlements[Number(id)] || [0, 0n, 0n, 0n, 0n, 0],
+    cheapestOffer: (s, [fromId, count, ask, maxGflops], ctx) => {
+      const { offers } = ctx.model(poxAddress).state;
+      let best = [0n, 0n, 0];
+      for (let id = Number(fromId); id < Math.min(Number(fromId) + Number(count), offers.length); id += 1) {
+        const { resources, tip, available } = offers[id];
+        if (!available || resources.some((have, i) => have < Number(ask[i]))) continue;
+        if (Number(maxGflops) && resources[6] > Number(maxGflops)) continue;
+        if (best[2] === 0 || tip < best[1]) best = [BigInt(id), tip, resources[6]];
+      }
+      return best;
+    }
   }));
   if (matching) {
     chain.deploy(NAMED.matching, model(MATCHING_ABI, { claims: false, sets: [parameterSet()], marked: {}, banned: {} }, {

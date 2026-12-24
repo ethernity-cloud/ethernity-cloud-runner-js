@@ -9,12 +9,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
-import { Chain, Replica, TestClock } from './helpers/chainStandIn.js';
+import { Chain, Replica, TestClock, rpcError } from './helpers/chainStandIn.js';
 import { poxModel, tokenModel } from './helpers/poxModels.js';
 import { POX_ABI } from '../contract/abi/poxAbi.js';
 import { TOKEN_ABI } from '../contract/abi/tokenAbi.js';
 import { ChainReads, Highest, NotHeld, requestOf } from '../chainReads.js';
-import { SendRefused, SendReverted, Sender, T1, T2, FeeCeilingError } from '../sends.js';
+import { HANDOVER_REFUSED, SendRefused, SendReverted, Sender, T1, T2, FeeCeilingError } from '../sends.js';
 import { ECError, networkEntry } from '../enums.js';
 import { cidv1Raw } from '../ipfs.js';
 import EthernityCloudRunner from '../runner.js';
@@ -290,6 +290,57 @@ test('another process\'s transaction holding the nonce in the pool moves the add
   assert.deepEqual(w.chain.refusals, ['replacement transaction underpriced']);
   assert.equal(w.chain.transactions.get(landed.transactionHash).nonce, 1);
   assert.equal(requests(w), 1);
+});
+
+// The first hand-over of the add is answered `text`; where `holds`, the node
+// holds the transaction in its pool all the same, as a node that took these
+// bytes before.
+const firstAnswered = (w, text, holds) => {
+  let first = true;
+  w.chain.sendHooks.push((hash, handed, tx) => {
+    if (!first) return null;
+    first = false;
+    if (holds) {
+      w.chain.pool.set(hash, { sender: tx.from.toLowerCase(), nonce: tx.nonce, to: tx.to, data: tx.data, maxFee: null, gasPrice: tx.gasPrice });
+      w.chain.transactions.set(hash, { nonce: tx.nonce, maxFee: null, block: null, to: tx.to, data: tx.data });
+    }
+    throw rpcError(-32000, text);
+  });
+};
+
+test('a first hand-over the node answers rlp: unknown transaction type 7 is its refusal, told, and nothing is waited for: no request', async () => {
+  const w = world();
+  firstAnswered(w, 'rlp: unknown transaction type 7', false);
+  const start = w.clock.now();
+  await assert.rejects(w.sender.send(add(w)), (e) => e instanceof SendRefused && e.reason === 'rlp: unknown transaction type 7');
+  assert.deepEqual(w.told, [HANDOVER_REFUSED('The request', 'rlp: unknown transaction type 7')]);
+  assert.equal(w.told[0], 'The request: the node refused the transaction (rlp: unknown transaction type 7); nothing was sent.');
+  assert.equal(w.chain.sent.length, 1);
+  assert.equal(w.clock.now(), start);
+  assert.equal(requests(w), 0);
+});
+
+test('a first hand-over answered that the transaction is known or its nonce used, while the add is mined, lands: one request', async () => {
+  for (const text of ['known transaction: 0x6c1f5ad3c42bcb0da7fdcfd8e3c3a4dd9c3d7c4c1b5e7f7b5f5d2a1e0c9b8a76', 'nonce too low: next nonce 5, tx nonce 3', 'OldNonce', 'already known']) {
+    const w = world();
+    firstAnswered(w, text, true);
+    const landed = await w.sender.send(add(w));
+    assert.ok(landed.receipt !== null || landed.effect === 0, text);
+    assert.equal(ours(w).length, 1, text);
+    assert.deepEqual(w.told.filter((told) => told.includes('refused')), [], text);
+    assert.equal(requests(w), 1, text);
+  }
+});
+
+test('a phrase of the node\'s answers inside a longer word names nothing: the first hand-over is refused, no request', async () => {
+  for (const text of ['xalready known', 'nonce too lowest', 'replacement transaction underpriced2']) {
+    const w = world();
+    firstAnswered(w, text, false);
+    await assert.rejects(w.sender.send(add(w)), (e) => e instanceof SendRefused && e.reason === text, text);
+    assert.deepEqual(w.told, [HANDOVER_REFUSED('The request', text)], text);
+    assert.equal(w.chain.sent.length, 1, text);
+    assert.equal(requests(w), 0, text);
+  }
 });
 
 test('a base fee above the open send\'s fee signs it again at the same nonce: one request', async () => {

@@ -66,8 +66,10 @@ test('ethers raises a browser wallet\'s rejection of an eth_call as a CALL_EXCEP
   }
   assert.equal(FETCH_EXCEPTION.info.error.message, FETCH_FAILED);
   assert.deepEqual(RELAYED_EXCEPTION.info.error.data, { message: FETCH_FAILED });
-  // An error ethers raises with no rejection in it is named by its short
+  // A node's answer to a request ethers does not coalesce is named by the
+  // node's message; an error ethers raises with no answer in it by its short
   // message; an error of the platform's by its message.
+  assert.equal(providerMessage(ethers.makeError('could not coalesce error', 'UNKNOWN_ERROR', { error: { code: -32000, message: 'already known' } })), 'already known');
   assert.equal(providerMessage(ethers.makeError('could not coalesce error', 'UNKNOWN_ERROR', {})), 'could not coalesce error');
   assert.equal(providerMessage(fetchFailed()), FETCH_FAILED);
   assert.equal(providerMessage(Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' })), 'connect ECONNREFUSED 127.0.0.1:8545');

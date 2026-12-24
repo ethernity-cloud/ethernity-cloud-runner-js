@@ -68,7 +68,9 @@ export const NO_INPUT_STORAGE = "No IPFS API of the caller's own is set: a sessi
 export const CLOSED_PAID = (order, hours) => `Closed by its close row this order is paid for its ${hours} hours; terminate() ends it at the hours served, and so does terminateOrder(${order}).`;
 // What terminate() tells before the termination is sent; and of the lowest
 // input no output answers, on its way for `seconds` of `limit`, the seconds
-// past which it is late at a termination.
+// past which it is late at a termination: `seconds` counted from the later
+// of its input row's block time and the run's start plus its allowance
+// (session._openInput).
 export const TERMINATE_PAYS = 'You pay the hours served so far. Where an answer or a message is past its limit you pay the whole hours up to the last answer on the chain.';
 export const ON_ITS_WAY = (position, seconds, limit) => `Message ${position} has been on its way for ${seconds} s. Cancelled after ${limit} s you pay up to the last answer alone; cancelled now, up to now.`;
 // What is told of the result of an order terminated, `n` the output rows it
@@ -213,8 +215,8 @@ export class EthernityCloudSession {
   // files went to and the PoX it went through. Of the runner it reads its
   // clock, whether it is closed and its entry's inputLimit; it calls its
   // chainReads, sender, polled, keysOf, verifyProtocol, setInForce,
-  // trustedZoneBuilds, keySetOf, terminateOrder, orderResult and
-  // dispatchECEvent.
+  // runAllowance, trustedZoneBuilds, keySetOf, terminateOrder, orderResult
+  // and dispatchECEvent.
   constructor(runner, record) {
     this.runner = runner;
     this.record = { ...record, secureLock: { ...record.secureLock }, trustedZone: { ...record.trustedZone } };
@@ -886,7 +888,9 @@ export class EthernityCloudSession {
       before it have ended: told first TERMINATE_PAYS and, where the lowest
       input of the session that no output answers (_openInput) has been on
       its way for fewer seconds than its limit at a termination, ON_ITS_WAY
-      with those seconds and the limit's. With `wait` it answers the order's
+      with those seconds and the limit's; the seconds count from the later of
+      its input row's block time and the run's start (sessionOf's startedAt)
+      plus the order's run allowance. With `wait` it answers the order's
       result as the handle sums it up (_summary), else null. */
   terminate(wait = true) {
     return this._queued(async () => {
@@ -911,9 +915,13 @@ export class EthernityCloudSession {
   // The lowest input row of the session read as an input that no output row
   // answers and that landed before the input cutoff, where an output row of
   // the rows bought is left for it, at the block of the last read:
-  // { position, seconds, limit }, seconds the chain time from its row's
-  // block to the read's, limit its figures at a termination (_inputLimit);
-  // null for none.
+  // { position, seconds, limit }, limit its figures at a termination
+  // (_inputLimit), seconds the chain time from its reference to the read's
+  // head time, 0 where the reference is not past yet. The reference is the
+  // later of its row's block time and the run's start (sessionOf's
+  // startedAt) plus the seconds of the order's run allowance
+  // (runner.runAllowance), which stands for the run's block of the result
+  // (result-fields.json v6.limits.input.termination); null for none.
   async _openInput() {
     const { state } = this;
     if (!state || !this.start || state.outputs >= state.admitted) return null;
@@ -923,7 +931,9 @@ export class EthernityCloudSession {
       if (row.read.kind !== 'input' || !unanswered.has(row.position)) continue;
       const landed = (await this.runner.polled(() => reads.block(row.block))).timestamp;
       if (landed >= this.end - SEND_CUTOFF_SECONDS) return null;
-      return { position: row.position, seconds: state.timestamp - landed, limit: await this._inputLimit(state.block) };
+      const [allowance] = await this.runner.runAllowance(reads, state.block, this.record);
+      const reference = Math.max(landed, state.startedAt + allowance);
+      return { position: row.position, seconds: Math.max(0, state.timestamp - reference), limit: await this._inputLimit(state.block) };
     }
     return null;
   }

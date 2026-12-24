@@ -20,7 +20,9 @@
 // - The reads of the terms at one block (TermsReads): the price, the
 //   pricing's bounds, the fees, the chain fee and its serving gas, the lowest
 //   bid of a listed node, the images' records, a pinned node's standing, the
-//   parameter set's bound of a file, and the wallet's open requests.
+//   parameter set's bound of a file, the wallet's open requests, and the
+//   cheapest AVAILABLE offer that covers a request (offerAsk, the reader's
+//   cheapestOffer).
 import { ethers } from 'ethers';
 import {
   MATCHING_ABI, MATCH_READER_ABI, PRICING_ABI, READER_ABI, SET_EFFECT_AT, SET_FILE_MAX_BYTES
@@ -49,6 +51,9 @@ export const MAX_DECLARED = 256;
 export const MAX_EPC_UNITS = 65535;
 export const EPC_UNIT_MIB = 64;
 const MAX_NEED_WITHOUT_CEILING = 65535;
+// The GFLOPS a request that states none needs where its ceiling is none or
+// DEFAULT_NEED_GFLOPS or more (spec/matching.md section 4, need).
+export const DEFAULT_NEED_GFLOPS = 100;
 export const METADATA_MAX_BYTES = 2048;
 // A file's bound where the PoX names no PoxMatching or no parameter set
 // stands (verdict-word.json memberRecords.sizeLimit).
@@ -282,6 +287,24 @@ export const addTerms = (terms, epc, memory, bid, metadata, claims, gflopsMax, m
   };
 };
 
+// The GFLOPS an offer holds at the least to cover a request (spec/matching.md
+// section 4, need; the node agent and PoxMatching hold an offer to it): the
+// figure the request states, `required`; where it states none, its
+// `ceiling` where that is 1 to DEFAULT_NEED_GFLOPS - 1, else
+// DEFAULT_NEED_GFLOPS.
+export const needGflops = (required, ceiling) => {
+  if (Number(required)) return Number(required);
+  return Number(ceiling) > 0 && Number(ceiling) < DEFAULT_NEED_GFLOPS ? Number(ceiling) : DEFAULT_NEED_GFLOPS;
+};
+
+// [ask, ceiling] of addTerms' object, what the reader's cheapestOffer is
+// asked of offers: the add's resources with the GFLOPS of needGflops, and the
+// add's ceiling alone (0 for none).
+export const offerAsk = (terms) => {
+  const r = terms.resources;
+  return [[r.cpu, r.memGB, r.storageGB, r.bandwidthMbps, r.enclaveGiB, r.epcUnits, needGflops(r.gflops, terms.maxGflops)], terms.maxGflops];
+};
+
 // addDORequestV2's arguments in their order, from addTerms' object and the
 // four strings.
 export const addArguments = (terms, metadata) => {
@@ -467,6 +490,27 @@ export class TermsReads {
       if (bannedUntil > now) return `the node ${node} is banned until ${bannedUntil}`;
     }
     return null;
+  }
+
+  // The PoX's count of DP requests (_getDPRequestsCount), every offer ever
+  // added.
+  async dpRequests(block) {
+    return Number(await this.call(block, this.pox, '_getDPRequestsCount'));
+  }
+
+  // { id, tipPerCuHourWei, gflops } of the cheapest AVAILABLE offer among DP
+  // requests `first` to `last` - 1 that covers `ask` and whose GFLOPS are at
+  // most `maxGflops` (0: any), the reader's cheapestOffer of each window of
+  // `window` ids: the lowest tip, between equal tips the lowest id; null
+  // where none does.
+  async cheapestOffer(block, ask, maxGflops, first, last, window) {
+    let best = null;
+    for (let start = first; start < last; start += window) {
+      const [id, tip, gflops] = await this.call(block, this.reader, 'cheapestOffer', start, Math.min(window, last - start), ask, maxGflops);
+      const found = { id: Number(id), tipPerCuHourWei: BigInt(tip), gflops: Number(gflops) };
+      if (found.gflops !== 0 && (best === null || found.tipPerCuHourWei < best.tipPerCuHourWei || (found.tipPerCuHourWei === best.tipPerCuHourWei && found.id < best.id))) best = found;
+    }
+    return best;
   }
 
   // [id, escrow] of each request of `ids`, which `wallet` added, that is

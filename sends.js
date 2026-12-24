@@ -15,10 +15,13 @@
 // signer names it as its fee; `again` false: a purpose judged lost is
 // SendRefused and not sent again. Sender.send takes it to its end:
 //
-// 1. The gas is estimated. An estimate that reverts is refused only where
-//    the call reverts at the head read before it too (SendRefused with the
-//    revert's reason); an estimate a replica behind answered says nothing,
-//    and it is made again at the next poll.
+// 1. The gas is estimated at the head read before it. An estimate that
+//    reverts is refused only where the call reverts at that head too
+//    (SendRefused with the revert's reason); an estimate a replica behind
+//    answered says nothing, and it is made again at the next poll, as are an
+//    estimate no node answered and a read of the head that failed. Another
+//    error the node answers to the estimate is told (ESTIMATE_ANSWERED) and
+//    thrown as it is: nothing is sent.
 // 2. Where the program holds the key (a signer with a signingKey), the nonce
 //    is chosen under a lock of the process for each chain and account: the
 //    larger of the wallet's pending count and one past the highest nonce of a
@@ -34,11 +37,12 @@
 //    head too, the fee ceiling (FeeCeilingError), a hand-over no node
 //    received (a refused connection, a name that does not resolve, an HTTP
 //    429), a node's answer to the first hand-over that names its own
-//    refusal. Answers that the nonce is used or the transaction known
-//    (NOT_REFUSED) are no refusal: the node may have mined these very bytes.
-//    A nonce held in the pool by another transaction of the wallet
-//    (NONCE_HELD) is passed over: the call is signed at the next nonce,
-//    NEXT_NONCE_ATTEMPTS times at most.
+//    refusal (told as HANDOVER_REFUSED). Answers that the nonce is used or
+//    the transaction known (NOT_REFUSED) are no refusal: the node may have
+//    mined these very bytes. A nonce held in the pool by another transaction
+//    of the wallet (NONCE_HELD) is passed over: the call is signed at the
+//    next nonce, NEXT_NONCE_ATTEMPTS times at most. A phrase of either list
+//    names an answer only where it stands in it whole (standsWhole).
 // 4. Settling, every POLL_SECONDS: the receipt of any of the send's hashes
 //    decides first, status 1 landed, status 0 reverted (SendReverted, the
 //    reason read by replaying the call at its block). Without one, at the
@@ -62,7 +66,7 @@
 //    wait ends where the run ends (`ended()`): an Error whose code is
 //    ECError.CLOSED, naming the hash handed over.
 import { ethers } from 'ethers';
-import { ChainReads, Clock } from './chainReads.js';
+import { ChainReads, Clock, nodeErrorMessage } from './chainReads.js';
 import { ECError } from './enums.js';
 import { providerMessage } from './utils.js';
 
@@ -91,6 +95,10 @@ export const MAX_FEE_PER_GAS_ENV = 'ECLD_MAX_FEE_PER_GAS';
 
 export const T1 = (s, n) => `The chain has made no block for ${s} s (the newest is ${n}). Nothing is sent again; the run goes on with the next block.`;
 export const T2 = (what, hash, s) => `${what}: transaction ${hash} has no receipt after ${s} s; it is waited for and not sent a second time.`;
+// What is told of a node's error answer to a send's estimate and to its
+// first hand-over.
+export const ESTIMATE_ANSWERED = (what, message) => `${what}: the node answered its gas estimate with an error (${message}); nothing was sent.`;
+export const HANDOVER_REFUSED = (what, message) => `${what}: the node refused the transaction (${message}); nothing was sent.`;
 
 // A send no node took: nothing of it is on chain.
 export class SendRefused extends Error {
@@ -139,7 +147,19 @@ const underNonceLock = (fn) => {
 };
 
 const lower = (error) => String(providerMessage(error)).toLowerCase();
-const names = (message, texts) => texts.some((text) => message.includes(text));
+const LETTER_OR_DIGIT = /[\p{L}\p{N}]/u;
+// Whether `phrase` stands whole in `message`: at a place where the character
+// before it and the character after it is no letter and no digit, or where
+// the text begins or ends.
+const standsWhole = (message, phrase) => {
+  for (let at = message.indexOf(phrase); at !== -1; at = message.indexOf(phrase, at + 1)) {
+    const before = at === 0 ? '' : message[at - 1];
+    const after = message.slice(at + phrase.length, at + phrase.length + 1);
+    if (!LETTER_OR_DIGIT.test(before) && !LETTER_OR_DIGIT.test(after)) return true;
+  }
+  return false;
+};
+const names = (message, texts) => texts.some((text) => standsWhole(message, text));
 const codeOf = (error) => error && (error.code || (error.cause && error.cause.code) || (error.error && error.error.code));
 
 // Whether a hand-over's error shows that no node took it: a connection
@@ -266,24 +286,39 @@ export class Sender {
     return { type: 2, maxFeePerGas, maxPriorityFeePerGas: priority };
   }
 
-  // The gas of `call`: its estimate and GAS_MARGIN on top. An estimate that
-  // reverts where the call reverts at the head too is SendRefused; one whose
-  // call does not is made again at the next poll.
+  // The gas of `call`: its estimate and GAS_MARGIN on top, at the head read
+  // before it. An estimate that reverts where the call reverts at that head
+  // too is SendRefused; one whose call does not is made again at the next
+  // poll, as are an estimate no node answered and a read of the head that
+  // failed. Another error the node answers to the estimate is told
+  // (ESTIMATE_ANSWERED) and thrown as it is: nothing is sent.
   async estimate(send, call) {
     const from = await this.account();
+    const reverts = (error) => error.code === 'CALL_EXCEPTION' && nodeErrorMessage(error) === null;
     for (;;) {
       this.ensureRunning();
       let head = null;
       try {
         head = (await this.reads.head()).number;
-        const estimate = await this.provider.estimateGas({ from, ...call });
-        return (estimate * GAS_MARGIN[0]) / GAS_MARGIN[1];
-      } catch (estimated) {
-        if (estimated.code === 'CALL_EXCEPTION' && head !== null) {
-          try {
-            await this.provider.call({ from, ...call, blockTag: head });
-          } catch (reverted) {
-            if (reverted.code === 'CALL_EXCEPTION') throw new SendRefused(send.what, providerMessage(reverted));
+      } catch (error) {
+        head = null;
+      }
+      if (head !== null) {
+        try {
+          const estimate = await this.provider.estimateGas({ from, ...call });
+          return (estimate * GAS_MARGIN[0]) / GAS_MARGIN[1];
+        } catch (estimated) {
+          const answered = nodeErrorMessage(estimated);
+          if (answered !== null) {
+            this.told(ESTIMATE_ANSWERED(send.what, answered));
+            throw estimated;
+          }
+          if (reverts(estimated)) {
+            try {
+              await this.provider.call({ from, ...call, blockTag: head });
+            } catch (reverted) {
+              if (reverts(reverted)) throw new SendRefused(send.what, providerMessage(reverted));
+            }
           }
         }
       }
@@ -355,8 +390,9 @@ export class Sender {
 
   // Hands `raw` to the node: true once a node may hold it, false where
   // another transaction holds its nonce (NONCE_HELD). SendRefused where no
-  // node received it or the first hand-over is refused; a later hand-over
-  // decides nothing.
+  // node received it or the first hand-over is refused, the refusal told
+  // first (HANDOVER_REFUSED); a later hand-over decides nothing. The node's
+  // answer is read by its own text (providerMessage).
   async handOver(send, hash, raw, first) {
     let untakenError = null;
     for (let attempt = 0; attempt < HANDOVER_ATTEMPTS; attempt += 1) {
@@ -372,7 +408,10 @@ export class Sender {
           if (names(message, NOT_REFUSED)) return true;
           if (names(message, NONCE_HELD)) return false;
           if (!first) return true;
-          if (error.error || (error.info && error.info.error)) throw new SendRefused(send.what, providerMessage(error));
+          if (error.error || (error.info && error.info.error)) {
+            this.told(HANDOVER_REFUSED(send.what, providerMessage(error)));
+            throw new SendRefused(send.what, providerMessage(error));
+          }
           return true;
         }
       }
