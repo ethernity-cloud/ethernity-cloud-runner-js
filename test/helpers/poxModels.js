@@ -368,6 +368,13 @@ export const stateCommit = (registry, wallet, key, cid, ctx) => {
   s.lastBlock = ctx.block;
 };
 
+// The PoX's CommitRefused of a record of `wallet` and the key of text `key`
+// in output row `position` of order `orderId` of `pox` (a model), in the
+// block of `ctx` (a chain action's): the registry passed the record over.
+export const commitRefused = (pox, orderId, wallet, key, position, ctx) => {
+  ctx.emit(pox.address, 'CommitRefused', [orderId, wallet, keyHash(key), position]);
+};
+
 // A node's placement of an order on request `id` of `pox` (a model), as the
 // PoX's _placeOrder leaves it: OPEN, the request BOOKED; a pinned request's
 // order is born approved. Returns the order's id.

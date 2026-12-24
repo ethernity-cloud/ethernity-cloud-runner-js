@@ -18,11 +18,13 @@
  * existing dApp code that treats results as strings keeps working: the
  * string view of a json result is the source text of its member data.
  *
- * StateCache stores the ESR state carried by result envelopes, keyed by
- * (enclave wallet, state key), in memory unless the caller names a storage
- * (runner.enableStateCache(backend)). The runner auto-populates it from every
- * result and gates reads behind a free on-chain check (getState eth_call):
- * while the cached version is current, a read costs zero orders and zero gas.
+ * StateCache keeps the states a result carries that the chain shows saved
+ * (resultStates.SAVED), each under its chain, the state registry the PoX
+ * names, the ESR wallet and the state key, in memory unless the caller names
+ * a storage (runner.enableStateCache(backend)); LOCAL mode keeps the states
+ * of the local test API under the chain LOCAL and no registry. runner.esrRead
+ * serves an entry after a free check of the registry's getState: while the
+ * entry is the registry's state, a read costs no order and no gas.
  */
 import { numberIs, readJsonText } from './jsonText.js';
 
@@ -63,6 +65,7 @@ export const textResult = (raw) => ({
   type: 'text',
   data: raw,
   esr: null,
+  esrNode: null,
   raw,
   legacy: raw,
 });
@@ -77,6 +80,8 @@ export const textResult = (raw) => ({
  *               not write back as its text standing as that text; base64:
  *               bytes; text: a string)
  *   esr         the envelope's esr attachment or null
+ *   esrNode     the node of the member esr (jsonText.readJsonText), whose
+ *               nodes tell a number literal from a string; null for none
  *   raw         the exact result text as received
  *   legacy      the string view: of a json result the source text of its
  *               member data
@@ -88,6 +93,7 @@ export function parseResultEnvelope(raw, orderId = null, challenge = null) {
   const valueOf = (name) => (members.has(name) ? members.get(name).value : undefined);
   out.isEnvelope = true;
   out.esr = valueOf('esr') || null;
+  out.esrNode = out.esr === null ? null : members.get('esr');
   const rtype = valueOf('type') || 'text';
   const rdata = valueOf('data');
   if (rtype === 'base64') {
@@ -113,35 +119,6 @@ export function parseResultEnvelope(raw, orderId = null, challenge = null) {
   return out;
 }
 
-/** localStorage-backed store (browser), a backend a caller names with runner.enableStateCache(backend). */
-export class LocalStorageBackend {
-  constructor(prefix = 'ecld-esr-cache:') {
-    this.prefix = prefix;
-  }
-
-  get(k) {
-    const v = window.localStorage.getItem(this.prefix + k);
-    return v ? JSON.parse(v) : undefined;
-  }
-
-  set(k, v) {
-    window.localStorage.setItem(this.prefix + k, JSON.stringify(v));
-  }
-
-  delete(k) {
-    window.localStorage.removeItem(this.prefix + k);
-  }
-
-  keys() {
-    const out = [];
-    for (let i = 0; i < window.localStorage.length; i += 1) {
-      const k = window.localStorage.key(i);
-      if (k && k.startsWith(this.prefix)) out.push(k.slice(this.prefix.length));
-    }
-    return out;
-  }
-}
-
 /** In-memory store, the default. */
 class MemoryBackend {
   constructor() {
@@ -155,49 +132,43 @@ class MemoryBackend {
   set(k, v) {
     this.map.set(k, v);
   }
-
-  delete(k) {
-    this.map.delete(k);
-  }
-
-  keys() {
-    return [...this.map.keys()];
-  }
 }
 
 export class StateCache {
   /**
-   * backend: any { get(k), set(k,v), delete(k), keys() } store, such as
-   * LocalStorageBackend in a browser. Defaults to an in-memory Map.
+   * backend: any { get(k), set(k, v) } store; the cache calls those two
+   * alone. Defaults to an in-memory Map.
    */
   constructor(backend = null) {
     this.backend = backend || new MemoryBackend();
   }
 
-  static key(wallet, key) {
-    return `${(wallet || '').toLowerCase()}|${key}`;
+  // The backend's key of an entry: `<chain id>|<registry, lower
+  // case>|<wallet, lower case>|<key>`.
+  static key(chainId, registry, wallet, key) {
+    return `${chainId}|${String(registry).toLowerCase()}|${String(wallet).toLowerCase()}|${key}`;
   }
 
-  get(wallet, key) {
-    const e = this.backend.get(StateCache.key(wallet, key));
+  // The entry of `key` of `wallet` cached under the chain `chainId` and the
+  // state registry `registry`, a copy; null for none. An entry cached under
+  // another chain or registry is not read.
+  get(chainId, registry, wallet, key) {
+    const e = this.backend.get(StateCache.key(chainId, registry, wallet, key));
     return e ? { ...e } : null;
   }
 
-  set(wallet, key, state, version, cid) {
-    this.backend.set(StateCache.key(wallet, key), {
+  // Caches `state` of `key` of `wallet` at `version` (as the result gives
+  // it) with `cid` under the chain `chainId` and the state registry
+  // `registry`.
+  set(chainId, registry, wallet, key, state, version, cid) {
+    this.backend.set(StateCache.key(chainId, registry, wallet, key), {
       state,
-      version: Number(version),
+      version,
       cid,
       wallet,
+      chainId,
+      registry,
       savedAt: Math.floor(Date.now() / 1000),
     });
-  }
-
-  invalidate(wallet, key) {
-    this.backend.delete(StateCache.key(wallet, key));
-  }
-
-  clear() {
-    for (const k of this.backend.keys()) this.backend.delete(k);
   }
 }

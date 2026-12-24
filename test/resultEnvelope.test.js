@@ -179,7 +179,14 @@ test('the state cache made on first use keeps its entries in memory, and a stora
   assert.equal(cache.backend.constructor.name, 'MemoryBackend');
   assert.equal(new StateCache().backend.constructor.name, 'MemoryBackend');
   const kept = new Map();
-  const backend = { get: (k) => kept.get(k), set: (k, v) => kept.set(k, v), delete: (k) => kept.delete(k), keys: () => [...kept.keys()] };
-  runner.enableStateCache(backend).set('0xab', 'k', 'v', 1, 'cid');
-  assert.equal(kept.size, 1);
+  const backend = { get: (k) => kept.get(k), set: (k, v) => kept.set(k, v) };
+  const registry = `0x${'AB'.repeat(20)}`;
+  const wallet = `0x${'Cd'.repeat(20)}`;
+  runner.enableStateCache(backend).set('8995', registry, wallet, 'k', 'v', 1, 'cid');
+  assert.deepEqual([...kept.keys()], [`8995|0x${'ab'.repeat(20)}|0x${'cd'.repeat(20)}|k`]);
+  assert.deepEqual(runner._getStateCache().get('8995', registry.toLowerCase(), wallet, 'k'), {
+    state: 'v', version: 1, cid: 'cid', wallet, chainId: '8995', registry, savedAt: kept.values().next().value.savedAt
+  });
+  assert.equal(runner._getStateCache().get('80002', registry, wallet, 'k'), null);
+  assert.equal(runner._getStateCache().get('8995', `0x${'ef'.repeat(20)}`, wallet, 'k'), null);
 });

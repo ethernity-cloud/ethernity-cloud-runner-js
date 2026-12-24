@@ -9,7 +9,8 @@
 // kind (object, array, string, number, true, false, null), the source text
 // it stands in, text.slice(start, end), and its JavaScript value; an
 // object's node also holds `members`, a Map of each member's name to its
-// value's node, and a number's node `text`, its source text. A number's value
+// value's node, an array's node `items`, the nodes of its items in their
+// order, and a number's node `text`, its source text. A number's value
 // is the JavaScript number where that number writes back as its text, else
 // its text: a whole number above 2^53, 1.0 and 1e3 stand as their text.
 // numberIs reads a number's text by its value.
@@ -127,6 +128,7 @@ export const readJsonText = (text, depth) => {
       const object = c === OBJECT_OPEN;
       const close = object ? OBJECT_CLOSE : ARRAY_CLOSE;
       const members = new Map();
+      const items = [];
       const out = object ? {} : [];
       at += 1;
       white();
@@ -148,6 +150,7 @@ export const readJsonText = (text, depth) => {
             members.set(name, node);
             Object.defineProperty(out, name, { value: node.value, writable: true, enumerable: true, configurable: true });
           } else {
+            items.push(node);
             out.push(node.value);
           }
           white();
@@ -157,7 +160,7 @@ export const readJsonText = (text, depth) => {
           if (next !== COMMA) refuse();
         }
       }
-      return object ? { kind: 'object', start, end: at, value: out, members } : { kind: 'array', start, end: at, value: out };
+      return object ? { kind: 'object', start, end: at, value: out, members } : { kind: 'array', start, end: at, value: out, items };
     }
     if (c === QUOTE) {
       const out = string();

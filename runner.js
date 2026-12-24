@@ -22,7 +22,8 @@ import { imageString, inputString, payloadString, readSuitePrefix, reservedPrefi
 import { fieldRefusal, readResult, runBlock } from './storedResult.js';
 import { ROWS_BY_NAME, rowOf, told } from './resultReport.js';
 import { resolveWalletContext } from './walletContext.js';
-import { StateRegistry, registryAddress } from './stateRegistry.js';
+import { NoStateRegistry, StateRegistry, keyHash, registryAddress } from './stateRegistry.js';
+import { MAX_ENTRIES, REFUSED, REPLACED, SAVED, entryRefusal, standingOf, versionOf, walletRefusal } from './resultStates.js';
 import { numberOf } from './jsonText.js';
 import { StateCache, parseResultEnvelope, textResult } from './stateCache.js';
 import { CLOSED_PAID, EthernityCloudSession } from './session.js';
@@ -143,6 +144,28 @@ const stateAnswer = (wallet, state) => ({
   wallet, version: numberOf(String(state.version)), cid: state.cid, committedBlock: numberOf(String(state.committedBlock))
 });
 
+// The nodes of the entries of the esr of the typed view `view`
+// (stateCache.parseResultEnvelope), null where its esr is no object or its
+// entries no array.
+const esrEntries = (view) => {
+  const esr = view.esrNode;
+  const entries = esr && esr.kind === 'object' ? esr.members.get('entries') : null;
+  return entries && entries.kind === 'array' ? entries.items : null;
+};
+
+// The item of resultStates of the esr entry whose node is `node`, with no
+// standing: its key, version and cid as the result holds them (null where
+// the entry is no object or holds none).
+const stateItem = (node) => {
+  const held = (name) => (node.kind === 'object' && node.members.has(name) ? node.members.get(name).value : null);
+  return { key: held('key'), version: held('version'), cid: held('cid'), standing: null, registryVersion: null, registryCid: null, refusedRows: [], why: null };
+};
+
+// Whether the cached `entry` is the registry's `state` of its key: its CID
+// and the registry's where both are known, else its version and the
+// registry's.
+const cachedStands = (entry, state) => (entry.cid && state.cid ? entry.cid === state.cid : BigInt(entry.version) === state.version);
+
 // How long, in chain time from the result's time (orderResultAt), its
 // result.txt is asked for; after it the result is given with its code alone.
 export const RESULT_READ_SECONDS = 7200;
@@ -183,6 +206,25 @@ export const VALIDATORS_JUDGE = 'The validators judge this order: it ended witho
 export const VERDICT_HELD = 'the approvals contract holds a sealed verdict of the order: it is waited for.';
 export const EXPIRY_OFF = (order) => `Order ${order} has no result at its deadline, and the setting expireOrders is off: the order stays live, and nothing was sent for it.`;
 export const EXPIRED = (order, refund) => `Order ${order} has expired: it ended without a result, and its escrow, less the fixed pay of the notice and the expiry, is in the balance inside the PoX${refund === null ? '' : ` of ${refund} wei`}.`;
+// What is told of the states a result carries (holdStates), each once: an
+// entry that does not stand as the result gives it, an entry that is no
+// state, an esr whose wallet keys no state, the entries past those held to
+// the chain and a PoX that names no state registry; a key as JSON.stringify
+// writes it. The why of an item with no standing, and of each item in LOCAL
+// mode.
+export const STATE_REPLACED = (order, key, version, held) => `Order ${order}: the state of key ${JSON.stringify(key)} at version ${version} stood on the chain, and a later save of the key took its place: the state registry holds version ${held}.`;
+export const STATE_REFUSED = (order, key, version, held, rows) => `Order ${order}: the save of key ${JSON.stringify(key)} at version ${version} did not stand: the PoX passed it over (CommitRefused, output row ${rows.join(', ')}), and the state registry holds version ${held}.`;
+export const STATE_UNSAVED = (order, key, version, held) => `Order ${order}: the state of key ${JSON.stringify(key)} the result gives at version ${version} is not the state registry's, which holds version ${held}.`;
+export const STATE_WALKED = (walked, lowest) => ` The key's chain was read back ${walked} commits, to version ${lowest}.`;
+export const NO_STATE = (order, index, why) => `Order ${order}: the result's esr entry ${index} is no state (${why}): it is given as the program wrote it.`;
+export const ESR_NO_STATE = (order, why) => `Order ${order}: the result's esr names no state (${why}): its entries are given as the program wrote them.`;
+export const STATES_PAST = (order, count) => `Order ${order}: the result names ${count} esr entries; the first ${MAX_ENTRIES} are held to the chain, and the rest are given as the program wrote them, with no standing.`;
+export const STATES_UNREAD = (order, refusal) => `Order ${order}: ${refusal} The states the result names are given with no standing.`;
+export const PAST_ENTRIES = 'it is past the entries held to the chain';
+export const LOCAL_STATES = 'LOCAL mode reads no chain';
+// The chain the state cache keeps the states of a result of the local test
+// API under, with no registry.
+export const LOCAL_CHAIN = 'LOCAL';
 
 // { due, lateAt, holdsRow } of a PROCESSING order of `figures`
 // (runner.endFigures), as the PoX counts them (_due, _resultDue,
@@ -218,6 +260,7 @@ const resultMembers = (answer) => ({
   startRecordedAt: answer.startRecordedAt,
   report: answer.report,
   resultTold: answer.resultTold,
+  resultStates: answer.resultStates,
   ...(answer.ended === undefined ? {} : { ended: answer.ended, outcome: answer.outcome })
 });
 
@@ -330,7 +373,9 @@ class EthernityCloudRunner extends EventTarget {
   }
 
   // LOCAL mode task flow: same events as a real run, executed by the local
-  // test API (the enclave's own executor) instead of the network.
+  // test API (the enclave's own executor) instead of the network. The typed
+  // view of its result holds resultStates beside its four members
+  // (_localStates).
   async runLocal(code) {
     const post = async (path, body) => {
       const res = await fetch(this.localEndpoint + path, {
@@ -355,7 +400,9 @@ class EthernityCloudRunner extends EventTarget {
       this.progress = ECEvent.IN_PROGRESS;
       this.dispatchECEvent('Executing task on the local test API...');
       const resp = await post('/v1/task', { payload: code, input: this.inputData || null });
-      this.result = this._applyEnvelope(parseResultEnvelope(resp.result));
+      const view = parseResultEnvelope(resp.result);
+      this.result = this._applyEnvelope(view);
+      this.structuredResult.resultStates = this._localStates(view);
       this.resultTaskCode = resp.task_code;
       this.resultTaskCodeName = resp.task_code_name;
       this.progress = ECEvent.FINISHED;
@@ -2188,9 +2235,12 @@ class EthernityCloudRunner extends EventTarget {
   // where the signer and the tag stand its result.txt is read and opened
   // (resultText: resultValue and result its text, resultNote why there is
   // none). `success` where every test stands and the code is 0. The run's
-  // block and the start's time (runFields), and the row of the end
-  // (resultReport.rowOf: its report and resultTold, report) stand beside
-  // them. A figure of a member is a Number, and no member is a bigint.
+  // block and the start's time (runFields), the row of the end
+  // (resultReport.rowOf: its report and resultTold, report) and the states
+  // its esr names held to the chain at the head the order's end was read at
+  // (resultStates, holdStates; [] for every result but a bound envelope)
+  // stand beside them. A figure of a member is a Number, or its decimal text
+  // where JavaScript does not write it back, and no member is a bigint.
   async orderResult(record) {
     const keys = await this.foundKeys(record);
     if (!keys) {
@@ -2218,7 +2268,8 @@ class EthernityCloudRunner extends EventTarget {
       runStartedAt: null,
       startRecordedAt: null,
       report: null,
-      resultTold: null
+      resultTold: null,
+      resultStates: []
     };
     if (end.resultBlock === 0) {
       const ended = ENDED_UNRESULTED[end.outcome] || `its settlement outcome is ${end.outcome}`;
@@ -2251,7 +2302,134 @@ class EthernityCloudRunner extends EventTarget {
       ...this.report(endRow, record.orderId, reading.code)
     });
     const view = reading.why === null && code === 0 ? parseResultEnvelope(text, record.orderId, fields[3]) : textResult(text);
+    if (view.isEnvelope) answer.resultStates = await this.holdStates(record, reads, end, view);
     return { answer, view, fields };
+  }
+
+  // The resultStates of the result of the order of `record`, its order's end
+  // `end` (orderEnd) and its typed view `view`, an envelope bound to the
+  // order: one item an entry of its esr, in their order (stateItem), the
+  // first MAX_ENTRIES held to the chain, the state registry the PoX names
+  // (record.contracts, verifyProtocol where the record holds none) read at
+  // end.head (resultStates.standingOf, through polled), sessionOf's
+  // startBlock read at that head before the first entry held to it, the
+  // CommitRefused logs of the order and the wallet when the first entry asks
+  // for its key's rows (refusedRows). An item with no standing says why:
+  // PAST_ENTRIES, the wallet's refusal, the entry's refusal, the
+  // NoStateRegistry sentence. Told at WARNING, in this order: STATES_PAST
+  // once a result, ESR_NO_STATE or STATES_UNREAD once, then for each entry
+  // NO_STATE, STATE_REPLACED, STATE_REFUSED or STATE_UNSAVED (STATE_WALKED
+  // after it where the walk ended above the entry's version). A saved entry
+  // that holds a state enters the state cache under the chain, the registry,
+  // the wallet and the key. [] where the esr is no object or its entries no
+  // array.
+  async holdStates(record, reads, end, view) {
+    const entries = esrEntries(view);
+    if (entries === null) return [];
+    const id = record.orderId;
+    const warn = (text) => this.dispatchECEvent(text, ECLog.WARNING);
+    const items = entries.map(stateItem);
+    const walletWhy = entries.length ? walletRefusal(view.esr) : null;
+    let registry = null;
+    let unread = null;
+    if (entries.length && walletWhy === null) {
+      if (!record.contracts) await this.verifyProtocol(record);
+      try {
+        registry = new StateRegistry(reads, registryAddress(record.contracts, record.pox));
+      } catch (error) {
+        if (!(error instanceof NoStateRegistry)) throw error;
+        unread = error.message;
+      }
+    }
+    if (entries.length > MAX_ENTRIES) warn(STATES_PAST(id, entries.length));
+    if (walletWhy !== null) warn(ESR_NO_STATE(id, walletWhy));
+    else if (unread !== null) warn(STATES_UNREAD(id, unread));
+    const cache = this._getStateCache();
+    let refused = null;
+    for (const [index, node] of entries.entries()) {
+      const item = items[index];
+      if (index >= MAX_ENTRIES) {
+        item.why = PAST_ENTRIES;
+        continue;
+      }
+      const entryWhy = walletWhy === null ? entryRefusal(node) : null;
+      if (entryWhy !== null) warn(NO_STATE(id, index, entryWhy));
+      item.why = walletWhy || entryWhy || unread;
+      if (item.why !== null) continue;
+      const { wallet } = view.esr;
+      const entry = { key: item.key, version: versionOf(node.members.get('version')), cid: item.cid };
+      if (refused === null) {
+        const pox = record.poxContract.getContract();
+        const start = Number((await this.polled(() => reads.call(end.head, pox, 'sessionOf', id)))[2]);
+        refused = this.refusedRows(record, wallet, start, end.resultBlock);
+      }
+      const standing = await this.polled(() => standingOf(registry, end.head, wallet, entry, refused));
+      const held = String(standing.registry.version);
+      Object.assign(item, { standing: standing.standing, registryVersion: numberOf(held), registryCid: standing.registry.cid, refusedRows: standing.rows });
+      const version = String(entry.version);
+      if (standing.standing === SAVED) {
+        if (cache && node.members.has('state')) cache.set(this.cacheChain(), registry.address, wallet, entry.key, node.members.get('state').value, item.version, item.cid);
+      } else if (standing.standing === REPLACED) {
+        warn(STATE_REPLACED(id, entry.key, version, held));
+      } else if (standing.standing === REFUSED) {
+        warn(STATE_REFUSED(id, entry.key, version, held, standing.rows));
+      } else {
+        const walked = standing.lowest === null || standing.lowest <= entry.version ? '' : STATE_WALKED(standing.walked, String(standing.lowest));
+        warn(`${STATE_UNSAVED(id, entry.key, version, held)}${walked}`);
+      }
+    }
+    return items;
+  }
+
+  // (key) -> the output rows, in their order, of the order of `record` whose
+  // CommitRefused names `wallet` and the key (a promise): the PoX's
+  // CommitRefused logs of the order and the wallet (the event's first two
+  // indexed topics) from block `start` to `resultBlock`, in queries of at
+  // most LOG_RANGE_BLOCKS blocks, read when the first key is asked for and
+  // kept, grouped by the key's hash; none where `start` is 0, the order's
+  // session never started, before which no row of it lands.
+  refusedRows(record, wallet, start, resultBlock) {
+    const pox = record.poxContract.getContract();
+    let found = null;
+    return async (key) => {
+      if (found === null) {
+        const rows = new Map();
+        for (let from = start; start !== 0 && from <= resultBlock; from += LOG_RANGE_BLOCKS) {
+          const logs = await pox.queryFilter(pox.filters.CommitRefused(record.orderId, wallet), from, Math.min(from + LOG_RANGE_BLOCKS - 1, resultBlock));
+          for (const log of logs) {
+            const hash = String(log.args.key).toLowerCase();
+            rows.set(hash, [...(rows.get(hash) || []), Number(log.args.position)]);
+          }
+        }
+        found = rows;
+      }
+      return [...(found.get(keyHash(key)) || [])].sort((a, b) => a - b);
+    };
+  }
+
+  // The chain the state cache keeps the runner's states under: its network's
+  // chain id.
+  cacheChain() {
+    return String(this.entry.chainId);
+  }
+
+  // The resultStates of a result of the local test API, whose typed view is
+  // `view` (LOCAL mode reads no chain): each entry of its esr with no
+  // standing, its why LOCAL_STATES; each entry that is a state by its form,
+  // of an esr whose wallet is in its form, and that holds a state is cached
+  // as the result states it, under LOCAL_CHAIN and no registry.
+  _localStates(view) {
+    const entries = esrEntries(view);
+    if (entries === null) return [];
+    const cache = this._getStateCache();
+    const keyed = walletRefusal(view.esr) === null;
+    return entries.map((node) => {
+      const item = { ...stateItem(node), why: LOCAL_STATES };
+      if (cache && keyed && entryRefusal(node) === null && node.members.has('state')) {
+        cache.set(LOCAL_CHAIN, '', view.esr.wallet, item.key, node.members.get('state').value, item.version, item.cid);
+      }
+      return item;
+    });
   }
 
   // The result of the order of `record` (orderResult's answer): the
@@ -2260,8 +2438,9 @@ class EthernityCloudRunner extends EventTarget {
   // resultHash its object's CID, resultTaskCode, resultTaskCodeInt,
   // resultValue and result its text, resultReading, resultNote), the run's
   // (runBlock, runStartedAt, startRecordedAt), the end's (report, resultTold),
-  // and on an order CANCELED with no result `ended` and `outcome`; null where
-  // no keys of the request are held.
+  // the states its esr names held to the chain (resultStates), and on an
+  // order CANCELED with no result `ended` and `outcome`; null where no keys
+  // of the request are held.
   async getResultFromOrder(record) {
     const read = await this.orderResult(record);
     return read === null ? null : read.answer;
@@ -2274,9 +2453,10 @@ class EthernityCloudRunner extends EventTarget {
   /**
    * Typed view of the last result: { type, data, esr, raw }, and of a result
    * read from the chain its members beside them (resultReading, resultNote,
-   * runBlock, runStartedAt, startRecordedAt, report, resultTold; on an order
-   * canceled with no result ended and outcome); null before a result. Every member is JSON's:
-   * JSON.stringify gives it whole.
+   * runBlock, runStartedAt, startRecordedAt, report, resultTold,
+   * resultStates; on an order canceled with no result ended and outcome), of
+   * a result of the local test API resultStates beside them; null before a
+   * result. Every member is JSON's: JSON.stringify gives it whole.
    */
   getStructuredResult() {
     return this.structuredResult || null;
@@ -2286,8 +2466,10 @@ class EthernityCloudRunner extends EventTarget {
    * Keep the typed view `parsed` of a result's text
    * (stateCache.parseResultEnvelope) as the last result's. Returns the legacy
    * STRING view for this.result so string-treating dApps keep working; the
-   * typed view is kept on this.structuredResult. When the state cache is
-   * enabled, every envelope's esr entries refresh it.
+   * typed view is kept on this.structuredResult. The wallet of the result's
+   * esr, where it is 0x and 40 hex digits, is kept as the wallet of the run's
+   * securelock (esrWallet). No state is cached here: holdStates caches a
+   * state the chain shows saved, _localStates one of the local test API.
    */
   _applyEnvelope(parsed) {
     this.structuredResult = {
@@ -2296,22 +2478,9 @@ class EthernityCloudRunner extends EventTarget {
       esr: parsed.esr,
       raw: parsed.raw,
     };
-    const esr = parsed.esr;
-    if (esr && esr.wallet) {
-      if (this.secureLockEnclave) {
-        this._esrWalletMemo = this._esrWalletMemo || {};
-        this._esrWalletMemo[this.secureLockEnclave] = esr.wallet;
-      }
-      const cache = this._getStateCache();
-      if (cache) {
-        for (const entry of esr.entries || []) {
-          try {
-            if ('state' in entry) {
-              cache.set(esr.wallet, entry.key, entry.state, entry.version || 0, entry.cid);
-            }
-          } catch (e) { /* cache is best-effort */ }
-        }
-      }
+    if (this.secureLockEnclave && walletRefusal(parsed.esr) === null) {
+      this._esrWalletMemo = this._esrWalletMemo || {};
+      this._esrWalletMemo[this.secureLockEnclave] = parsed.esr.wallet;
     }
     return parsed.legacy;
   }
@@ -2329,11 +2498,11 @@ class EthernityCloudRunner extends EventTarget {
 
   /**
    * Configure the ESR state cache (it is already ON BY DEFAULT). Use this only
-   * to choose a backend: `backend` is any { get, set, delete, keys } store,
-   * such as stateCache.LocalStorageBackend in a browser; defaults to an
-   * in-memory Map.
-   * Every task result carrying an ESR attachment refreshes the cache, and
-   * esrRead() serves unchanged state from it after a free on-chain check.
+   * to choose a backend: `backend` is any { get(k), set(k, v) } store, the
+   * two calls the cache makes; defaults to an in-memory Map.
+   * A state a result carries that the chain shows saved enters the cache
+   * (holdStates), and esrRead() serves it after a free check of the state
+   * registry.
    */
   enableStateCache(backend = null) {
     this._stateCacheDisabled = false;
@@ -2348,17 +2517,33 @@ class EthernityCloudRunner extends EventTarget {
   }
 
   /**
-   * Cache-gated ESR read.
+   * Cache-gated ESR read: { state, version, cid, wallet, fromCache,
+   * checkedOnChain, standing }.
    *
-   * Serves state from the cache while a FREE on-chain check (getState in the
-   * state registry the PoX names, callRegistry) confirms it is current;
-   * otherwise submits one state-fetch task (the SDK's built-in `esrFetch`, or
-   * `readCode`) and refreshes the cache from its result envelope. Outside
-   * LOCAL mode the registry is learned first, before the cache is read and
-   * before any task: a PoX that names none ends the call with
-   * stateRegistry.NoStateRegistry.
+   * Outside LOCAL mode the state registry the PoX names is learned first,
+   * before the cache is read and before any task (callRegistry): a PoX that
+   * names none ends the call with stateRegistry.NoStateRegistry, and a
+   * `registryAddress` other than the PoX's with an Error. Where `force` is
+   * not given, the cache is on, a wallet is known (`enclaveWallet`, else the
+   * one the results of the securelock named) and the cache holds an entry of
+   * the key under the runner's chain and that registry, a FREE check reads
+   * the key's state in the registry at the head the registry was read at,
+   * tried as the reads before a request are; the entry is served (fromCache
+   * and checkedOnChain true, standing resultStates.SAVED) where its CID and
+   * the registry's are both known and equal, and where a CID is missing on
+   * one side, where the two versions are equal. A check that fails is told at
+   * DEBUG and the task runs; close() ends the call (ECError.CLOSED).
    *
-   * Returns { state, version, cid, wallet, fromCache, checkedOnChain }.
+   * Otherwise one state-fetch task runs by run(), on the securelock, the
+   * node, the trustedzone, the resources and the options the caller gives:
+   * its payload is ecld.fetch of the key as one JSON string literal, or
+   * `readCode` as the caller wrote it. An error run() throws passes as it
+   * is; a run that ends otherwise than in ECStatus.SUCCESS throws naming the
+   * key and getLastError(), else the task code's name. The entry of the
+   * result whose key is the key is answered with its item's standing
+   * (resultStates; checkedOnChain whether it has one), and only a saved one
+   * entered the cache. In LOCAL mode no registry is read and every read runs
+   * the task.
    */
   async esrRead({
     key,
@@ -2366,7 +2551,6 @@ class EthernityCloudRunner extends EventTarget {
     enclaveWallet = null,
     readCode = null,
     force = false,
-    trustMinVersion = null,
     secureLockEnclave = null,
     nodeAddress = '',
     trustedZoneEnclave = null,
@@ -2377,68 +2561,36 @@ class EthernityCloudRunner extends EventTarget {
     const enclave = secureLockEnclave || this.secureLockEnclave;
     let wallet = enclaveWallet || this.esrWallet(enclave);
     const found = this.localMode ? null : await this.callRegistry('esrRead', registryAddress);
-
-    let checkedOnChain = false;
     const cache = this._getStateCache();
-    if (!force && cache && wallet && found) {
-      const entry = cache.get(wallet, key);
-      if (entry) {
-        try {
-          const onchain = await this.readBeforeRequest(() => found.registry.state(found.block, wallet, key));
-          checkedOnChain = true;
-          // Prefer cid equality (content-addressed); fall back to version.
-          // trustMinVersion covers the caller's own still-relaying commit:
-          // external writes only increase the version, so they invalidate.
-          let fresh = false;
-          if (entry.cid && onchain.cid) fresh = entry.cid === onchain.cid;
-          if (!fresh) fresh = Number(onchain.version) === Number(entry.version);
-          if (!fresh && trustMinVersion != null) {
-            fresh = Number(onchain.version) <= Number(trustMinVersion);
-          }
-          if (fresh) {
-            return {
-              state: entry.state,
-              version: entry.version,
-              cid: entry.cid,
-              wallet,
-              fromCache: true,
-              checkedOnChain: true,
-            };
-          }
-        } catch (e) {
-          // Fail safe: never serve a maybe-stale cache on an errored check.
-          checkedOnChain = false;
+    const entry = !force && cache && wallet && found ? cache.get(this.cacheChain(), found.registry.address, wallet, key) : null;
+    if (entry) {
+      try {
+        const state = await this.readBeforeRequest(() => found.registry.state(found.block, wallet, key));
+        if (cachedStands(entry, state)) {
+          return { state: entry.state, version: entry.version, cid: entry.cid, wallet, fromCache: true, checkedOnChain: true, standing: SAVED };
         }
+      } catch (error) {
+        if (error.code === ECError.CLOSED) throw error;
+        this.dispatchECEvent(`esrRead free check failed (${providerMessage(error)}); running task`, ECLog.DEBUG);
       }
     }
-
-    // Miss / stale / forced: run one state-fetch task, cache from its envelope.
-    // The task goes by run()'s own road, on the securelock, the node, the
-    // trustedzone, the resources and the options the caller gives.
-    const code = readCode || `esrFetch('${key}')`;
     if (!enclave) throw new Error('esrRead needs secureLockEnclave (no previous run to inherit from)');
-    await this.run(resources, enclave, code, nodeAddress, trustedZoneEnclave, options);
+    await this.run(resources, enclave, readCode || `ecld.fetch(${JSON.stringify(key)})`, nodeAddress, trustedZoneEnclave, options);
+    if (this.status !== ECStatus.SUCCESS) {
+      throw new Error(`esrRead task failed for key ${JSON.stringify(key)}: ${this.lastError || this.resultTaskCodeName}`);
+    }
     const structured = this.getStructuredResult();
-    const esrAtt = (structured && structured.esr) || null;
-    if (!esrAtt) {
-      throw new Error(
-        `esrRead: result carried no state for key '${key}' ` +
-          '(is the enclave built with ESR and the new result API?)'
-      );
+    const esr = (structured && structured.esr) || null;
+    if (!esr) {
+      throw new Error(`esrRead: result carried no state for key ${JSON.stringify(key)} (is the enclave built with ESR and the new result API?)`);
     }
-    wallet = esrAtt.wallet || wallet;
-    const entry = (esrAtt.entries || []).find((e) => e.key === key);
-    if (!entry) {
-      throw new Error(`esrRead: result carried no state entry for key '${key}'`);
-    }
-    return {
-      state: entry.state,
-      version: entry.version,
-      cid: entry.cid,
-      wallet,
-      fromCache: false,
-      checkedOnChain,
-    };
+    wallet = esr.wallet || wallet;
+    const entries = Array.isArray(esr.entries) ? esr.entries : [];
+    const index = entries.findIndex((e) => e !== null && typeof e === 'object' && e.key === key);
+    if (index < 0) throw new Error(`esrRead: result carried no state entry for key ${JSON.stringify(key)}`);
+    const { standing } = structured.resultStates[index];
+    const { state, version, cid } = entries[index];
+    return { state, version, cid, wallet, fromCache: false, checkedOnChain: standing !== null, standing };
   }
 
   // The ESR wallet the results of the securelock `enclave` named last
