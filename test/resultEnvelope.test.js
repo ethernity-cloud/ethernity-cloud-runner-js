@@ -13,7 +13,7 @@ import { createHash } from 'node:crypto';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import { runOf, worldOrSkip } from './helpers/flowWorld.js';
 import { ENVELOPE_MAX_DEPTH, StateCache, envelopeBound, envelopeMembers, parseResultEnvelope } from '../stateCache.js';
-import { numberIs, readJsonText } from '../jsonText.js';
+import { MAX_VALUE_DIGITS, numberIs, readJsonText } from '../jsonText.js';
 import { ECLog } from '../enums.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 import EthernityCloudRunner from '../runner.js';
@@ -138,6 +138,21 @@ test('a byte order mark, an ecld that is no number and NaN are no envelope; a nu
   for (const [text, n, is] of [['1', 1n, true], ['1.0', 1n, true], ['10e-1', 1n, true], ['0.1e1', 1n, true], ['1.5', 1n, false], ['-1', 1n, false], ['0', 0n, true], ['-0.0', 0n, true], ['1e400', 1n, false]]) {
     assert.equal(numberIs(text, n), is, text);
   }
+});
+
+test('a whole number is read by its value up to 30 digits, counted before a number is built of them', () => {
+  assert.equal(MAX_VALUE_DIGITS, 30);
+  assert.equal(numberIs(`1${'0'.repeat(29)}`, 10n ** 29n), true);
+  assert.equal(numberIs(`1${'0'.repeat(30)}`, 10n ** 30n), false);
+  assert.equal(numberIs('1e30', 10n ** 30n), false);
+  assert.equal(numberIs('1e29', 10n ** 29n), true);
+  assert.equal(numberIs(`0.${'0'.repeat(40)}1e41`, 1n), true);
+  for (const text of ['4101', '4101.0', '4.101e3']) assert.equal(numberIs(text, 4101n), true, text);
+  assert.equal(numberIs(`1${'0'.repeat(7999999)}`, 1n), false);
+  assert.equal(numberIs(`9${'9'.repeat(7999999)}`, 9n), false);
+  assert.equal(numberIs(`1e${'9'.repeat(8000000)}`, 1n), false);
+  assert.equal(numberIs(`1e-${'9'.repeat(8000000)}`, 0n), false);
+  assert.equal(numberIs(`1e${'0'.repeat(7999999)}1`, 10n), true);
 });
 
 test('the runner\'s log and its events of a failed program name its order and its code, not its text', async (t) => {

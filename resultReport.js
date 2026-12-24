@@ -40,11 +40,16 @@ export const RUN_TEXTS = [
   'SECURELOCK_SILENT: the run started after the start allowance.'
 ];
 // The texts of the limits (result-fields.json v6.limits.texts): <p> the
-// position of a session's input, a plain decimal below field 8.
+// position of a session's input, a plain decimal below field 8 and below
+// INPUT_ROW_BOUND.
 export const ANSWER_LATE = 'SESSION_RELAY_FAULT: a finished answer was not on the chain within the limit.';
 export const INPUT_LATE = 'SESSION_RELAY_FAULT: session input <p> was not delivered within the limit.';
 export const ANSWER_UNREAD = 'CHAIN_UNAVAILABLE: the limit of a finished answer passed while the chain was not read.';
 export const INPUT_UNREAD = 'CHAIN_UNAVAILABLE: the limit of session input <p> passed while the chain was not read.';
+// The input rows of a session a field 2 is held to by position: the first
+// 1,024, the rows the validators' members read and no more
+// (result-fields.json v6.membersChecks.rowBound, v6.limits.textsRule).
+export const INPUT_ROW_BOUND = 1024;
 // The codes of a failure of the program or of its request that is paid.
 const range = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
 export const PROGRAM_CODES = [...range(1, 8), ...range(21, 32), 35, 36, 38, 60];
@@ -124,11 +129,11 @@ export const READING_ROWS = Object.freeze({
 const RUN_TEXT_DIGESTS = RUN_TEXTS.map((text) => sha256(text, true));
 
 // Which of `texts` (an answer's fixed text, an input's form) field 2 is the
-// SHA-256 of: 'answer', 'input' for the form at a position below `inputs`
-// (field 8), else null.
+// SHA-256 of: 'answer', 'input' for the form at a position below the smaller
+// of `inputs` (field 8) and INPUT_ROW_BOUND, else null.
 export const limitText = (field2, [answer, form], inputs) => {
   if (field2 === sha256(answer, true)) return 'answer';
-  for (let position = 0; position < (inputs || 0); position += 1) {
+  for (let position = 0; position < Math.min(inputs || 0, INPUT_ROW_BOUND); position += 1) {
     if (field2 === sha256(form.replace('<p>', String(position)), true)) return 'input';
   }
   return null;

@@ -39,21 +39,40 @@ export const numberOf = (text) => {
   return String(n) === text ? n : text;
 };
 
+// The most digits of a whole number numberIs reads by its value: a literal
+// that states a whole number of more digits states none it is asked about
+// (the JavaScript trustedzone's json_text.js MAX_VALUE_DIGITS).
+export const MAX_VALUE_DIGITS = 30;
+// The digits of an exponent, past its leading zeros, above which it is
+// beyond every bound.
+const EXPONENT_DIGITS = 15;
+
 // Whether the JSON number `text` states the value of the whole number `n` (a
-// bigint), read from its digits: 4101, 4101.0 and 4.101e3 state 4101n.
+// bigint), read from its digits: 4101, 4101.0 and 4.101e3 state 4101n. A
+// literal whose digits are all 0 states 0; else its digits are counted from
+// the first that is not 0 to the units place, the exponent applied, before
+// any number is built from them: a value with a digit below the units place
+// is no whole number, and a whole number of more than MAX_VALUE_DIGITS digits
+// is none asked about.
 export const numberIs = (text, n) => {
   const parts = NUMBER_PARTS.exec(text);
   if (!parts) return false;
-  const [, sign, whole, fraction = '', exponent = '0'] = parts;
-  let digits = `${whole}${fraction}`.replace(/^0+/, '');
-  if (digits === '') return n === 0n;
-  if ((sign === '-') !== (n < 0n)) return false;
-  const magnitude = n < 0n ? -n : n;
-  const zeros = digits.length - digits.replace(/0+$/, '').length;
-  digits = digits.slice(0, digits.length - zeros);
-  const power = BigInt(exponent) - BigInt(fraction.length) + BigInt(zeros);
-  if (power < 0n || power > BigInt(magnitude.toString().length)) return false;
-  return BigInt(digits) * 10n ** power === magnitude;
+  const [, sign, whole, fraction = '', exponentText = '0'] = parts;
+  const digits = `${whole}${fraction}`;
+  const first = digits.search(/[1-9]/);
+  if (first < 0) return n === 0n;
+  let last = digits.length - 1;
+  while (digits[last] === '0') last -= 1;
+  const [, exponentSign, exponentDigits] = /^([+-]?)0*([0-9]+)$/.exec(exponentText);
+  const exponent = exponentDigits.length > EXPONENT_DIGITS ? Infinity : Number(exponentDigits);
+  const shift = exponentSign === '-' ? -exponent : exponent;
+  // The place of digit k: 10 to the place is its unit, the last digit of
+  // the whole part at place 0.
+  const place = (k) => whole.length - 1 - k;
+  const unit = place(last) + shift;
+  if (unit < 0 || place(first) + shift + 1 > MAX_VALUE_DIGITS) return false;
+  const value = BigInt(digits.slice(first, last + 1)) * 10n ** BigInt(unit);
+  return (sign === '-' ? -value : value) === n;
 };
 
 // The node of the one value of the JSON text `text`, its arrays and objects

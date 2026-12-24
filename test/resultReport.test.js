@@ -2,8 +2,9 @@
 // (verdict-word.json ends, result-fields.json v6.run.texts and
 // v6.limits.texts): each row of the table, the rows paid on every class held
 // to the codes of ends[0], 20 and 62 on both classes, field 20 of 0 under
-// each kind of code, the texts of a 62, a 39 and a 47, the readings of a
-// stored result, and what an -unsafe network changes. Then the runner over
+// each kind of code, the texts of a 62, a 39 and a 47 and the input rows a
+// text is held to (v6.membersChecks.rowBound), the readings of a stored
+// result, and what an -unsafe network changes. Then the runner over
 // the stand-in chain: an end whose row sends the task again is sent again
 // only for an order its request serves no more and whose session holds no
 // row, and a run whose second request the wallet does not cover ends with
@@ -17,7 +18,8 @@ import { CAT } from './helpers/kubo.js';
 import { TOKEN, WALLET } from './helpers/runnerWorld.js';
 import { runOf, worldOrSkip } from './helpers/flowWorld.js';
 import {
-  ANSWER_LATE, ANSWER_UNREAD, BEFORE_PROGRAM_CODES, INPUT_LATE, INPUT_UNREAD, REFUNDED, ROWS, ROWS_BY_NAME, RUN_TEXTS, rowOf, told
+  ANSWER_LATE, ANSWER_UNREAD, BEFORE_PROGRAM_CODES, INPUT_LATE, INPUT_ROW_BOUND, INPUT_UNREAD, REFUNDED, ROWS, ROWS_BY_NAME, RUN_TEXTS,
+  limitText, rowOf, told
 } from '../resultReport.js';
 import { READ_TESTS } from '../storedResult.js';
 import { ECLog, ECStatus } from '../enums.js';
@@ -133,6 +135,30 @@ test('a 39 and a 47 are read by the text of their limit', (t) => {
   assert.equal(row(47, { field2: sha('CHAIN_UNAVAILABLE: another text') }).name, 'chain');
   for (const code of [39, 40, 44, 45, 46]) assert.ok(row(code).sentAgain && !row(code).paid, String(code));
   for (const code of [47, 59, 63]) assert.ok(!row(code).sentAgain && !row(code).paid, String(code));
+});
+
+test('an input is named among the first input rows the validators\' members read, whatever field 8 states, and no further', (t) => {
+  const r = specOrSkip(t, 'result-fields.json');
+  if (!r) return;
+  assert.equal(INPUT_ROW_BOUND, r.v6.membersChecks.rowBound);
+  assert.ok(r.v6.limits.textsRule.includes('at most v6.membersChecks.rowBound of them'));
+  // Field 8 of 2^64 - 1 as the runner reads a plain decimal field.
+  const highest = Number('18446744073709551615');
+  const limits = r.v6.limits.texts;
+  for (const [name, answer, form, code, named] of [
+    ['inputLate', ANSWER_LATE, INPUT_LATE, 39, 'inputLate'], ['inputUnread', ANSWER_UNREAD, INPUT_UNREAD, 47, 'limitUnread']
+  ]) {
+    for (const v of limits[name].vectors) {
+      for (const inputs of [v.position + 1, INPUT_ROW_BOUND, highest]) {
+        assert.equal(limitText(v.sha256, [answer, form], inputs), 'input', `${name} ${v.position} under ${inputs}`);
+        assert.equal(row(code, { field2: v.sha256, inputs }).name, named, `${name} ${v.position} under ${inputs}`);
+      }
+    }
+    const beyond = sha(form.replace('<p>', String(INPUT_ROW_BOUND)));
+    assert.equal(limitText(beyond, [answer, form], highest), null, name);
+  }
+  assert.equal(row(39, { field2: sha(INPUT_LATE.replace('<p>', String(INPUT_ROW_BOUND))), inputs: highest }).name, 'relay');
+  assert.equal(row(47, { field2: sha(INPUT_UNREAD.replace('<p>', String(INPUT_ROW_BOUND))), inputs: highest }).name, 'chain');
 });
 
 test('a stored result that fails a test is refunded, and on an -unsafe network its waived tests are not sent again', () => {
