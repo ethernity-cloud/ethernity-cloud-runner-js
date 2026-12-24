@@ -1913,12 +1913,6 @@ class EthernityCloudRunner extends EventTarget {
     Object.assign(record, { chainId: BigInt(chainId), pox, account });
   }
 
-  // The PoX's session functions and events (contract/abi/poxAbi.js), with
-  // the wallet's signer.
-  async sessionContract() {
-    return this.pox.getContract();
-  }
-
   // The key ring of the runner's wallet in the key store of the process
   // (resultKeyStore.KeyRing): one ring a store and an account, which holds
   // the wallet's signature in memory once it gave it.
@@ -2917,11 +2911,6 @@ class EthernityCloudRunner extends EventTarget {
     const storage = new ipfsClient.Storage(this.clock);
     storage.initializeIntake(network, baseUrl);
     this.storage = storage;
-  }
-
-  // use this in order to reset the instance and have a new runner
-  static resetInstance() {
-    EthernityCloudRunner.instance = null;
   }
 
 

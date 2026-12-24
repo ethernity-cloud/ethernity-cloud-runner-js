@@ -13,7 +13,7 @@ import { ethers } from 'ethers';
 import { abiOrSkip, specOrSkip } from './helpers/litvmSpec.js';
 import {
   APPROVALS_ABI, MATCHING_ABI, MATCH_READER_ABI, PARAM_EPOCH_SECONDS, PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS,
-  POX_ABI, PRICING_ABI, READER_ABI, REGISTRY_ABI, SET_ALLOWANCE_BLOCKS, SET_ALLOWANCE_SECONDS, SET_CLAIMS, SET_EFFECT_AT,
+  POX_ABI, PRICING_ABI, READER_ABI, REGISTRY_ABI, SET_ALLOWANCE_BLOCKS, SET_ALLOWANCE_SECONDS, SET_EFFECT_AT,
   SET_FILE_MAX_BYTES, SET_INPUT_BLOCKS, SET_INPUT_SECONDS, SET_MESSAGE_MAX_BYTES, STATE_REGISTRY_ABI
 } from '../contract/abi/poxAbi.js';
 import { TOKEN_ABI } from '../contract/abi/tokenAbi.js';
@@ -175,7 +175,6 @@ test('the positions the runner reads of params() and parameterSet(index) name th
   const set = files['IPoxMatching.json'].getFunction('parameterSet(uint256)').outputs[0].components.map((c) => c.name);
   assert.equal(set.length, 40);
   assert.equal(set[SET_EFFECT_AT], 'effectAt');
-  assert.equal(set[SET_CLAIMS], 'claims');
   assert.equal(set[SET_FILE_MAX_BYTES], 'fileMaxBytes');
   assert.equal(set[SET_MESSAGE_MAX_BYTES], 'messageMaxBytes');
   assert.equal(set[SET_INPUT_SECONDS], 'inputSeconds');

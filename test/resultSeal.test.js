@@ -1,7 +1,7 @@
 // The runner's reading of result.txt against pox-smart-contract-litvm
-// spec/result-seal.json: the reader's tests in their order, the info, the
-// shared secret, the key and the base nonce of the hello vector, and every
-// case of vectors.cases in the tests' order, read where the stored result
+// spec/result-seal.json: every why it gives a name of reader.tests, the info,
+// the shared secret, the key and the base nonce of the hello vector, and
+// every case of vectors.cases in the tests' order, read where the stored result
 // names the case's CID (each variant built as the generator builds it and
 // held to the file's SHA-256 of its text first). The bound of a result.txt
 // is the one of the plaintext the trustedzone takes (handover.json
@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import { KEM_MLKEM768_X25519, bytesToHex, decapsulate, hexToBytes, keySchedule, utf8Bytes, xwingKeyPair } from '../suite2Crypto.js';
 import {
-  BACK_MAX_BYTES, READER_TESTS, RESULT_HEADER_BYTES, RESULT_TXT_MAX_BYTES, newResultKey, openResult, resultSealInfo
+  BACK_MAX_BYTES, RESULT_HEADER_BYTES, RESULT_TXT_MAX_BYTES, newResultKey, openResult, resultSealInfo
 } from '../resultSeal.js';
 import { unixfsCid } from '../ipfs.js';
 
@@ -26,12 +26,48 @@ const opened = (text, read, cid = null) => {
   return openResult(bytes, { ...read, cid: cid === null ? unixfsCid(bytes) : cid });
 };
 
-test('the reader\'s tests are the file\'s in their order, the pointer first and utf8 last', (t) => {
+// The text of each case of vectors.cases `v.cases` by its name: the hello
+// vector, the empty one and the one not UTF-8, and the hello vector changed
+// as the case says.
+const caseTexts = (v) => {
+  const hello = v.hello.resultTxt;
+  const order8 = hexToBytes(hello);
+  order8.set([0, 0, 0, 0, 0, 0, 0, 8], 12);
+  const ctBit = hexToBytes(hello);
+  ctBit[RESULT_HEADER_BYTES + 1120 + 3] ^= 0x01;
+  return {
+    hello,
+    empty: v.empty.resultTxt,
+    'read-for-order-8': hello,
+    'header-order-8': bytesToHex(order8),
+    'ct-bit': bytesToHex(ctBit),
+    'other-field-2': hello,
+    'upper-case': hello.toUpperCase(),
+    'other-cid': hello,
+    'not-utf8': v.notUtf8.resultTxt
+  };
+};
+
+// Each case of vectors.cases as the reader reads it: [the case, its text,
+// what openResult answers].
+const readCases = async (rs, cb) => {
+  const seed = hexToBytes(cb.vectors.resultKey.seed);
+  const v = rs.vectors;
+  const texts = caseTexts(v);
+  const read = [];
+  for (const c of v.cases) {
+    read.push([c, texts[c.name], await opened(texts[c.name], { orderId: c.orderId ?? v.orderId, seed, chainId: v.chainId, pox: v.pox, field2: c.field2 ?? v.hello.field2 }, c.cid)]);
+  }
+  return read;
+};
+
+test('every why the reader gives over vectors.cases is a name of reader.tests', async (t) => {
   const rs = specOrSkip(t, 'result-seal.json');
   if (!rs) return;
-  assert.deepEqual(READER_TESTS, rs.reader.tests.map((x) => x.why));
-  assert.equal(READER_TESTS[0], 'pointer');
-  assert.equal(READER_TESTS[READER_TESTS.length - 1], 'utf8');
+  const names = rs.reader.tests.map((x) => x.why);
+  const whys = (await readCases(rs, specOrSkip(t, 'challenge-blob.json'))).map(([, , got]) => got.why).filter((why) => why !== null);
+  assert.ok(whys.length > 0);
+  for (const why of whys) assert.ok(names.includes(why), why);
 });
 
 test('the bound of a result.txt is twice the envelope of the largest plaintext the trustedzone takes', (t) => {
@@ -62,37 +98,11 @@ test('the hello vector: info, shared secret, key and base nonce of the runner\'s
 test('every case of result-seal.json vectors.cases reads as the file says', async (t) => {
   const rs = specOrSkip(t, 'result-seal.json');
   if (!rs) return;
-  const cb = specOrSkip(t, 'challenge-blob.json');
-  const seed = hexToBytes(cb.vectors.resultKey.seed);
   const v = rs.vectors;
-  const hello = v.hello.resultTxt;
-  const order8 = (() => {
-    const b = hexToBytes(hello);
-    b.set([0, 0, 0, 0, 0, 0, 0, 8], 12);
-    return bytesToHex(b);
-  })();
-  const ctBit = (() => {
-    const b = hexToBytes(hello);
-    b[RESULT_HEADER_BYTES + 1120 + 3] ^= 0x01;
-    return bytesToHex(b);
-  })();
-  const texts = {
-    hello,
-    empty: v.empty.resultTxt,
-    'read-for-order-8': hello,
-    'header-order-8': order8,
-    'ct-bit': ctBit,
-    'other-field-2': hello,
-    'upper-case': hello.toUpperCase(),
-    'other-cid': hello,
-    'not-utf8': v.notUtf8.resultTxt
-  };
   assert.equal(v.cases.length, 9);
-  assert.deepEqual(v.cases.map((c) => c.name), Object.keys(texts));
-  for (const c of v.cases) {
-    const text = texts[c.name];
+  assert.deepEqual(v.cases.map((c) => c.name), Object.keys(caseTexts(v)));
+  for (const [c, text, got] of await readCases(rs, specOrSkip(t, 'challenge-blob.json'))) {
     assert.equal(textSha256(text), c.resultTxtSha256, c.name);
-    const got = await opened(text, { orderId: c.orderId ?? v.orderId, seed, chainId: v.chainId, pox: v.pox, field2: c.field2 ?? v.hello.field2 }, c.cid);
     assert.deepEqual(got, c.expected, c.name);
   }
 });

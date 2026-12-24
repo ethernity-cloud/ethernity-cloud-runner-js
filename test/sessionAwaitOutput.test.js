@@ -8,10 +8,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { specOrSkip } from './helpers/litvmSpec.js';
-import { sessionWorld } from './helpers/sessionWorld.js';
+import { NO_INPUT_ACK, sessionWorld } from './helpers/sessionWorld.js';
 import { beBytes, concatBytes } from '../suite2Crypto.js';
 import { outputTagMessage, proofKey, tag } from '../proofTags.js';
-import { NO_INPUT_ACK } from '../sessionRows.js';
 
 // A session of suite2Session's start whose chain gains, through `answer`, an
 // ok row with no object answering input `ack` at the next position.
@@ -66,6 +65,30 @@ test('no answer within the time-out of chain time is null; a row answering no in
   assert.equal(await session.awaitOutput(handle(0), 50), null);
   assert.ok(w.clock.now() - from >= 50, 'the time-out is the chain\'s');
   assert.deepEqual(session.outputs.map((m) => [m.ack, m.rowAck]), [[-1, NO_INPUT_ACK.toString()]]);
+});
+
+test('waitOutputs gives the new outputs once it holds the count asked, else what it holds at its time-out of chain time', async (t) => {
+  const s = await sessionWith(t);
+  if (!s) return;
+  const { w, session, answer } = s;
+  await answer(1);
+  await answer(2);
+  assert.deepEqual((await session.waitOutputs(2, 60)).map((m) => m.ack), [1, 2]);
+  await answer(3);
+  const from = w.clock.now();
+  assert.deepEqual((await session.waitOutputs(2, 50)).map((m) => m.ack), [3]);
+  assert.ok(w.clock.now() - from >= 50, 'the time-out is the chain\'s');
+});
+
+test('remainingSeconds is the chain\'s seconds to the order\'s end at the block of a read, and 0 past it', async (t) => {
+  const s = await sessionWith(t);
+  if (!s) return;
+  const { w, session } = s;
+  const left = await session.remainingSeconds();
+  assert.equal(left, session.end - session.state.timestamp);
+  assert.ok(left > 0 && left <= 3600, `${left}`);
+  w.mine(session.end - w.clock.now() + 10);
+  assert.equal(await session.remainingSeconds(), 0);
 });
 
 test('a handle is the order and the position of an input row', async (t) => {

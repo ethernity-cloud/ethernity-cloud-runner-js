@@ -26,7 +26,7 @@ import * as ipfs from '../ipfs.js';
 import { KeyRing, MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 import * as S2 from '../suite2Crypto.js';
 import { HEADER_BYTES, KIND, sealInfo } from '../suite2Envelope.js';
-import { readChallengeText } from '../challengeBlob.js';
+import { readChallengeText } from './helpers/challengeText.js';
 import { readSuitePrefix } from '../suitePrefix.js';
 
 const POX = '0x5fc8d32690cc91d4c39d9d3abcbd16989f875707';

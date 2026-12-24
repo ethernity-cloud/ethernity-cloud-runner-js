@@ -32,9 +32,6 @@ import {
 export const RESULT_MAGIC = 'ECR2';
 export const RESULT_HEADER_BYTES = 26;
 const ENC_BYTES = KEMS[KEM_MLKEM768_X25519].encBytes;
-// The reader's tests in their order (reader.tests); the first that fails is
-// the refusal. A failure of pointer is no answer yet.
-export const READER_TESTS = ['pointer', 'hex', 'form', 'orderId', 'lengths', 'aead', 'checksum', 'utf8'];
 export const BACK_MAX_BYTES = 8388608;
 export const RESULT_TXT_MAX_BYTES = 2 * (RESULT_HEADER_BYTES + ENC_BYTES + BACK_MAX_BYTES + NT);
 const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
@@ -61,14 +58,16 @@ const formOk = (b) =>
 // The reading of the bytes `resultTxt` (a Uint8Array) read where the stored
 // result of order `orderId` on chain `chainId` and PoX `pox` names the CID
 // `cid`, with the result key's `seed`, against `field2`, field 2 of the result
-// string (the SHA-256 of the result in lower-case hex), by READER_TESTS in
-// their order: the bytes give `cid` by the pointer rule (ipfs.unixfsCid);
-// lower-case hex of whole bytes; the magic, the format, kem_id, kdf_id,
-// aead_id and mode; the order; encLen 1,120, ctLen at least 16 and the
-// envelope's length; decapsulation, the key schedule and the AEAD; the
-// plaintext's SHA-256 as lower-case hex equal to `field2`; the plaintext
-// UTF-8, a byte order mark a character of it. { why: null, result } with the
-// result's text, or { why } with the first test that fails.
+// string (the SHA-256 of the result in lower-case hex), by the reader's tests
+// in their order (result-seal.json reader.tests): pointer, the bytes give
+// `cid` by the pointer rule (ipfs.unixfsCid), a failure no answer yet; hex,
+// lower-case hex of whole bytes; form, the magic, the format, kem_id, kdf_id,
+// aead_id and mode; orderId, the order; lengths, encLen 1,120, ctLen at least
+// 16 and the envelope's length; aead, decapsulation, the key schedule and the
+// AEAD; checksum, the plaintext's SHA-256 as lower-case hex equal to
+// `field2`; utf8, the plaintext UTF-8, a byte order mark a character of it.
+// { why: null, result } with the result's text, or { why } with the first
+// test that fails.
 export const openResult = async (resultTxt, { cid, orderId, seed, chainId, pox, field2 }) => {
   if (unixfsCid(resultTxt) !== cid) return { why: 'pointer' };
   if (resultTxt.length % 2 !== 0 || !resultTxt.every(isLowerHex)) return { why: 'hex' };

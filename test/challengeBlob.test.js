@@ -11,7 +11,8 @@ import { labelBytes } from './helpers/labelBytes.js';
 import { generateWallet } from '../utils.js';
 import { bytesToHex, hexToBytes, readBe, utf8Bytes, xwingKeyPair } from '../suite2Crypto.js';
 import { KIND, challengeLine, challengeLineRefs, sealEnvelope } from '../suite2Envelope.js';
-import { challengeBlob, readChallengeText } from '../challengeBlob.js';
+import { challengeBlob } from '../challengeBlob.js';
+import { readChallengeText } from './helpers/challengeText.js';
 
 const hex = (bytes) => `0x${bytesToHex(bytes)}`;
 

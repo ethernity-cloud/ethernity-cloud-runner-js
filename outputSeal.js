@@ -31,10 +31,6 @@ import {
 export const OUTPUT_MAGIC = 'ECO2';
 export const OUTPUT_HEADER_BYTES = 34;
 const ENC_BYTES = KEMS[KEM_MLKEM768_X25519].encBytes;
-// The reader's tests of an output row in their order (reader.tests a to l):
-// the start's and the row's are the session's (session.js, sessionRows.js),
-// the others readOutputObject's.
-export const OUTPUT_READER_TESTS = ['start', 'row', 'none', 'pointerKind', 'pointer', 'hex', 'form', 'orderId', 'position', 'lengths', 'aead', 'checksum'];
 // The most bytes of a stored object an output row names: the lower-case hex
 // of an envelope of at most BACK_MAX_BYTES of plaintext (output-seal.json
 // bounds).
@@ -55,7 +51,8 @@ const formOk = (b) =>
   b[11] === MODE_BASE;
 
 // The reading of an output row's object (spec/output-seal.json reader.tests
-// c to l), after the row's own tests: `row` the row's fields (sessionRows
+// c to l), after the start's and the row's tests (a and b: session.js,
+// sessionRows.js): `row` the row's fields (sessionRows
 // readOutputRow), `object` the bytes served under the row's pointer (null
 // where none were served), the order, the row's position, the chain and the
 // PoX, and the result key's `seed`. { why: null, plaintext } of an object

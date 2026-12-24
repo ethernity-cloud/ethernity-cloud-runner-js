@@ -21,6 +21,9 @@ import { OUTPUT_STATUS } from '../../sessionRows.js';
 
 export const NODE = ethers.getAddress(`0x${'22'.repeat(20)}`);
 const OTHER = `0x${'44'.repeat(20)}`;
+// The ack of an output row that answers no input (spec/output-seal.json
+// rows.noInputAck; session-rows.json suite2Outputs.answers.vectors.noInput).
+export const NO_INPUT_ACK = 2n ** 64n - 1n;
 const STATUS = Object.fromEntries(Object.entries(OUTPUT_STATUS).map(([n, name]) => [name, Number(n)]));
 
 // The CID of the challenge line the session's request names.

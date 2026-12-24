@@ -1,32 +1,13 @@
-// eslint-disable-next-line no-promise-executor-return
 import { ethers } from 'ethers';
 import { sha256 } from './crypto.js';
 
-// eslint-disable-next-line no-promise-executor-return
-export const delay = (ms) => new Promise((res) => setTimeout(res, ms));
-
 // How many times a chain read before a DO request (the wallet's balance,
 // the PoX's order count, the wallet's allowance for the PoX) is tried, and
-// the pause between the tries: one RPC request the provider drops (a
-// browser's "Failed to fetch") fails one try, not the request.
+// the pause between the tries (runner.readBeforeRequest): one RPC request
+// the provider drops (a browser's "Failed to fetch") fails one try, not the
+// request.
 export const READ_ATTEMPTS = 3;
 export const READ_RETRY_MS = 2000;
-
-// The value of `read`, an async function, tried up to `attempts` times
-// `delayMs` apart: a rejection before the last try is passed to `onError`
-// with its try number and the read is tried again; the last try's rejection
-// is thrown as it is.
-export const retryRead = async (read, { attempts = READ_ATTEMPTS, delayMs = READ_RETRY_MS, onError = () => {} } = {}) => {
-  for (let attempt = 1; ; attempt += 1) {
-    try {
-      return await read();
-    } catch (error) {
-      if (attempt >= attempts) throw error;
-      onError(error, attempt);
-    }
-    await delay(delayMs);
-  }
-};
 
 // The provider's message of a failed RPC call: of a chainReads.NodeError the
 // node's message (nodeMessage). ethers 6 raises a node's error answer to an
@@ -49,16 +30,6 @@ export const providerMessage = (error) =>
 // with "eth_getLogs range exceeds 3000 blocks; split the range".
 export const LOG_RANGE_BLOCKS = 3000;
 
-export const getCurrentTime = () => {
-  const today = new Date();
-  const dd = String(today.getDate()).padStart(2, '0');
-  const mm = String(today.getMonth() + 1).padStart(2, '0'); // January is 0!
-  const yyyy = today.getFullYear();
-
-  return `${mm}/${dd}/${yyyy}`;
-};
-
-export const getRetryDelay = (retryCount, baseDelay = 1) => baseDelay * 2 ** retryCount;
 export const formatDate = (dt) => {
   // eslint-disable-next-line no-param-reassign
   if (!dt) dt = new Date();
@@ -84,8 +55,6 @@ export const generateClientChallenge = () => {
   crypto.getRandomValues(bytes);
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 };
-
-export const isNullOrEmpty = (value) => value === null || value === undefined || value === '';
 
 export const generateWallet = (clientChallenge, enclaveChallenge) => {
   try {

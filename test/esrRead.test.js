@@ -80,6 +80,21 @@ test('a cached entry the registry holds is served by reads of the chain alone, t
   assert.equal(w.pox.state.requests.length, 0);
 });
 
+test('with the state cache turned off no entry is read and the task runs, and enableStateCache turns it on again', async () => {
+  const w = runnerWorld();
+  const held = cidOf('v1');
+  commits(w, 'counter', [held]);
+  w.runner._getStateCache().set(CHAIN, NAMED.stateRegistry, ESR, 'counter', { n: 1 }, 1, held);
+  w.runner.disableStateCache();
+  assert.equal(w.runner._getStateCache(), null);
+  const { codes, stop } = stubbed(w);
+  await assert.rejects(w.runner.esrRead({ key: 'counter', enclaveWallet: ESR, secureLockEnclave: 'demo' }), (e) => e === stop);
+  assert.deepEqual(codes, ['ecld.fetch("counter")']);
+  const cache = w.runner.enableStateCache();
+  assert.equal(w.runner._getStateCache(), cache);
+  assert.equal(cache.get(CHAIN, NAMED.stateRegistry, ESR, 'counter'), null);
+});
+
 test('an entry of the registry\'s version and another CID is not served: the task runs', async () => {
   const w = runnerWorld();
   commits(w, 'counter', [cidOf('v1')]);

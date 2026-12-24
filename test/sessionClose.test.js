@@ -12,12 +12,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
-import { sessionWorld, texts } from './helpers/sessionWorld.js';
+import { NO_INPUT_ACK, sessionWorld, texts } from './helpers/sessionWorld.js';
 import { storedOf } from './helpers/resultStandIn.js';
 import { OPTIONS, RESOURCES, CODE, worldOrSkip } from './helpers/flowWorld.js';
 import { SECURELOCK, parameterSet } from './helpers/runnerWorld.js';
 import { hexToBytes } from '../suite2Crypto.js';
-import { NO_INPUT_ACK, closeRow } from '../sessionRows.js';
+import { closeRow } from '../sessionRows.js';
 import { CLOSED_PAID, COUNTED, ON_ITS_WAY, PROGRAM_ENDED_TEXT, SessionError, TERMINATE_PAYS } from '../session.js';
 import { TERMINATED } from '../runner.js';
 

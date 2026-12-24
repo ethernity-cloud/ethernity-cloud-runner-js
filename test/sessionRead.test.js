@@ -9,9 +9,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
-import { sessionWorld } from './helpers/sessionWorld.js';
+import { NO_INPUT_ACK, sessionWorld } from './helpers/sessionWorld.js';
 import { hexToBytes, utf8Bytes } from '../suite2Crypto.js';
-import { NO_INPUT_ACK } from '../sessionRows.js';
 import { PROGRAM_ENDED_TEXT, ROWS_USED, SessionError } from '../session.js';
 import { ECError } from '../enums.js';
 

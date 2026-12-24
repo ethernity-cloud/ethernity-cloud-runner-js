@@ -19,7 +19,7 @@ import {
 import { cidPointer, unixfsCid } from '../ipfs.js';
 import { outputTagMessage, proofKey } from '../proofTags.js';
 import { readOutputRow, foldHead } from '../sessionRows.js';
-import { OUTPUT_HEADER_BYTES, OUTPUT_OBJECT_MAX_BYTES, OUTPUT_READER_TESTS, outputSealInfo, readOutputObject } from '../outputSeal.js';
+import { OUTPUT_HEADER_BYTES, OUTPUT_OBJECT_MAX_BYTES, outputSealInfo, readOutputObject } from '../outputSeal.js';
 import { BACK_MAX_BYTES, openResult } from '../resultSeal.js';
 import { OBJECT_WAIT_SECONDS, PROGRAM_ENDED_TEXT, SESSION_ERROR_CODE_NAMES, programEnded, sessionCodeName } from '../session.js';
 
@@ -88,9 +88,10 @@ test('every row of output-seal.json: the envelope\'s header, info, shared secret
   assert.equal(head, v.session.outputHead);
 });
 
-test('every reading of output-seal.json vectors.readings, accepted and refused, in the reader\'s order', async (t) => {
-  const f = fixtures(t);
-  if (!f) return;
+// Each case of vectors.readings, accepted then refused, as the reader reads
+// it: { c, object, read, opened }, read the row's reading (readOutputRow) and
+// opened its object's (readOutputObject), null where the row fails.
+const readings = async (t, f) => {
   const { os, seed, publicKey } = f;
   const v = os.vectors;
   const key = await proofKey(specOrSkip(t, 'session-rows.json').suite2Session.challenge);
@@ -124,20 +125,30 @@ test('every reading of output-seal.json vectors.readings, accepted and refused, 
     'other-checksum': stored0
   };
   for (const r of v.rows) if (!(r.name in objects)) objects[r.name] = r.header ? await storedOf(r, publicKey, v.pox) : null;
-  const cases = [...v.readings.accepted, ...v.readings.refused];
-  assert.equal(cases.length, 22);
-  for (const c of cases) {
+  const read = [];
+  for (const c of [...v.readings.accepted, ...v.readings.refused]) {
     const object = objects[c.name];
+    const order = { chainId: c.chainId, pox: v.pox, orderId: c.orderId, taskWallet: v.session.taskWallet };
+    const row = await readOutputRow({ row: hexToBytes(c.row), position: c.position, key, order });
+    const opened = row.why ? null : await readOutputObject({ row, object, orderId: c.orderId, position: c.position, chainId: c.chainId, pox: v.pox, seed });
+    read.push({ c, object, read: row, opened });
+  }
+  return read;
+};
+
+test('every reading of output-seal.json vectors.readings, accepted and refused, in the reader\'s order', async (t) => {
+  const f = fixtures(t);
+  if (!f) return;
+  const cases = await readings(t, f);
+  assert.equal(cases.length, 22);
+  for (const { c, object, read, opened } of cases) {
     if (c.object === null) assert.equal(object, null, c.name);
     else assert.equal(sha256Hex(object), c.object.sha256, c.name);
-    const order = { chainId: c.chainId, pox: v.pox, orderId: c.orderId, taskWallet: v.session.taskWallet };
-    const read = await readOutputRow({ row: hexToBytes(c.row), position: c.position, key, order });
     if (read.why) {
       assert.deepEqual({ why: 'row', end: 'the row is not used' }, c.expected, c.name);
       continue;
     }
     assert.deepEqual({ ack: read.ack.toString(), status: read.status, code: read.code }, c.expected.gives, c.name);
-    const opened = await readOutputObject({ row: read, object, orderId: c.orderId, position: c.position, chainId: c.chainId, pox: v.pox, seed });
     assert.equal(opened.why, c.expected.why, c.name);
     if (c.expected.end === 'opens') {
       assert.equal(opened.plaintext.length, c.expected.plaintextBytes, c.name);
@@ -157,12 +168,15 @@ test('an output\'s object read as result.txt fails its form (vectors.readings.as
   assert.deepEqual(got, os.vectors.readings.asResult.expected);
 });
 
-test('the reader\'s tests are reader.tests a to l under their names, and an object is at most twice an envelope of the bound of what the trustedzone takes back', (t) => {
+test('every why the reader gives over vectors.readings is a name of reader.tests a to l, and an object is at most twice an envelope of the bound of what the trustedzone takes back', async (t) => {
   const f = fixtures(t);
   if (!f) return;
   const { os } = f;
-  assert.deepEqual(OUTPUT_READER_TESTS, os.reader.tests.map((x) => x.why));
   assert.deepEqual(os.reader.tests.map((x) => x.test), 'abcdefghijkl'.split(''));
+  const names = os.reader.tests.map((x) => x.why);
+  const whys = (await readings(t, f)).map(({ read, opened }) => (read.why ? 'row' : opened.why)).filter((why) => why !== null);
+  assert.ok(whys.length > 0);
+  for (const why of whys) assert.ok(names.includes(why), why);
   const handover = specOrSkip(t, 'handover.json');
   assert.equal(BACK_MAX_BYTES, handover.objects.backMaxBytes);
   assert.equal(OUTPUT_OBJECT_MAX_BYTES, 2 * (BACK_MAX_BYTES + os.bounds.envelopeOverheadBytes));

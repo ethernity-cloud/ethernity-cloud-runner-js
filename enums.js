@@ -72,63 +72,12 @@ export const taskStatusName = (code) => {
   return ECOrderTaskStatus[n] !== undefined ? ECOrderTaskStatus[n] : `UNKNOWN_${code}`;
 };
 
-export const ECOrderTaskStatusCode = {
-  SUCCESS: 'SUCCESS',
-  SYSTEM_ERROR: 'SYSTEM_ERROR',
-  KEY_ERROR: 'KEY_ERROR',
-  SYNTAX_WARNING: 'SYNTAX_WARNING',
-  BASE_EXCEPTION: 'BASE_EXCEPTION',
-  PAYLOAD_NOT_DEFINED: 'PAYLOAD_NOT_DEFINED',
-  PAYLOAD_CHECKSUM_ERROR: 'PAYLOAD_CHECKSUM_ERROR',
-  INPUT_CHECKSUM_ERROR: 'INPUT_CHECKSUM_ERROR'
-};
-
-export const ECNetworkByChainId = {
-  BLOXBERG: {
-    TESTNET: 8995
-  },
-  POLYGON: {
-    TESTNET: 80002
-  },
-  IOTEX: {
-    TESTNET: 4690
-  },
-  SEPOLIA: {
-    TESTNET: 11155111
-  },
-  LITVM: {
-    TESTNET: 4441
-  }
-};
-
 // An -unsafe network: a network type ending in _UNSAFE, with the chain of the
 // type it is named after and the trustedzones that run without a CAS, whose
 // names end in -unsafe. The runner runs an -unsafe trustedzone only on an
 // -unsafe network, chosen with setNetwork(), and no other trustedzone there.
 export const UNSAFE_NETWORK_SUFFIX = '_UNSAFE';
 export const UNSAFE_TRUSTEDZONE_SUFFIX = '-unsafe';
-
-export const ECNetwork = {
-  BLOXBERG: {
-    TESTNET: 'Bloxberg TESTNET',
-    TESTNET_UNSAFE: 'Bloxberg TESTNET_UNSAFE'
-  },
-  POLYGON: {
-    TESTNET: 'Polygon TESTNET',
-    TESTNET_UNSAFE: 'Polygon TESTNET_UNSAFE'
-  },
-  IOTEX: {
-    TESTNET: 'IoTeX TESTNET'
-  },
-  SEPOLIA: {
-    TESTNET: 'Sepolia TESTNET',
-    TESTNET_UNSAFE: 'Sepolia TESTNET_UNSAFE'
-  },
-  LITVM: {
-    TESTNET: 'LitVM TESTNET',
-    TESTNET_UNSAFE: 'LitVM TESTNET_UNSAFE'
-  }
-};
 
 // The trustedzones of the PoX 2.0 line, by network: the pynithy one, the
 // runner's default, and the nodenithy one, which a dApp built on it names;

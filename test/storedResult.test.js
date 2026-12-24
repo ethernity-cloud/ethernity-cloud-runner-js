@@ -3,8 +3,8 @@
 // `v6t.vectors` and `v6t.longest` read in the members' order (the grammar,
 // the order, the PoX, the chain, the signer the file states, the form and the
 // tag over the pointer of the CID that follows the transaction, the code)
-// with its closing position and its run's block by position; `v6.writers` by
-// position; agent-objects.json `vectors.result`, `endedBeforeLoop` and
+// with its run's block by position; `v6.writers` by position;
+// agent-objects.json `vectors.result`, `endedBeforeLoop` and
 // `terminated`. Then readResult over stored results signed here by the task
 // wallet a client challenge and field 3 derive, each test of its order
 // failing in turn, and no test made after the first that fails.
@@ -16,7 +16,7 @@ import { specOrSkip } from './helpers/litvmSpec.js';
 import { bytesToHex, hexToBytes, utf8Bytes } from '../suite2Crypto.js';
 import { NO_POINTER, proofKey, resultTagMessage, tag, v6tCheck } from '../proofTags.js';
 import {
-  ADD_RESULT_SELECTOR, READ_TESTS, closingPosition, pointerOf, readResult, readStored, runBlock, storedCid
+  ADD_RESULT_SELECTOR, READ_TESTS, pointerOf, readResult, readStored, runBlock, storedCid
 } from '../storedResult.js';
 import { unixfsCid } from '../ipfs.js';
 
@@ -98,8 +98,6 @@ test('each v6t vector reads as the members read it, with its fields by position'
     assert.equal(why, v.expected.tag ? null : v.expected.why, v.name);
     if (why !== null) continue;
     assert.equal(read.code, BigInt(v.expected.code), v.name);
-    const stated = v.expected.closingPosition;
-    assert.deepEqual(closingPosition(fields, fields[11] !== '0f'), stated === null ? null : { closeBlock: BigInt(stated.closeBlock), closeRows: BigInt(stated.closeRows) }, v.name);
     assert.deepEqual(runBlock(fields.slice(0, -1)), typeof v.run === 'object' ? v.run : BigInt(v.run), v.name);
   }
 });
@@ -138,11 +136,6 @@ test('each writer vector reads by position', (t) => {
   for (const w of r.v6.writers) {
     const fields = w.result.split(':');
     assert.equal(fields.length, w.fieldCount, w.name);
-    const stated = w.expected.closingPosition;
-    const expected = 'invalid' in w.expected
-      ? { invalid: w.expected.invalid }
-      : (stated === null ? null : { closeBlock: BigInt(stated.closeBlock), closeRows: BigInt(stated.closeRows) });
-    assert.deepEqual(closingPosition(fields, w.sessionRequest), expected, w.name);
     assert.deepEqual(runBlock(fields), typeof w.run === 'object' ? w.run : BigInt(w.run), w.name);
   }
 });

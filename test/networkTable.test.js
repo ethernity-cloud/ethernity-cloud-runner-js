@@ -10,7 +10,7 @@ import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import EthernityCloudRunner from '../runner.js';
 import {
-  ECAddress, ECNetworkByChainId, ECNetworkTable, ECRunner, POX10_PACKAGE, UNSAFE_NETWORK_SUFFIX, UNSAFE_TRUSTEDZONE_SUFFIX,
+  ECAddress, ECNetworkTable, ECRunner, POX10_PACKAGE, UNSAFE_NETWORK_SUFFIX, UNSAFE_TRUSTEDZONE_SUFFIX,
   networkEntry, resolveNetworkWord
 } from '../enums.js';
 import { noPox } from '../contract/operation/poxContract.js';
@@ -42,7 +42,6 @@ test('the networks are the PoX 2.0 testnets, each but IoTeX\'s with its -unsafe 
     ['BLOXBERG', 'TESTNET'], ['BLOXBERG', 'TESTNET_UNSAFE'], ['POLYGON', 'TESTNET'], ['POLYGON', 'TESTNET_UNSAFE'],
     ['IOTEX', 'TESTNET'], ['SEPOLIA', 'TESTNET'], ['SEPOLIA', 'TESTNET_UNSAFE'], ['LITVM', 'TESTNET'], ['LITVM', 'TESTNET_UNSAFE']
   ]);
-  for (const [name] of ENTRIES) assert.equal(networkEntry(name, 'TESTNET').chainId, ECNetworkByChainId[name].TESTNET);
 });
 
 test('the bloxberg testnet alone holds a deployment, the cut\'s PoX and token on chain 8995', () => {

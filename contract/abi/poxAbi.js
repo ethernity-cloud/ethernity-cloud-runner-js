@@ -97,7 +97,6 @@ export const READER_ABI = [
 // The matching's parameterSet(index): one tuple, whose members the runner
 // reads by position.
 export const SET_EFFECT_AT = 0;
-export const SET_CLAIMS = 1;
 export const SET_MESSAGE_MAX_BYTES = 30;
 export const SET_FILE_MAX_BYTES = 31;
 export const SET_INPUT_SECONDS = 34;

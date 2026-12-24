@@ -414,6 +414,21 @@ test('a fee above the ceiling is refused before anything is sent: no request', a
   assert.deepEqual(w.chain.sent, []);
 });
 
+test('setMaxFeePerGas raises the fee ceiling of a runner\'s sends, in whole gwei, and a ceiling of another form is refused: one request', async () => {
+  const address = `0x${'b1'.repeat(20)}`;
+  const w = world({ entry: networkEntry('POLYGON', 'TESTNET'), chainId: 80002, baseFee: 1000n * 10n ** 9n, address, tokenAddress: `0x${'c1'.repeat(20)}` });
+  const runner = new EthernityCloudRunner(TOKEN, { privateKey: KEY, provider: w.provider });
+  runner.clock = w.clock;
+  runner.entry = w.entry;
+  await assert.rejects(runner.sender().send(add(w)), (e) => e instanceof FeeCeilingError && /fee ceiling of 500 gwei \(the network's default\)/.test(e.message));
+  assert.deepEqual(w.chain.sent, []);
+  for (const bad of [0, 1.5, '2000', -1]) assert.throws(() => runner.setMaxFeePerGas(bad), TypeError, String(bad));
+  runner.setMaxFeePerGas(2000);
+  assert.deepEqual(runner.sender().feeCeiling(), [2000n * 10n ** 9n, 'set with setMaxFeePerGas']);
+  await runner.sender().send(add(w));
+  assert.equal(requests(w), 1);
+});
+
 test('a hand-over no node received, a refused connection, a name that does not resolve or an HTTP 429, is refused after its tries: no request', async () => {
   for (const untaken of [
     () => Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:8545'), { code: 'ECONNREFUSED' }),

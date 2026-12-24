@@ -18,9 +18,9 @@
 // challenge and the result's field 3 derive), the form of a suite-2 result
 // and its tag over the pointer of the CID after the transaction, its
 // twenty-two fields, then the task code. The fields of the result string are
-// read by position: closingPosition its fields 18 and 19 and runBlock its
-// field 20, on a suite-2 result of twenty-two fields or more with its tag,
-// and statedRows its fields 10, 9 and 15.
+// read by position: runBlock its field 20, on a suite-2 result of
+// twenty-two fields or more with its tag, and statedRows its fields 10, 9
+// and 15.
 import { ethers } from 'ethers';
 import { cidPointer } from './ipfs.js';
 import { numberOf } from './jsonText.js';
@@ -46,14 +46,11 @@ const SECP256K1_HALF_ORDER = 0x7fffffffffffffffffffffffffffffff5d576e7357a4501dd
 // transaction a trustedzone signs for a result.
 export const ADD_RESULT_SELECTOR = Uint8Array.of(0x14, 0xe9, 0xf3, 0x84);
 // Field 20, the run's block, is read from a suite-2 result of twenty-two
-// fields or more with its tag; fields 18 and 19, the closing position, from
-// one of twenty or more; field 11 is the session's status, 0f on a plain
-// task. Fields 10, 9 and 15 state the output rows of the order the run
+// fields or more with its tag; field 11 is the session's status, 0f on a
+// plain task. Fields 10, 9 and 15 state the output rows of the order the run
 // staged (result-fields.json v6.plainTaskRows and its session request's
 // alike): their count, their head and the time the last of them landed.
 export const RUN_FIELD = 20;
-const CLOSE_FIELDS = [18, 19];
-const CLOSING_READ_FIELDS = 20;
 export const SESSION_STATUS_FIELD = 11;
 export const PLAIN_STATUS = '0f';
 export const OUTPUTS_FIELD = 10;
@@ -255,31 +252,8 @@ export const fieldRefusal = (text, maximum = UINT64_MAX) => {
 
 // A field of the result string outside its form: { invalid: { field, why } },
 // its index and the test it fails (fieldRefusal's; absent for a result too
-// short to hold it; rowsWithoutBlock, sessionDisagrees, pairWithoutSession of
-// the closing position).
+// short to hold it).
 const refused = (field, why) => ({ invalid: { field, why } });
-
-// The closing position of the result whose fields are `fields`, on a
-// session request or not (its metadata3 names a session): null for fewer
-// than twenty fields and for the pair 0 and 0; else { closeBlock, closeRows }
-// (bigints) of fields 18 and 19, plain decimal at most 2^64 - 1, field 11 a
-// session status on a session request and 0f on another, closeBlock 0 only
-// with closeRows 0, and no pair under 0f; { invalid } for an invalid form.
-export const closingPosition = (fields, sessionRequest) => {
-  if (fields.length < CLOSING_READ_FIELDS) return null;
-  for (const index of CLOSE_FIELDS) {
-    const why = fieldRefusal(fields[index]);
-    if (why) return refused(index, why);
-  }
-  const status = fields[SESSION_STATUS_FIELD];
-  if ((status === PLAIN_STATUS) === sessionRequest) return refused(SESSION_STATUS_FIELD, 'sessionDisagrees');
-  const closeBlock = BigInt(fields[18]);
-  const closeRows = BigInt(fields[19]);
-  if (closeBlock === 0n && closeRows !== 0n) return refused(18, 'rowsWithoutBlock');
-  if (status === PLAIN_STATUS && closeBlock !== 0n) return refused(SESSION_STATUS_FIELD, 'pairWithoutSession');
-  if (closeBlock === 0n) return null;
-  return { closeBlock, closeRows };
-};
 
 // The output rows the result whose fields are `fields` states:
 // { outputsCounted, field 10, a plain decimal of at most 2^32 - 1;
