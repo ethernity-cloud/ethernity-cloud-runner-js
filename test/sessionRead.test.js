@@ -13,6 +13,7 @@ import { sessionWorld } from './helpers/sessionWorld.js';
 import { hexToBytes, utf8Bytes } from '../suite2Crypto.js';
 import { NO_INPUT_ACK } from '../sessionRows.js';
 import { PROGRAM_ENDED_TEXT, ROWS_USED, SessionError } from '../session.js';
+import { ECError } from '../enums.js';
 
 // A started session of suite2Session's start, admitting `admitted` rows in
 // each direction.
@@ -158,6 +159,15 @@ test('a row of status save between two answers gives no output and answers nothi
   w.mine();
   assert.deepEqual((await w.session.pollOutputs()).map((m) => [m.position, m.ack]), [[0, 0], [2, 1]]);
   assert.equal((await w.session.awaitOutput(w.handle(1), 60)).position, 2);
+});
+
+test('the runner\'s close() ends a session\'s wait with ECError.CLOSED', async (t) => {
+  const w = await started(t);
+  if (!w) return;
+  const at = w.clock.now() + 30;
+  w.clock.waits.push((now) => { if (now >= at) w.runner.close(); });
+  await assert.rejects(w.session.awaitOutput(w.handle(0), 600), (e) => e.code === ECError.CLOSED);
+  assert.ok(w.clock.now() >= at);
 });
 
 test('an answer that cannot come ends the wait by its reason, read at one block', async (t) => {

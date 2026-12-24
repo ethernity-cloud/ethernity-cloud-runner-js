@@ -9,6 +9,7 @@ import {
   closeRow, foldHead, inputChecksum, inputRow, readInputRow, readOutputRow, startCheck, startHead
 } from './sessionRows.js';
 import { CHAIN_POLL_SECONDS, NotHeld } from './chainReads.js';
+import { runEnded } from './sends.js';
 import { SET_INPUT_BLOCKS, SET_INPUT_SECONDS, SET_MESSAGE_MAX_BYTES } from './contract/abi/poxAbi.js';
 import { ECError, ECLog, taskStatusName } from './enums.js';
 
@@ -297,6 +298,14 @@ export class EthernityCloudSession {
     return this.record.poxContract.getProvider();
   }
 
+  // The pause between two reads of a wait: CHAIN_POLL_SECONDS of the
+  // runner's clock; once the runner's close() was called the wait ends with
+  // the error of an ended run (sends.runEnded, ECError.CLOSED).
+  async _pause() {
+    if (this.runner.closed) throw runEnded();
+    await this.runner.clock.sleep(CHAIN_POLL_SECONDS);
+  }
+
   /* --------------------------------------------------------------- reading */
 
   /** Reads the session at one block, one read at a time: a caller while a
@@ -542,7 +551,7 @@ export class EthernityCloudSession {
       test), read every CHAIN_POLL_SECONDS of the runner's clock. */
   async handles() {
     for (let reads = 0; ; reads += 1) {
-      if (reads > 0) await this.runner.clock.sleep(CHAIN_POLL_SECONDS);
+      if (reads > 0) await this._pause();
       await this.read();
       if (this.startRefusal || (this.state && this.state.status === 0)) return [];
       if (this._held()) return this.inputRows.filter((row) => row.read.kind !== 'close').map((row) => ({ orderId: this.orderId, position: row.position }));
@@ -612,7 +621,7 @@ export class EthernityCloudSession {
   // no start at its start deadline end the wait with a SessionError.
   async _ready() {
     for (let reads = 0; ; reads += 1) {
-      if (reads > 0) await this.runner.clock.sleep(CHAIN_POLL_SECONDS);
+      if (reads > 0) await this._pause();
       await this.read();
       if (this.startRefusal) throw new SessionError(`The session's start fails its ${this.startRefusal} test: no input is sent.`);
       const { state } = this;
@@ -777,7 +786,7 @@ export class EthernityCloudSession {
         if (until === null) until = this.state.timestamp + timeoutSeconds;
         else if (this.state.timestamp >= until) return null;
       }
-      if (reads > 0) await this.runner.clock.sleep(CHAIN_POLL_SECONDS);
+      if (reads > 0) await this._pause();
       await this.read();
     }
   }
@@ -794,18 +803,18 @@ export class EthernityCloudSession {
         if (until === null) until = this.state.timestamp + timeoutSeconds;
         else if (this.state.timestamp >= until) return collected;
       }
-      await this.runner.clock.sleep(CHAIN_POLL_SECONDS);
+      await this._pause();
     }
   }
 
   /** Gives `callback` each output as pollOutputs gives it, every
       CHAIN_POLL_SECONDS of the runner's clock, until the session is closed
-      and every output of its rows is given, or until the stop() it returns
-      is called. */
+      and every output of its rows is given, the runner is closed, or the
+      stop() it returns is called. */
   onOutput(callback) {
     let stopped = false;
     (async () => {
-      while (!stopped) {
+      while (!stopped && !this.runner.closed) {
         for (const output of await this.pollOutputs()) {
           try { callback(output); } catch (e) {
             this.runner.dispatchECEvent(`Session output callback failed: ${e.message}`, ECLog.WARNING);
@@ -934,7 +943,7 @@ export class EthernityCloudSession {
     const read = await this.runner.orderResult(this.record);
     if (read === null) return null;
     for (let reads = 0; ; reads += 1) {
-      if (reads > 0) await this.runner.clock.sleep(CHAIN_POLL_SECONDS);
+      if (reads > 0) await this._pause();
       await this.read();
       if (this.startRefusal || this._held()) break;
     }
