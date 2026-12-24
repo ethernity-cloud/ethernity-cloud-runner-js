@@ -10,16 +10,12 @@ import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import { sessionWorld } from './helpers/sessionWorld.js';
-import { beBytes, concatBytes, hexToBytes, utf8Bytes } from '../suite2Crypto.js';
-import { outputTagMessage, proofKey, tag } from '../proofTags.js';
-import { NO_INPUT_ACK, OUTPUT_STATUS } from '../sessionRows.js';
+import { hexToBytes, utf8Bytes } from '../suite2Crypto.js';
+import { NO_INPUT_ACK } from '../sessionRows.js';
 import { PROGRAM_ENDED_TEXT, ROWS_USED, SessionError } from '../session.js';
 
-const STATUS = Object.fromEntries(Object.entries(OUTPUT_STATUS).map(([n, name]) => [name, Number(n)]));
-
 // A started session of suite2Session's start, admitting `admitted` rows in
-// each direction, with `row(position, { ack, status, code, sha256 })`, an
-// output row with no object tagged at its position.
+// each direction.
 const started = async (t, settings = {}) => {
   const sr = specOrSkip(t, 'session-rows.json');
   if (!sr) return null;
@@ -27,13 +23,6 @@ const started = async (t, settings = {}) => {
   const w = await sessionWorld(t, { sr, keyPem, ...settings });
   w.start();
   w.mine();
-  const key = await proofKey(sr.suite2Session.challenge);
-  const order = { chainId: sr.chainId, pox: sr.pox, orderId: sr.orderId, taskWallet: sr.session.taskWallet };
-  w.row = async (position, { ack, status = 'ok', code = 0, sha256 = new Uint8Array(32) }) => {
-    const fields = concatBytes(Uint8Array.of(0x02), beBytes(ack, 8), Uint8Array.of(STATUS[status]), beBytes(code, 4), Uint8Array.of(2), new Uint8Array(32), sha256, beBytes(1200 + position, 8));
-    return concatBytes(fields, await tag(key, outputTagMessage(order, position, fields)));
-  };
-  w.handle = (position) => ({ orderId: sr.orderId, position });
   w.sr = sr;
   return w;
 };

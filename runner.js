@@ -24,7 +24,7 @@ import { ROWS_BY_NAME, rowOf, told } from './resultReport.js';
 import { resolveWalletContext } from './walletContext.js';
 import ESRContract from './contract/operation/esrContract.js';
 import { StateCache, parseResultEnvelope, textResult } from './stateCache.js';
-import { EthernityCloudSession } from './session.js';
+import { CLOSED_PAID, EthernityCloudSession } from './session.js';
 import {
   ECEvent,
   ECStatus,
@@ -2155,12 +2155,13 @@ class EthernityCloudRunner extends EventTarget {
 
   // The result of the order of `record` once the order has ended, read with
   // the keys of its request (keysOf: those the record holds, else those the
-  // key ring gives under its challenge's CID): { answer, view }, null where
-  // no keys are held, read nothing then: a result whose signer is not
+  // key ring gives under its challenge's CID): { answer, view, fields }, null
+  // where no keys are held, read nothing then: a result whose signer is not
   // checked is not taken. `answer` is getResultFromOrder's; `view` the typed
   // view of its text (stateCache.parseResultEnvelope): an envelope bound to
   // the order and the run's enclave challenge on a result whose every test
-  // stands and whose code is 0, else the text as it stands.
+  // stands and whose code is 0, else the text as it stands; `fields` the
+  // fields of the stored result's result string, none where it holds none.
   //
   // The order's end is waited for at one block (orderEnd). An order CANCELED
   // with no result answers the result's members with no code, `ended`, what
@@ -2208,7 +2209,7 @@ class EthernityCloudRunner extends EventTarget {
       const ended = ENDED_UNRESULTED[end.outcome] || `its settlement outcome is ${end.outcome}`;
       this.dispatchECEvent(`Order ${record.orderId} was canceled without a result: ${ended}.`, ECLog.WARNING);
       const endRow = end.outcome === 2 || end.outcome === 3 ? ROWS_BY_NAME.ended : null;
-      return { answer: { ...answer, ended, outcome: end.outcome, ...this.report(endRow, record.orderId, null) }, view: textResult(null) };
+      return { answer: { ...answer, ended, outcome: end.outcome, ...this.report(endRow, record.orderId, null) }, view: textResult(null), fields: [] };
     }
     const [stored] = await this.polled(() => this.storedOf(reads, record, end.resultBlock, end.head));
     const reading = await readResult(stored, record.orderId, record.chainId, record.pox, keys.clientChallenge);
@@ -2235,7 +2236,7 @@ class EthernityCloudRunner extends EventTarget {
       ...this.report(endRow, record.orderId, reading.code)
     });
     const view = reading.why === null && code === 0 ? parseResultEnvelope(text, record.orderId, fields[3]) : textResult(text);
-    return { answer, view };
+    return { answer, view, fields };
   }
 
   // The result of the order of `record` (orderResult's answer): the
@@ -2669,7 +2670,9 @@ class EthernityCloudRunner extends EventTarget {
       await this.createRequest(record, code);
       await this.untilApproved(record);
       this.dispatchECEvent(`Session order ${record.orderId} is processing`);
-      return await EthernityCloudSession.create(this, record);
+      const session = await EthernityCloudSession.create(this, record);
+      this.dispatchECEvent(CLOSED_PAID(record.orderId, session.durationHours), ECLog.WARNING);
+      return session;
     } catch (error) {
       this.handleError(error);
     } finally {

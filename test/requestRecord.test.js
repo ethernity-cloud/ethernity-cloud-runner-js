@@ -95,7 +95,7 @@ test('the gate is read at each attempt: a trustedzone registered between two att
   assert.deepEqual(sealedFor, ['bafkreizoneone', 'bafkreizonetwo']);
 });
 
-test('a session\'s input is sealed to its own request\'s key set after a run of the same runner, and its close reads with its own record', async (t) => {
+test('a session\'s input is sealed to its own request\'s key set after a run of the same runner', async (t) => {
   const ks = specOrSkip(t, 'key-set.json');
   if (!ks) return;
   const runner = await runnerOn();
@@ -110,14 +110,9 @@ test('a session\'s input is sealed to its own request\'s key set after a run of 
     account: '0xF79648481c486406F0872401bDCfdA2d6152a6E1',
     orderId: 31,
     challenge: { line: null, cid: null, digest: new Uint8Array(32).fill(3) },
-    trustedZone: { name: 'etny-pynithy-testnet-pox20', imageHash: 'bafkreisessionzone', certificate: null, keySet: keySet(1) },
-    poxContract: {
-      getProvider: () => ({ send: async () => ({ status: '0x1', blockNumber: '0x1', logs: [] }) }),
-      getContract: () => ({ _getOrder: async () => ['0x', '0x', 1n, 1n, 2n] })
-    }
+    trustedZone: { name: 'etny-pynithy-testnet-pox20', imageHash: 'bafkreisessionzone', certificate: null, keySet: keySet(1) }
   };
   const session = new EthernityCloudSession(runner, record);
-  session.sessions = { addInput: Object.assign(async () => ({ hash: `0x${'01'.repeat(32)}` }), { estimateGas: async () => 100000n }) };
   // A run of the same runner after the session's making seals to another
   // key version; the session's record is its own, and so is the key set its
   // inputs are sealed to.
@@ -126,13 +121,6 @@ test('a session\'s input is sealed to its own request\'s key set after a run of 
   record.trustedZone.keySet = keySet(3);
   assert.equal(session.record.trustedZone.keySet.keyVersion, 1);
   assert.equal(session.record.storage, storage);
-  let readWith = null;
-  runner.getResultFromOrder = async (r) => { readWith = r; return null; };
-  session.pollOutputs = async () => [];
-  session.startRefusal = null;
-  assert.equal(await session.close(true, 1), null);
-  assert.equal(readWith.orderId, 31);
-  assert.equal(readWith.challenge.digest, record.challenge.digest);
   assert.equal('orderId' in runner, false);
 });
 

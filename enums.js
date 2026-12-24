@@ -224,6 +224,11 @@ export const pox10Error = (name, type) =>
 //   runAllowance     the seconds and the blocks a program may start after
 //                    its order's start was recorded (result-fields.json
 //                    v6.run.networks, else v6.run.unlisted).
+//   inputLimit       the seconds and the blocks past which an own input not
+//                    delivered is late at a termination (result-fields.json
+//                    v6.limits.networks inputSeconds and inputBlocks, else
+//                    v6.limits.unlisted), where no parameter set is in force
+//                    at the order's approval.
 //   eip1559          whether a send of a key the program holds is of type 2;
 //   gasPriceWei      else its gas price;
 //   maxFeePerGasGwei the fee ceiling of a type-2 send where neither
@@ -246,6 +251,7 @@ const BLOXBERG_TESTNET = {
   contractBlocks: 'own',
   readingDepth: 8,
   runAllowance: { seconds: 600, blocks: 10 },
+  inputLimit: { seconds: 120, blocks: 3 },
   eip1559: false,
   gasPriceWei: 2000000n,
   maxFeePerGasGwei: 0,
@@ -266,6 +272,7 @@ const AMOY = {
   contractBlocks: 'own',
   readingDepth: 'finalized',
   runAllowance: { seconds: 360, blocks: 180 },
+  inputLimit: { seconds: 120, blocks: 62 },
   eip1559: true,
   gasPriceWei: 0n,
   // The ceiling of 500 gwei admits a base fee up to 425.45 gwei: maxFeePerGas
@@ -288,6 +295,7 @@ const IOTEX_TESTNET = {
   contractBlocks: 'own',
   readingDepth: 'finalized',
   runAllowance: { seconds: 360, blocks: 0 },
+  inputLimit: { seconds: 120, blocks: 0 },
   eip1559: true,
   gasPriceWei: 0n,
   maxFeePerGasGwei: 1500,
@@ -308,6 +316,7 @@ const SEPOLIA_TESTNET = {
   contractBlocks: 'own',
   readingDepth: 'finalized',
   runAllowance: { seconds: 360, blocks: 20 },
+  inputLimit: { seconds: 120, blocks: 7 },
   eip1559: true,
   gasPriceWei: 0n,
   maxFeePerGasGwei: 15,
@@ -330,6 +339,7 @@ const LITVM_TESTNET = {
   contractBlocks: 'parent',
   readingDepth: 8,
   runAllowance: { seconds: 360, blocks: 0 },
+  inputLimit: { seconds: 120, blocks: 242 },
   eip1559: true,
   gasPriceWei: 0n,
   maxFeePerGasGwei: 2,

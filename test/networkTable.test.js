@@ -73,6 +73,17 @@ test('each entry\'s run allowance is its network\'s row of result-fields.json v6
   }
 });
 
+test('each entry\'s input limit is its network\'s row of result-fields.json v6.limits.networks, else v6.limits.unlisted', (t) => {
+  const fields = specOrSkip(t, 'result-fields.json');
+  if (!fields) return;
+  const { networks, unlisted } = fields.v6.limits;
+  for (const [name, type] of ENTRIES) {
+    const entry = networkEntry(name, type);
+    const row = networks.find((r) => r.network === entry.specName) || unlisted;
+    assert.deepEqual(entry.inputLimit, { seconds: row.inputSeconds, blocks: row.inputBlocks }, `${name} ${type}`);
+  }
+});
+
 test('each entry\'s contract blocks and reading depth are contract-blocks.json\'s, own and finalized for a chain without a row', (t) => {
   const blocks = specOrSkip(t, 'contract-blocks.json');
   if (!blocks) return;

@@ -5,49 +5,6 @@ import { sha256 } from './crypto.js';
 // eslint-disable-next-line no-promise-executor-return
 export const delay = (ms) => new Promise((res) => setTimeout(res, ms));
 
-// The receipt of transaction `hash`, polled through the provider's raw RPC
-// until the chain carries it, as { hash, blockNumber, status, logs }. ethers'
-// TransactionResponse.wait() looks the transaction up again for a receipt
-// without effectiveGasPrice (every receipt of a pre-London chain such as
-// bloxberg), and when an RPC replica behind the one that served the receipt
-// answers that lookup with nothing, its polling subscriber throws "report
-// this; could not find tx or effectiveGasPrice" outside the awaited promise,
-// which ends the process. Here a null answer and a failing read (reported to
-// `onError`) are both waited through, `pollMs` apart; a reverted transaction
-// is an error; past `timeoutMs` the last error is thrown. The logs are parsed
-// with `iface` (an ethers Interface) when given: a log of its contract gets
-// eventName and args, as in a ContractTransactionReceipt; any other log stays
-// raw.
-export const waitForReceipt = async (provider, hash, { iface = null, pollMs = 1000, timeoutMs = 900000, onError = () => {} } = {}) => {
-  const deadline = Date.now() + timeoutMs;
-  let lastError = null;
-  for (;;) {
-    let raw = null;
-    try {
-      raw = await provider.send('eth_getTransactionReceipt', [hash]);
-    } catch (e) {
-      lastError = e;
-      onError(e);
-    }
-    if (raw) {
-      const status = raw.status == null ? 1 : Number(raw.status);
-      if (status === 0) throw new Error(`transaction ${hash} reverted`);
-      const logs = (raw.logs || []).map((log) => {
-        let parsed = null;
-        if (iface) {
-          try { parsed = iface.parseLog({ topics: [...log.topics], data: log.data }); } catch (e) { parsed = null; }
-        }
-        return parsed ? { ...log, eventName: parsed.name, args: parsed.args } : { ...log };
-      });
-      return { hash, blockNumber: Number(raw.blockNumber), status, logs };
-    }
-    if (Date.now() >= deadline) {
-      throw lastError || new Error(`transaction ${hash} was not mined within ${Math.round(timeoutMs / 1000)} s`);
-    }
-    await delay(pollMs);
-  }
-};
-
 // How many times a chain read before a DO request (the wallet's balance,
 // the PoX's order count, the wallet's allowance for the PoX) is tried, and
 // the pause between the tries: one RPC request the provider drops (a
@@ -87,19 +44,6 @@ export const providerMessage = (error) =>
 // with "eth_getLogs range exceeds 3000 blocks; split the range".
 export const LOG_RANGE_BLOCKS = 3000;
 
-// Gas limit for a contract write: the node's estimate plus
-// GAS_HEADROOM_PERCENT. The estimate is made on the previous block's state,
-// and a transaction that reaches the same contract earlier in the block
-// raises what the write costs (bloxberg testnet, 2026-10-25: a session close
-// estimated at 82782 gas needed 86982 once the node's output row had landed
-// first in its block, and reverted at the estimate). `fn` is an ethers
-// contract method, `args` its arguments, `overrides` its transaction
-// overrides; returns the sent transaction.
-export const GAS_HEADROOM_PERCENT = 25;
-export const withGasHeadroom = async (fn, args, overrides = {}) => {
-  const estimate = await fn.estimateGas(...args, overrides);
-  return fn(...args, { ...overrides, gasLimit: estimate + (estimate * BigInt(GAS_HEADROOM_PERCENT)) / 100n });
-};
 export const getCurrentTime = () => {
   const today = new Date();
   const dd = String(today.getDate()).padStart(2, '0');

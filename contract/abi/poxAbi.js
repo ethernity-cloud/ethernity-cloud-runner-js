@@ -96,6 +96,8 @@ export const SET_EFFECT_AT = 0;
 export const SET_CLAIMS = 1;
 export const SET_MESSAGE_MAX_BYTES = 30;
 export const SET_FILE_MAX_BYTES = 31;
+export const SET_INPUT_SECONDS = 34;
+export const SET_INPUT_BLOCKS = 35;
 export const SET_ALLOWANCE_SECONDS = 36;
 export const SET_ALLOWANCE_BLOCKS = 37;
 

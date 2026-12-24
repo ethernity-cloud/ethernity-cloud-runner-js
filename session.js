@@ -1,6 +1,5 @@
 import { ethers } from 'ethers';
 import * as ipfsClient from './ipfs.js';
-import { delay, waitForReceipt, withGasHeadroom } from './utils.js';
 import { KIND, sealEnvelope } from './suite2Envelope.js';
 import { utf8Bytes } from './suite2Crypto.js';
 import { proofKey } from './proofTags.js';
@@ -10,7 +9,7 @@ import {
   closeRow, foldHead, inputChecksum, inputRow, readInputRow, readOutputRow, startCheck, startHead
 } from './sessionRows.js';
 import { CHAIN_POLL_SECONDS, NotHeld } from './chainReads.js';
-import { SET_MESSAGE_MAX_BYTES } from './contract/abi/poxAbi.js';
+import { SET_INPUT_BLOCKS, SET_INPUT_SECONDS, SET_MESSAGE_MAX_BYTES } from './contract/abi/poxAbi.js';
 import { ECError, ECLog, taskStatusName } from './enums.js';
 
 /**
@@ -60,6 +59,19 @@ export const SESSION_BYTES = 1073741824;
 // own is set.
 export const NO_INPUT_STORAGE = "No IPFS API of the caller's own is set: a session's inputs are added to a Kubo RPC API the caller names " +
   'with initializeStorage(url, undefined, undefined, token), and no payload intake serves a network of this release. Nothing was sent.';
+
+// What is told of a session's order where a whole hour or more of it is left
+// before its close row is sent, and of the hours it buys: a spot order is
+// paid for the hours it was placed for unless it is terminated.
+export const CLOSED_PAID = (order, hours) => `Closed by its close row this order is paid for its ${hours} hours; terminate() ends it at the hours served, and so does terminateOrder(${order}).`;
+// What terminate() tells before the termination is sent; and of the lowest
+// input no output answers, on its way for `seconds` of `limit`, the seconds
+// past which it is late at a termination.
+export const TERMINATE_PAYS = 'You pay the hours served so far. Where an answer or a message is past its limit you pay the whole hours up to the last answer on the chain.';
+export const ON_ITS_WAY = (position, seconds, limit) => `Message ${position} has been on its way for ${seconds} s. Cancelled after ${limit} s you pay up to the last answer alone; cancelled now, up to now.`;
+// What is told of the result of an order terminated, `n` the output rows it
+// counts.
+export const COUNTED = (n) => `The result counts the ${n} answers that reached the chain.`;
 
 // What is told of a sealed input of `bytes` before it is sent, null where
 // the validators check it whole: above `messageMax`, the bound of a message,
@@ -202,7 +214,10 @@ export class EthernityCloudSession {
     this.runner = runner;
     this.record = { ...record, secureLock: { ...record.secureLock }, trustedZone: { ...record.trustedZone } };
     this.orderId = Number(record.orderId);
-    this.closed = false;
+    // Whether the order is terminated once its program ended before its
+    // session opened (setTerminateEnded), and whether that was done.
+    this.terminateEnded = true;
+    this.endedTerminated = false;
     // The verified start: { taskWallet, attestation, startHead }, null until
     // SessionStarted has been read and verified; startRefusal names the test
     // a start failed.
@@ -239,8 +254,8 @@ export class EthernityCloudSession {
     this.messageMax = null;
   }
 
-  // The handle of the session of `record`'s order: the order's request, its
-  // end (orderPlacedAt and the request's seconds) and its start deadline
+  // The handle of the session of `record`'s order: its hours and its end
+  // (orderPlacedAt and its request's seconds) and its start deadline
   // (orderApprovedAt, its start time-out and a second), read at one block,
   // the head read first, and made again while a read fails (runner.polled);
   // the keys of its request (runner.keysOf).
@@ -248,23 +263,20 @@ export class EthernityCloudSession {
     const session = new EthernityCloudSession(runner, record);
     const contract = session.record.poxContract.getContract();
     const reads = runner.chainReads();
-    const [order, stamp, placedAt, approvedAt, declared] = await runner.polled(async () => {
+    const [stamp, placedAt, approvedAt, declared] = await runner.polled(async () => {
       const block = (await reads.head()).number;
       const placed = await reads.call(block, contract, '_getOrder', session.orderId);
       return [
-        placed,
         await reads.call(block, contract, 'getDORequestStamp', placed[2]),
         Number(await reads.call(block, contract, 'orderPlacedAt', session.orderId)),
         Number(await reads.call(block, contract, 'orderApprovedAt', session.orderId)),
         await reads.call(block, contract, 'orderDeclared', session.orderId)
       ];
     });
-    session.doReq = Number(order[2]);
     session.durationHours = Number(stamp[4]) / 3600;
     session.end = placedAt + Number(stamp[4]);
     session.approvedAt = approvedAt;
     session.startDeadline = approvedAt + Number(declared[2]) + 1;
-    session.sessions = contract;
     const secrets = await runner.keysOf(session.record);
     if (!secrets) {
       throw new SessionError(`the challenge of order ${session.orderId}'s request is not in the result key store (${openResultKeyStore().location()})`);
@@ -680,11 +692,14 @@ export class EthernityCloudSession {
       object's text, opened with the request's result key, null without one;
       block the newest block the trustedzone had taken when it made the row;
       why, the reader's test the object fails, where it does not open
-      (pointer: not served within OBJECT_WAIT_SECONDS). */
+      (pointer: not served within OBJECT_WAIT_SECONDS). Where one is the
+      notice of a program that ended before its session opened, the order is
+      terminated (_terminateEnded). */
   async pollOutputs() {
     await this.read();
     const fresh = this.outputs.slice(this.polled);
     this.polled = this.outputs.length;
+    if (fresh.some((output) => output.name === 'program-ended')) await this._terminateEnded();
     return fresh;
   }
 
@@ -695,7 +710,8 @@ export class EthernityCloudSession {
       runner's clock, for `timeoutSeconds` of chain time from the first read:
       null then. An answer that cannot come ends the wait with a SessionError
       whose reason is rows-used, terminated, closed or program-ended
-      (_noAnswer), read at one block. */
+      (_noAnswer), read at one block; at program-ended the order is
+      terminated first (_terminateEnded). */
   async awaitOutput(handle, timeoutSeconds = 300) {
     if (!handle || typeof handle !== 'object' || Number(handle.orderId) !== this.orderId || !Number.isSafeInteger(handle.position) || handle.position < 0) {
       throw new TypeError(`awaitOutput takes the handle of an input of order ${this.orderId}, { orderId, position }, not ${JSON.stringify(handle)}`);
@@ -703,12 +719,14 @@ export class EthernityCloudSession {
     let until = null;
     for (let reads = 0; ; reads += 1) {
       const answer = this._answer(handle.position);
-      if (answer && answer.name === 'program-ended') {
-        throw new SessionError(`The program of order ${this.orderId} ended before its session opened, under ${taskStatusName(answer.code)} (${answer.code}): this input gets no answer.`, 'program-ended', answer.code);
+      if (answer && answer.name !== 'program-ended') return answer;
+      const ended = answer
+        ? new SessionError(`The program of order ${this.orderId} ended before its session opened, under ${taskStatusName(answer.code)} (${answer.code}): this input gets no answer.`, 'program-ended', answer.code)
+        : this._noAnswer(handle.position);
+      if (ended) {
+        if (ended.reason === 'program-ended') await this._terminateEnded();
+        throw ended;
       }
-      if (answer) return answer;
-      const ended = this._noAnswer(handle.position);
-      if (ended) throw ended;
       if (reads > 0 && this.state) {
         if (until === null) until = this.state.timestamp + timeoutSeconds;
         else if (this.state.timestamp >= until) return null;
@@ -755,37 +773,147 @@ export class EthernityCloudSession {
     return () => { stopped = true; };
   }
 
-  /* ------------------------------------------------------------------- close */
+  /* -------------------------------------------------------------------- ends */
 
-  /** Write the close row (0x02 and the order); optionally wait for
-      settlement and return the final task result (the session summary). */
-  async close(wait = true, timeoutMs = 900000) {
-    if (!this.closed) {
-      const tx = await withGasHeadroom(this.sessions.addInput, [this.orderId, closeRow(this.orderId)]);
-      await waitForReceipt(this._provider(), tx.hash);
-      this.closed = true;
-      this.runner.dispatchECEvent(`Session close requested for order ${this.orderId}`);
-    }
-    if (!wait) return null;
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      try {
-        const status = Number((await this.record.poxContract.getContract()._getOrder(this.orderId))[4]);
-        if (status !== 1) break;
-      } catch (e) { /* transient read failure */ }
-      await this.pollOutputs();
-      await delay(5000);
-    }
-    await this.pollOutputs();
-    if (this.startRefusal) {
-      this.runner.dispatchECEvent(`Session final result not used: the session's start fails its ${this.startRefusal} test`, 2);
-      return null;
-    }
+  /** Whether the handle terminates the order once its program ended before
+      its session opened (an output of the notice of it): on by default. */
+  setTerminateEnded(on) {
+    this.terminateEnded = Boolean(on);
+  }
+
+  // The order's termination (runner.terminateOrder) once its program ended
+  // before its session opened, once, unless setTerminateEnded(false) or the
+  // order is terminated already; a termination refused is told.
+  async _terminateEnded() {
+    if (!this.terminateEnded || this.endedTerminated) return;
+    this.endedTerminated = true;
+    if (this.state && this.state.terminatedAt) return;
     try {
-      return await this.runner.getResultFromOrder({ ...this.record, orderId: this.orderId });
-    } catch (e) {
-      this.runner.dispatchECEvent(`Session final result not readable: ${e.message}`, 2);
+      await this.runner.terminateOrder(this.orderId);
+    } catch (error) {
+      if (error.code === ECError.CLOSED) throw error;
+      this.runner.dispatchECEvent(`The order ${this.orderId} of a program that ended before its session opened is not terminated (${error.message}).`, ECLog.WARNING);
+    }
+  }
+
+  /** Closes the session's inputs once this handle's sends before it have
+      ended and a read holds every row (_ready): the close row (0x02 and the
+      order) through the runner's sender, its effect sessionOf's status 2 or
+      3, CLOSED_PAID told before it where a whole hour or more of the order
+      is left; where the rows bought leave no place for it among the inputs
+      the order is terminated instead (runner.terminateOrder); nothing is
+      sent to a session of status 2 or 3. With `wait` it answers the order's
+      result as the handle sums it up (_summary), else null. */
+  close(wait = true) {
+    return this._queued(async () => {
+      const state = await this._ready();
+      const id = this.orderId;
+      if (state.status === 2 || state.status === 3) {
+        this.runner.dispatchECEvent(`The session of order ${id} takes no close row (its status is ${state.status}): nothing was sent.`, ECLog.INFO);
+      } else if (state.admitted - state.inputs < 1) {
+        this.runner.dispatchECEvent(`Session ${id}: the rows of this purchase leave no place for the close row, and the order is terminated.`, ECLog.WARNING);
+        await this.runner.terminateOrder(id);
+      } else {
+        if (this.end - state.timestamp >= 3600) this.runner.dispatchECEvent(CLOSED_PAID(id, this.durationHours), ECLog.WARNING);
+        const pox = this.record.poxContract.getContract();
+        const reads = this.runner.chainReads();
+        await this.runner.sender().send({
+          what: `The close row of session ${id}`,
+          build: async () => ({ to: await pox.getAddress(), data: pox.interface.encodeFunctionData('addInput', [id, closeRow(id)]) }),
+          effect: async (block) => [2, 3].includes(Number((await reads.call(block, pox, 'sessionOf', id))[3]))
+        });
+        this.runner.dispatchECEvent(`The close row of session ${id} is on the chain.`);
+      }
+      return wait ? this._summary() : null;
+    });
+  }
+
+  /** Terminates the order (runner.terminateOrder) once this handle's sends
+      before it have ended: told first TERMINATE_PAYS and, where the lowest
+      input of the session that no output answers (_openInput) has been on
+      its way for fewer seconds than its limit at a termination, ON_ITS_WAY
+      with those seconds and the limit's. With `wait` it answers the order's
+      result as the handle sums it up (_summary), else null. */
+  terminate(wait = true) {
+    return this._queued(async () => {
+      await this.read();
+      this.runner.dispatchECEvent(TERMINATE_PAYS, ECLog.WARNING);
+      const open = await this._openInput();
+      if (open && open.seconds < open.limit.seconds) this.runner.dispatchECEvent(ON_ITS_WAY(open.position, open.seconds, open.limit.seconds), ECLog.WARNING);
+      await this.runner.terminateOrder(this.orderId);
+      return wait ? this._summary() : null;
+    });
+  }
+
+  // The figures of an own input's limit at a termination: inputSeconds and
+  // inputBlocks of the parameter set in force at the order's approval, else
+  // the network's (the entry's inputLimit), read at `block`.
+  async _inputLimit(block) {
+    const set = await this.runner.setInForce(block, this.record, this.approvedAt);
+    if (set === null) return { ...this.runner.entry.inputLimit };
+    return { seconds: Number(set[SET_INPUT_SECONDS]), blocks: Number(set[SET_INPUT_BLOCKS]) };
+  }
+
+  // The lowest input row of the session read as an input that no output row
+  // answers and that landed before the input cutoff, where an output row of
+  // the rows bought is left for it, at the block of the last read:
+  // { position, seconds, limit }, seconds the chain time from its row's
+  // block to the read's, limit its figures at a termination (_inputLimit);
+  // null for none.
+  async _openInput() {
+    const { state } = this;
+    if (!state || !this.start || state.outputs >= state.admitted) return null;
+    const unanswered = new Set(this._unanswered());
+    const reads = this.runner.chainReads();
+    for (const row of this.inputRows) {
+      if (row.read.kind !== 'input' || !unanswered.has(row.position)) continue;
+      const landed = (await this.runner.polled(() => reads.block(row.block))).timestamp;
+      if (landed >= this.end - SEND_CUTOFF_SECONDS) return null;
+      return { position: row.position, seconds: state.timestamp - landed, limit: await this._inputLimit(state.block) };
+    }
+    return null;
+  }
+
+  // The order's result read with the keys of its request
+  // (runner.orderResult) once the order has ended, its session's rows read
+  // to the end, as the handle sums it up: getResultFromOrder's members, and
+  // outputsCounted, field 10 (the output rows the result counts; null where
+  // it holds no such field), unanswered, the handles of the input rows no
+  // output row answers, and foldMatches, whether field 9 is the start head
+  // folded over the first outputsCounted rows (null where the result holds
+  // neither field). A field 9 of another fold is told and changes nothing
+  // else; after a termination COUNTED is told. Null where no keys of the
+  // request are held, and for a session whose start fails its test.
+  async _summary() {
+    const read = await this.runner.orderResult(this.record);
+    if (read === null) return null;
+    for (let reads = 0; ; reads += 1) {
+      if (reads > 0) await this.runner.clock.sleep(CHAIN_POLL_SECONDS);
+      await this.read();
+      if (this.startRefusal || this._held()) break;
+    }
+    const id = this.orderId;
+    if (this.startRefusal) {
+      this.runner.dispatchECEvent(`The result of order ${id} is not used: the session's start fails its ${this.startRefusal} test.`, ECLog.WARNING);
       return null;
     }
+    const { answer, fields } = read;
+    const counted = fields.length > 10 && /^(0|[1-9][0-9]*)$/.test(fields[10]) ? Number(fields[10]) : null;
+    const summary = {
+      ...answer,
+      outputsCounted: counted,
+      unanswered: this._unanswered().map((position) => ({ orderId: id, position })),
+      foldMatches: null
+    };
+    if (counted !== null) {
+      let head = this.start.startHead;
+      for (const row of this.outputRows.slice(0, counted)) head = foldHead(head, row.row);
+      summary.foldMatches = counted <= this.outputRows.length && fields[9] === head.slice(2);
+      if (!summary.foldMatches) {
+        this.runner.dispatchECEvent(`The result of order ${id} names the output head ${fields[9]} over ${counted} rows, and the session's first ${counted} rows fold to ${head.slice(2)}: the result stands as it is.`, ECLog.WARNING);
+      }
+    }
+    if (this.state.terminatedAt && counted !== null) this.runner.dispatchECEvent(COUNTED(counted), ECLog.WARNING);
+    return summary;
   }
 }

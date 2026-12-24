@@ -13,16 +13,19 @@ import { outputRow, resultOrder, startSession } from './poxModels.js';
 import { API, CAT, Kubo } from './kubo.js';
 import { EthernityCloudSession } from '../../session.js';
 import { cidv1Raw } from '../../ipfs.js';
-import { utf8Bytes } from '../../suite2Crypto.js';
+import { beBytes, concatBytes, utf8Bytes } from '../../suite2Crypto.js';
+import { outputTagMessage, proofKey, tag } from '../../proofTags.js';
+import { OUTPUT_STATUS } from '../../sessionRows.js';
 
 export const NODE = ethers.getAddress(`0x${'22'.repeat(20)}`);
 const OTHER = `0x${'44'.repeat(20)}`;
+const STATUS = Object.fromEntries(Object.entries(OUTPUT_STATUS).map(([n, name]) => [name, Number(n)]));
 
 // `keySet`, { publicKey, keyVersion }, the trustedzone's key set its inputs
-// are sealed to.
-export const sessionWorld = async (t, { sr, keyPem, seed = new Uint8Array(32), hours = 1, admitted = 16, keySet = null, create = true } = {}) => {
+// are sealed to; `matching`, whether the PoX names a PoxMatching.
+export const sessionWorld = async (t, { sr, keyPem, seed = new Uint8Array(32), hours = 1, admitted = 16, keySet = null, matching = true, create = true } = {}) => {
   const orderId = sr.orderId;
-  const w = runnerWorld({ chainId: sr.chainId, pox: ethers.getAddress(sr.pox) });
+  const w = runnerWorld({ chainId: sr.chainId, pox: ethers.getAddress(sr.pox), matching });
   w.kubo = new Kubo().install(t);
   await w.runner.initializeStorage(API);
   const now = w.chain.blocks[w.chain.head].timestamp;
@@ -51,6 +54,15 @@ export const sessionWorld = async (t, { sr, keyPem, seed = new Uint8Array(32), h
   // node's result `stored` (bytes), which closes its session.
   w.terminate = () => w.chain.actions.push((ctx) => w.pox.sends.terminateOrder(w.pox.state, [BigInt(orderId)], { from: WALLET.toLowerCase(), timestamp: ctx.timestamp }));
   w.result = (stored) => w.chain.actions.push((ctx) => resultOrder(w.pox, orderId, stored, ctx));
+  // An output row with no object at `position` with `ack`, `status`, `code`
+  // and `sha256`, tagged under the proof key of the vectors' challenge.
+  const key = await proofKey(sr.suite2Session.challenge);
+  const order = { chainId: sr.chainId, pox: sr.pox, orderId, taskWallet: sr.session.taskWallet };
+  w.row = async (position, { ack, status = 'ok', code = 0, sha256 = new Uint8Array(32) }) => {
+    const fields = concatBytes(Uint8Array.of(0x02), beBytes(ack, 8), Uint8Array.of(STATUS[status]), beBytes(code, 4), Uint8Array.of(2), new Uint8Array(32), sha256, beBytes(1200 + position, 8));
+    return concatBytes(fields, await tag(key, outputTagMessage(order, position, fields)));
+  };
+  w.handle = (position) => ({ orderId, position });
   // The object `bytes` served under `cid` by the caller's API.
   w.serve = (cid, bytes) => w.kubo.serve(CAT, cid, bytes);
   // A block made now, and the chain's time moved on by `seconds` first.
@@ -60,7 +72,8 @@ export const sessionWorld = async (t, { sr, keyPem, seed = new Uint8Array(32), h
     w.chain.mine();
   };
   w.record = {
-    ...w.runner.newRecord({ session: true }), chainId: BigInt(sr.chainId), pox: ethers.getAddress(sr.pox), account: WALLET, contracts: NAMED,
+    ...w.runner.newRecord({ session: true }), chainId: BigInt(sr.chainId), pox: ethers.getAddress(sr.pox), account: WALLET,
+    contracts: { ...NAMED, matching: matching ? NAMED.matching : ethers.ZeroAddress },
     orderId, doRequestId: 0, node: NODE, clientChallenge: sr.suite2Session.challenge, seed,
     challenge: { line: null, cid: cidv1Raw(utf8Bytes('the challenge line')), digest: null },
     trustedZone: { name: TRUSTEDZONE, imageHash: ZONE_CID, keySet, certificate: keyPem }
