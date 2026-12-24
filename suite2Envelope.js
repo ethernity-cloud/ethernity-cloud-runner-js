@@ -4,7 +4,7 @@
 // the client challenge (kind 0x01), the payload (0x02), the input (0x03) and
 // each session input (0x04) to the trustedzone's key; a payload and an input
 // name the sealing account, the chain, the PoX and the digest of the
-// request's challenge line in their info (D304). The stored form of a
+// request's challenge line in their info. The stored form of a
 // challenge is one line, the canonical padded base64 of its envelope
 // (spec/challenge-line.json), whose CID is the raw CIDv1 of the line's bytes
 // and whose SHA-256 is the challenge digest (spec/challenge-binding.json).
