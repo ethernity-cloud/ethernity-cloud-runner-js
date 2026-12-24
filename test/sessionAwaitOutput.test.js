@@ -11,7 +11,7 @@ import { specOrSkip } from './helpers/litvmSpec.js';
 import { sessionChain, sessionOn } from './helpers/sessionChain.js';
 import { beBytes, concatBytes } from '../suite2Crypto.js';
 import { outputTagMessage, proofKey, tag } from '../proofTags.js';
-import { NO_INPUT_ACK, outputDigest } from '../sessionRows.js';
+import { NO_INPUT_ACK } from '../sessionRows.js';
 
 // A session of suite2Session's start whose chain gains, through `answer`,
 // an ok row answering input `ack` at the next position.
@@ -23,13 +23,12 @@ const sessionWith = async (t) => {
   chain.start();
   const { session } = await sessionOn(chain, { orderId: sr.orderId, pox: sr.pox, keyPem, challenge: sr.suite2Session.challenge });
   const key = await proofKey(sr.suite2Session.challenge);
-  const wallet = new ethers.Wallet(sr.session.taskWalletPrivateKey);
   const order = { chainId: sr.chainId, pox: sr.pox, orderId: sr.orderId, taskWallet: sr.session.taskWallet };
   const answer = async (ack) => {
     const position = chain.state.outputPosition;
-    const fields = concatBytes(Uint8Array.of(0x02), beBytes(ack, 8), Uint8Array.of(0), beBytes(0, 4), Uint8Array.of(2), new Uint8Array(64));
+    const fields = concatBytes(Uint8Array.of(0x02), beBytes(ack, 8), Uint8Array.of(0), beBytes(0, 4), Uint8Array.of(2), new Uint8Array(64), beBytes(1200 + position, 8));
     const row = concatBytes(fields, await tag(key, outputTagMessage(order, position, fields)));
-    chain.output(row, await wallet.signMessage(ethers.getBytes(outputDigest({ ...order, position, row }))));
+    chain.output(row, ethers.ZeroHash);
   };
   return { session, answer };
 };

@@ -6,6 +6,7 @@
 // the CID Kubo's add gives its bytes (one raw block up to 262,144 bytes, else
 // a balanced UnixFS tree).
 import { cidPointer, unixfsCid } from './ipfs.js';
+import { BACK_MAX_BYTES } from './resultSeal.js';
 import {
   AEAD_AES_256_GCM,
   KDF_HKDF_SHA384,
@@ -30,6 +31,14 @@ import {
 export const OUTPUT_MAGIC = 'ECO2';
 export const OUTPUT_HEADER_BYTES = 34;
 const ENC_BYTES = KEMS[KEM_MLKEM768_X25519].encBytes;
+// The reader's tests of an output row in their order (reader.tests a to l):
+// the start's and the row's are the session's (session.js, sessionRows.js),
+// the others readOutputObject's.
+export const OUTPUT_READER_TESTS = ['start', 'row', 'none', 'pointerKind', 'pointer', 'hex', 'form', 'orderId', 'position', 'lengths', 'aead', 'checksum'];
+// The most bytes of a stored object an output row names: the lower-case hex
+// of an envelope of at most BACK_MAX_BYTES of plaintext (output-seal.json
+// bounds).
+export const OUTPUT_OBJECT_MAX_BYTES = 2 * (OUTPUT_HEADER_BYTES + ENC_BYTES + BACK_MAX_BYTES + NT);
 
 // "ecld-s2-output-seal" 0x00, chainId (32), pox (20) and the envelope's bytes
 // 0 to 27: 100 bytes.

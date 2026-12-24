@@ -40,9 +40,10 @@ export const tag = (key, message) => hmac('SHA-256', key, message);
 export const startTagMessage = (order) => orderHead('ecld-s2-start', order);
 
 // An output row's message: the head of ecld-s2-output, the row's position (8)
-// and its bytes 0 to 78, 182 bytes.
+// and its bytes 0 to 86, its block among them, 190 bytes
+// (spec/session-rows.json layouts.outputTagRule).
 export const outputTagMessage = (order, position, row) =>
-  concatBytes(orderHead('ecld-s2-output', order), beBytes(position, 8), row.subarray(0, 79));
+  concatBytes(orderHead('ecld-s2-output', order), beBytes(position, 8), row.subarray(0, 87));
 
 // An input row's message: the head of ecld-s2-input and its bytes 0 to 81,
 // 176 bytes.

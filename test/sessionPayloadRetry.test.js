@@ -1,10 +1,12 @@
 // The stored object an output row of a suite-2 session points to, against
-// pox-smart-contract-litvm spec/output-seal.json: the rows' envelopes (their
-// header, info, shared secret, key, base nonce and pointer), every reading of
+// pox-smart-contract-litvm spec/output-seal.json: the reader's tests and the
+// bound of an object, the rows' envelopes (their header, info, shared
+// secret, key, base nonce and pointer) and fields, every reading of
 // vectors.readings through the runner's row and object readers, an output's
-// object read as result.txt, and the session's wait for an object not served
-// yet. Each object a vector gives by its length and SHA-256 is built as the
-// file's generator builds it and held to that SHA-256 before it is read.
+// object read as result.txt, the names of an error row's code, and the
+// session's wait for an object not served yet. Each object a vector gives by
+// its length and SHA-256 is built as the file's generator builds it and held
+// to that SHA-256 before it is read.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -15,11 +17,11 @@ import {
   KEM_MLKEM768_X25519, aesGcmSeal, bytesToHex, concatBytes, decapsulate, encapsulate, hexToBytes, keySchedule, nonceOf, utf8Bytes
 } from '../suite2Crypto.js';
 import { cidPointer, unixfsCid } from '../ipfs.js';
-import { proofKey } from '../proofTags.js';
-import { readOutputRow, outputDigest, outputSigner, foldHead } from '../sessionRows.js';
-import { OUTPUT_HEADER_BYTES, outputSealInfo, readOutputObject } from '../outputSeal.js';
-import { openResult } from '../resultSeal.js';
-import { PAYLOAD_RETRY_MS } from '../session.js';
+import { outputTagMessage, proofKey } from '../proofTags.js';
+import { readOutputRow, foldHead } from '../sessionRows.js';
+import { OUTPUT_HEADER_BYTES, OUTPUT_OBJECT_MAX_BYTES, OUTPUT_READER_TESTS, outputSealInfo, readOutputObject } from '../outputSeal.js';
+import { BACK_MAX_BYTES, openResult } from '../resultSeal.js';
+import { PAYLOAD_RETRY_MS, PROGRAM_ENDED_TEXT, SESSION_ERROR_CODE_NAMES, programEnded, sessionCodeName } from '../session.js';
 
 const hex = (bytes) => `0x${bytesToHex(bytes)}`;
 const sha256Hex = (bytes) => `0x${createHash('sha256').update(bytes).digest('hex')}`;
@@ -73,10 +75,12 @@ test('every row of output-seal.json: the envelope\'s header, info, shared secret
       assert.equal(hex(cidPointer(r.pointer.cid).digest), r.pointer.digest, r.name);
     }
     const row = hexToBytes(r.row.row);
+    assert.equal(hex(outputTagMessage(order, r.position, row)), r.row.tagMessage, r.name);
     const read = await readOutputRow({ row, position: r.position, key, order });
     assert.equal(read.why, null, r.name);
-    assert.equal(r.row.outputDigest, outputDigest({ ...order, position: r.position, row }), r.name);
-    assert.equal(outputSigner(r.row.outputDigest, r.row.signature).toLowerCase(), v.session.taskWallet, r.name);
+    assert.deepEqual([read.ack.toString(), read.status, read.code, read.block], [r.ack, r.status, r.code, BigInt(r.block)], r.name);
+    assert.equal(hex(read.sha256), r.sha256, r.name);
+    assert.deepEqual([read.kind, hex(read.digest)], [r.pointer.kind, r.pointer.digest], r.name);
     assert.equal(head, r.row.previousHead, r.name);
     head = foldHead(head, row);
     assert.equal(head, r.row.headAfter, r.name);
@@ -151,6 +155,38 @@ test('an output\'s object read as result.txt fails its form (vectors.readings.as
   const object = new TextEncoder().encode(o0.storedObject);
   const got = await openResult(object, { cid: unixfsCid(object), orderId: 7, seed, chainId: 31337, pox: os.vectors.pox, field2: o0.sha256.slice(2) });
   assert.deepEqual(got, os.vectors.readings.asResult.expected);
+});
+
+test('the reader\'s tests are reader.tests a to l under their names, and an object is at most twice an envelope of the bound of what the trustedzone takes back', (t) => {
+  const f = fixtures(t);
+  if (!f) return;
+  const { os } = f;
+  assert.deepEqual(OUTPUT_READER_TESTS, os.reader.tests.map((x) => x.why));
+  assert.deepEqual(os.reader.tests.map((x) => x.test), 'abcdefghijkl'.split(''));
+  const handover = specOrSkip(t, 'handover.json');
+  assert.equal(BACK_MAX_BYTES, handover.objects.backMaxBytes);
+  assert.equal(OUTPUT_OBJECT_MAX_BYTES, 2 * (BACK_MAX_BYTES + os.bounds.envelopeOverheadBytes));
+});
+
+test('an error row\'s code is named by the notices\' table, else by the task codes\', and the notice of a program that ended before its session opened by its bytes 47 to 78', async (t) => {
+  const f = fixtures(t);
+  if (!f) return;
+  const { os } = f;
+  const handover = specOrSkip(t, 'handover.json');
+  const noticeCodes = os.notices.table.map((row) => row.code).filter((code) => typeof code === 'number' && code !== 0);
+  assert.deepEqual(noticeCodes.sort((a, b) => a - b), [5, 7, 50, 51, 52, 53, 54, 61]);
+  for (const code of [...noticeCodes, os.writer.outsideCode, handover.texts.notAnswered.code]) assert.ok(SESSION_ERROR_CODE_NAMES[code], String(code));
+  assert.equal(SESSION_ERROR_CODE_NAMES[handover.texts.tooLarge.code], 'output-too-large');
+  assert.equal(SESSION_ERROR_CODE_NAMES[os.writer.outsideCode], 'output-malformed');
+  assert.equal(SESSION_ERROR_CODE_NAMES[handover.texts.notAnswered.code], 'not answered before the session ended');
+  assert.equal(PROGRAM_ENDED_TEXT, os.notices.programEnded.text);
+  const ended = { status: 'error', code: 4, sha256: hexToBytes(os.notices.programEnded.sha256) };
+  assert.equal(sha256Hex(utf8Bytes(PROGRAM_ENDED_TEXT)), os.notices.programEnded.sha256);
+  assert.equal(programEnded(ended), true);
+  assert.equal(sessionCodeName(ended), 'program-ended');
+  assert.equal(sessionCodeName({ status: 'error', code: 4, sha256: new Uint8Array(32) }), 'BASE_EXCEPTION');
+  assert.equal(sessionCodeName({ status: 'error', code: 50, sha256: new Uint8Array(32) }), 'input-malformed');
+  assert.equal(sessionCodeName({ status: 'ok', code: 0, sha256: new Uint8Array(32) }), null);
 });
 
 test('a row whose object is not served yet waits with the rows after it, and is given as not served after PAYLOAD_RETRY_MS', async (t) => {

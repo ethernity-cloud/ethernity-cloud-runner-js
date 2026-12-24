@@ -62,18 +62,28 @@ test('a start that fails a test of suite2Starts.refused leaves every row unused 
   }
 });
 
-test('an output row not signed by the task wallet, or failing its tag, is not used', async (t) => {
+test('a row that fails its tag is not used; a row that carries commits is used', async (t) => {
   const f = fixtures(t);
   if (!f) return;
   const { sr, keyPem } = f;
+  const commitsHash = specOrSkip(t, 'session-commits.json').saves.cases[0].rows[0].commitsHash;
   const { chain, session, events } = await started(sr, keyPem);
-  const [first, second] = sr.suite2Session.outputs;
-  const other = new ethers.Wallet(ethers.id('another task wallet'));
-  chain.output(hexToBytes(first.row), await other.signMessage(ethers.getBytes(first.digest)));
-  chain.output(hexToBytes(first.row), second.signature);
-  assert.deepEqual(await session.pollOutputs(), []);
-  assert.match(events.join('\n'), /output 0: not signed by the task wallet/);
-  assert.match(events.join('\n'), /output 1: the row fails its tag test/);
+  // suite2Session's row of position 1, an error row of code 50 with no
+  // object, signed by the task wallet with the fold of the commits it carries
+  // (session-rows.json signature.digestRule), which the OutputRow log does
+  // not hold; then the same row at position 2, where its tag fails.
+  const second = sr.suite2Session.outputs[1];
+  const row = hexToBytes(second.row);
+  const digest = ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(
+    ['string', 'uint256', 'address', 'uint256', 'uint256', 'bytes32', 'bytes32'],
+    ['PoxSessions.output', sr.chainId, sr.pox, sr.orderId, 1, ethers.keccak256(row), commitsHash]
+  ));
+  chain.state.outputPosition = 1;
+  chain.output(row, await new ethers.Wallet(sr.session.taskWalletPrivateKey).signMessage(ethers.getBytes(digest)));
+  chain.output(row, second.signature);
+  const got = await session.pollOutputs();
+  assert.deepEqual(got.map((m) => [m.seq, m.ack, m.status, m.code, m.name]), [[1, 1, 'error', 50, 'input-malformed']]);
+  assert.match(events.join('\n'), /output 2: the row fails its tag test/);
 });
 
 test('rows before the start are not read; the start is read once it lands', async (t) => {

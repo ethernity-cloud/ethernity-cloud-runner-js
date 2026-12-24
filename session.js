@@ -7,8 +7,9 @@ import { proofKey } from './proofTags.js';
 import { openResultKeyStore } from './resultKeyStore.js';
 import { readOutputObject } from './outputSeal.js';
 import {
-  INPUT_ROW_BYTES, INPUT_ROW_VERSION, NO_INPUT_ACK, closeRow, inputRow, outputDigest, outputSigner, readOutputRow, startCheck
+  INPUT_ROW_BYTES, INPUT_ROW_VERSION, NO_INPUT_ACK, closeRow, inputRow, readOutputRow, startCheck
 } from './sessionRows.js';
+import { taskStatusName } from './enums.js';
 
 /**
  * Interactive session handle -- created by runner.runSession() /
@@ -25,10 +26,9 @@ import {
  * verified against the trustedzone's certificate, followed by the start's
  * tag under the order's proof key. No row and no result of a session whose
  * start fails is used. Each output row (OutputRow) is used only once it is
- * 111 bytes of version 2, its tag verifies at its position and the task
- * wallet signed its output digest. Each input the runner writes is a row of
- * version 2 (addInput) that names the sealed input's pointer and carries its
- * tag.
+ * 119 bytes of version 2 and its tag verifies at its position; no reader
+ * tests its signature. Each input the runner writes is a row of version 2
+ * (addInput) that names the sealed input's pointer and carries its tag.
  */
 
 // How long the object of a verified output row is read again while the bytes
@@ -57,21 +57,47 @@ export const SESSION_STATUS_NAMES = {
   7: 'transfer-forced',
 };
 
-// Codes carried by 'error' output rows (msg.code): task codes for payload
-// failures (5 = no ___etny_on_input___ handler defined, 1 = handler raised,
-// 7 = an input that begins with a reserved prefix) and session notices 50-54
-// (malformed row, out-of-order seq, an input that does not open, securelock
-// build without session support, a replayed input the successor trustedzone
-// could not serve after a handover). 0 for ok/late rows.
+// The names of the code of an error row (msg.code) by the notices' table
+// (spec/output-seal.json notices.table: 5 a payload with no input handler, 7
+// an input that begins with a reserved prefix, 50 a row outside the layouts,
+// 51 an input whose seq is not the next, 52 an input that does not open, 53 a
+// securelock without sessions, 54 a replay not served, 61 an output above
+// the bound of what the trustedzone takes back; writer.outsideCode
+// 4,294,967,295, a step whose envelope is outside its form); every other
+// code is a step's task code, named by the task codes' table, 33 by the text
+// of an input the session ended before the program answered (handover.json
+// texts.notAnswered).
 export const SESSION_ERROR_CODE_NAMES = {
-  1: 'handler-error',
   5: 'handler-not-defined',
   7: 'input-reserved-prefix',
+  33: 'not answered before the session ended',
   50: 'input-malformed',
   51: 'input-out-of-order',
   52: 'input-undecryptable',
   53: 'unsupported-securelock',
   54: 'session-replay-unavailable',
+  61: 'output-too-large',
+  4294967295: 'output-malformed'
+};
+
+// The text of the notice of a program that ended before its session opened,
+// whose code is the program's: a reader tells it by its row's bytes 47 to
+// 78, the SHA-256 of this text (spec/output-seal.json notices.programEnded).
+export const PROGRAM_ENDED_TEXT = "SESSION_PROGRAM_ENDED: the program ended before its session opened; its code is this row's.";
+const PROGRAM_ENDED_SHA256 = ethers.sha256(ethers.toUtf8Bytes(PROGRAM_ENDED_TEXT));
+
+// Whether the row read `read` (sessionRows.readOutputRow) is the notice of a
+// program that ended before its session opened.
+export const programEnded = (read) => read.status === 'error' && ethers.hexlify(read.sha256) === PROGRAM_ENDED_SHA256;
+
+// The name of the code of an error row read `read`: program-ended for the
+// notice of a program that ended before its session opened, else by
+// SESSION_ERROR_CODE_NAMES and the task codes' table; null for a row of
+// another status.
+export const sessionCodeName = (read) => {
+  if (read.status !== 'error') return null;
+  if (programEnded(read)) return 'program-ended';
+  return SESSION_ERROR_CODE_NAMES[read.code] ?? taskStatusName(read.code);
 };
 
 export class EthernityCloudSession {
@@ -313,13 +339,13 @@ export class EthernityCloudSession {
 
   /** Read new output rows: once the start is verified, each OutputRow from
       the next position on is read by its length, its version and its tag at
-      its position, and its output digest must be signed by the task wallet;
-      a row that fails is not used. A used row's stored object is read by
-      spec/output-seal.json's reader and opened with the request's result key:
-      the row is delivered as { seq, ack, status, code, cid, data }, ack -1
-      for a row that answers no input, cid its object's CID (null for none),
-      data the object's UTF-8 text (null for a row with no object); an object
-      that does not open gives data null and why, the test it failed. While
+      its position; a row that fails is not used. A used row's stored object is
+      read by spec/output-seal.json's reader and opened with the request's
+      result key: the row is delivered as { seq, ack, status, code, name, cid,
+      data }, ack -1 for a row that answers no input, name the name of an
+      error row's code (sessionCodeName), cid its object's CID (null for
+      none), data the object's UTF-8 text (null for a row with no object); an
+      object that does not open gives data null and why, the test it failed. While
       the bytes served under a row's pointer are not its object, that row and
       the rows after it wait for the next poll, up to PAYLOAD_RETRY_MS, after
       which the row is delivered with why 'pointer' (not served). Returns only
@@ -346,11 +372,6 @@ export class EthernityCloudSession {
         this.runner.dispatchECEvent(`Session output ${position}: the row fails its ${read.why} test -- not used`, 2);
         continue;
       }
-      const signer = outputSigner(outputDigest({ ...order, position, row }), log.args.signature);
-      if (!signer || signer.toLowerCase() !== start.taskWallet.toLowerCase()) {
-        this.runner.dispatchECEvent(`Session output ${position}: not signed by the task wallet ${start.taskWallet} -- not used`, 2);
-        continue;
-      }
       const cid = read.digest.some((b) => b !== 0) ? ipfsClient.pointerCid(read.kind, read.digest) : null;
       const object = cid === null ? null : await this._fetchObject(cid);
       const opened = await readOutputObject({ row: read, object, orderId: this.orderId, position, chainId: order.chainId, pox: order.pox, seed: this.resultSeed });
@@ -368,6 +389,7 @@ export class EthernityCloudSession {
         ack: read.ack === NO_INPUT_ACK ? -1 : Number(read.ack),
         status: read.status,
         code: read.code,
+        name: sessionCodeName(read),
         cid,
         data: opened.plaintext ? new TextDecoder().decode(opened.plaintext) : null
       };
