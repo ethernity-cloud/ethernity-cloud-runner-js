@@ -14,23 +14,19 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ethers } from 'ethers';
-import { NAMED, POX, WALLET, runnerWorld } from './helpers/runnerWorld.js';
-import { resultOrder, startOrder } from './helpers/poxModels.js';
+import { POX } from './helpers/runnerWorld.js';
 import { API, CAT, Kubo } from './helpers/kubo.js';
 import { resultString, signedStored, storedOf, taskKey } from './helpers/resultStandIn.js';
+import { CHAIN, at, newKeys, orderOf, posts } from './helpers/orderWorld.js';
 import { runOf, worldOrSkip } from './helpers/flowWorld.js';
 import { ECLog, ECStatus } from '../enums.js';
-import { ETHERNITY_GATEWAY, PUBLIC_GATEWAY, Storage, cidv1Raw, unixfsCid } from '../ipfs.js';
+import { ETHERNITY_GATEWAY, PUBLIC_GATEWAY, Storage, unixfsCid } from '../ipfs.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 import { configureHeldCache } from '../heldCache.js';
-import { randomBytes, utf8Bytes } from '../suite2Crypto.js';
+import { utf8Bytes } from '../suite2Crypto.js';
 import { NO_RESULT_KEY, NO_RESULT_KEY_TEXT, NO_RESULT_TEXT, NOT_SERVED, RESULT_READ_SECONDS, STARTED } from '../runner.js';
 
-const NODE = ethers.getAddress(`0x${'22'.repeat(20)}`);
-const CHAIN = 8995;
 const sha256Hex = (data) => createHash('sha256').update(data).digest('hex');
-// The keys of a request: its client challenge and its result key's seed.
-const newKeys = () => ({ clientChallenge: ethers.hexlify(randomBytes(32)).slice(2), seed: randomBytes(32) });
 
 let directory = '';
 before(async () => {
@@ -42,48 +38,6 @@ after(async () => {
   await rm(directory, { recursive: true, force: true });
 });
 beforeEach(() => configureResultKeyStore({ store: new MemoryResultKeyStore() }));
-
-// { w, record, keys }: order 0 of request 0 of the wallet, PROCESSING, and
-// the record of its request on a runner of the caller's API (`kubo`, a new
-// one where none is given), whose keys `keys` it holds in memory.
-const orderOf = async (t, kubo = null) => {
-  const w = runnerWorld();
-  w.kubo = kubo || new Kubo().install(t);
-  await w.runner.initializeStorage(API);
-  const keys = newKeys();
-  const now = w.chain.blocks[w.chain.head].timestamp;
-  w.pox.state.requests.push({ owner: WALLET.toLowerCase(), hours: 1, status: 1, escrow: 10n ** 18n, taken: 0n, createdAt: now, createdBlock: 1, session: false, pinned: null, order: 0, strings: ['', '', '', ''], arguments: [] });
-  w.pox.state.orders.push({ owner: WALLET.toLowerCase(), node: NODE, request: 0, status: 1, placedAt: now, approvedAt: now, startTimeout: 900, outcome: 0 });
-  w.chain.mine();
-  const record = {
-    ...w.runner.newRecord({ secureLock: 'demo' }), chainId: BigInt(CHAIN), pox: POX, account: WALLET, contracts: NAMED, orderId: 0, doRequestId: 0,
-    clientChallenge: keys.clientChallenge, seed: keys.seed, challenge: { line: null, cid: cidv1Raw(utf8Bytes('the challenge line')), digest: null }
-  };
-  return { w, record, keys };
-};
-
-// `action()` once the test's clock is `seconds` past its time now.
-const at = (w, seconds, action) => {
-  const when = w.clock.now() + seconds;
-  let done = false;
-  w.clock.waits.push((now) => {
-    if (now >= when && !done) {
-      done = true;
-      action();
-    }
-  });
-};
-
-// The node starts order 0 after 10 s and posts its result `after` s on: the
-// stored result of `keys` storedOf makes of `settings`, or `stored`.
-// Answers { stored, resultTxt, cid }.
-const posts = async (w, keys, { stored = null, after: later = 30, ...settings } = {}) => {
-  const made = stored === null ? await storedOf(keys, 0, CHAIN, POX, settings) : { stored, resultTxt: null, cid: null };
-  const taskWallet = new ethers.Wallet(taskKey(keys.clientChallenge)).address;
-  at(w, 10, () => w.chain.actions.push((ctx) => startOrder(w.pox, 0, taskWallet, ctx)));
-  at(w, later, () => w.chain.actions.push((ctx) => resultOrder(w.pox, 0, made.stored, ctx)));
-  return made;
-};
 
 test('the result is read from its log and its text from the caller\'s API', async (t) => {
   const { w, record, keys } = await orderOf(t);

@@ -1,7 +1,6 @@
 import { ethers } from 'ethers';
 import * as ipfsClient from './ipfs.js';
 import {
-  delay,
   formatDate,
   generateClientChallenge,
   LOG_RANGE_BLOCKS,
@@ -20,7 +19,8 @@ import { KeyRing, ResultKeyStoreError, mayLose, openResultKeyStore, resultKeySea
 export { configureResultKeyStore, openResultKeyStore } from './resultKeyStore.js';
 export { KeySetRefusedError } from './keySet.js';
 import { imageString, inputString, payloadString, readSuitePrefix, reservedPrefix } from './suitePrefix.js';
-import { readResult, runBlock } from './storedResult.js';
+import { fieldRefusal, readResult, runBlock } from './storedResult.js';
+import { ROWS_BY_NAME, rowOf, told } from './resultReport.js';
 import { resolveWalletContext } from './walletContext.js';
 import ESRContract from './contract/operation/esrContract.js';
 import { StateCache, parseResultEnvelope, textResult } from './stateCache.js';
@@ -37,8 +37,7 @@ import {
   UNSAFE_TRUSTEDZONE_SUFFIX,
   networkEntry,
   resolveNetworkWord,
-  taskStatusName,
-  isOperatorFaultCode
+  taskStatusName
 } from './enums.js';
 import PoxContract, { deploymentOf } from './contract/operation/poxContract.js';
 import {
@@ -48,7 +47,7 @@ import {
 import { ChainReads, Clock, Highest, NotHeld, challengeOf, requestOf, requestStrings } from './chainReads.js';
 import { FeeCeilingError, SendRefused, SendReverted, Sender, runEnded } from './sends.js';
 import {
-  CLAIMS_ON, LARGE_FILE, NO_COMMITS, ORDER_CANCELED, ORDER_OPEN, ORDER_PROCESSING, QUOTE_PAGE, QUOTE_PAGE_DEFAULT, REQUEST_AVAILABLE,
+  CLAIMS_ON, LARGE_FILE, NO_COMMITS, ORDER_CANCELED, ORDER_CLOSED, ORDER_OPEN, ORDER_PROCESSING, QUOTE_PAGE, QUOTE_PAGE_DEFAULT, REQUEST_AVAILABLE,
   REQUEST_CANCELED, T3, TermsReads, TermsRefused, addArguments, addTerms, addedBy, bidOfQuote, blockAtTime, epcUnits, escrowOf,
   fileMaxBytes, ledgerCharge, recordsText, settingsOf
 } from './requestTerms.js';
@@ -143,6 +142,18 @@ export const STARTED_LATE = (seconds) => `The program started ${seconds} s after
 // The readings of a stored result under which its signer and its tag stand,
 // and its result.txt is read.
 const TEXT_READ = [null, 'fields', 'noCode'];
+// What is told where an end's row sends the task again and it is not: the
+// order's session holds rows, whose saves stand; the files of a 45 or a 46
+// are above the bound the validators check (options.allowLargeFiles).
+export const SAVES_STAND = "The order's session holds rows on the chain: its saves stand, and the task is not sent again.";
+export const LARGE_FILES_KEPT = "The order's files are above the bound the validators check, so a fault of their delivery is the requester's: the task is not sent again.";
+// What a run tells after the first attempt's sentence where the request
+// that sends the task again is refused its terms.
+export const RESENT_UNCOVERED = "The task is sent again as a new request with an escrow of its own before the first order's comes back with the validators' verdict, and the wallet does not cover it";
+
+// Field `index` of a result string as a plain decimal, null where it is
+// absent or of another form.
+const plainField = (fields, index) => (fields.length <= index || fieldRefusal(fields[index]) !== null ? null : Number(fields[index]));
 
 // The members of the result `answer` (getResultFromOrder's) a run's typed
 // view holds beside its own (getStructuredResult).
@@ -152,6 +163,8 @@ const resultMembers = (answer) => ({
   runBlock: answer.runBlock,
   runStartedAt: answer.runStartedAt,
   startRecordedAt: answer.startRecordedAt,
+  report: answer.report,
+  resultTold: answer.resultTold,
   ...(answer.ended === undefined ? {} : { ended: answer.ended, outcome: answer.outcome })
 });
 
@@ -387,6 +400,7 @@ class EthernityCloudRunner extends EventTarget {
       challenge: null,
       codeCid: null,
       inputCid: null,
+      largeFiles: false,
       addHash: null,
       countBefore: null,
       doRequestId: null,
@@ -648,26 +662,31 @@ class EthernityCloudRunner extends EventTarget {
     if (!signer || !(await signer.getAddress())) throw new Error('Unable to connect to Web3');
   }
 
-  // The run of a task: an attempt after another while the one before failed
-  // on the node operator's side (order timeout, unusable operator output, an
-  // OPERATOR_FAULT_CODES task code), up to the run's maxRetries; failures
-  // caused by the submitted code are final. Each attempt is a new request
-  // with a record of its own (newRecord of `base`), empty at its start: the
-  // gate is read again for it, and nothing of an attempt before is there to
-  // be used.
+  // The run of a task: an attempt after another while the end of the one
+  // before sends the task again (getOrderResult: an error whose `sendAgain`
+  // is true), up to the run's maxRetries, the runner's clock waiting
+  // retryDelayMs between two; every other end is final. Each attempt is a
+  // new request with a record of its own (newRecord of `base`), empty at its
+  // start: the gate is read again for it, and nothing of an attempt before is
+  // there to be used. Where the request that sends the task again is refused
+  // its terms (requestTerms.TermsRefused), the run ends with the first
+  // attempt's sentence and RESENT_UNCOVERED.
   async processTask(code, base) {
     const maxRetries = Number.isInteger(this.maxTaskRetries) ? this.maxTaskRetries : 2;
     const retryDelayMs = Number.isInteger(this.taskRetryDelayMs) ? this.taskRetryDelayMs : 30000;
+    let fault = null;
     for (let attempt = 0; ; attempt++) {
       try {
         return await this.processTaskAttempt(this.newRecord(base), code);
       } catch (e) {
-        if (!e.operatorFault || attempt >= maxRetries) throw e;
+        if (fault !== null && e instanceof TermsRefused) throw new Error(`${fault} ${RESENT_UNCOVERED} (${e.message})`, { cause: e });
+        if (!e.sendAgain || attempt >= maxRetries) throw e;
+        fault = e.message;
         this.dispatchECEvent(
-          `Operator-side failure: ${e.message}. Resubmitting as a new request (retry ${attempt + 1}/${maxRetries})...`,
+          `Operator-side failure: ${e.message} Resubmitting as a new request (retry ${attempt + 1}/${maxRetries})...`,
           ECLog.WARNING
         );
-        await delay(retryDelayMs);
+        await this.clock.sleep(retryDelayMs / 1000);
       }
     }
   }
@@ -1308,46 +1327,80 @@ class EthernityCloudRunner extends EventTarget {
     }
   }
 
-  // The end of the order of `record` and its result, kept as the runner's
-  // last result: getResult() the string view, getStructuredResult() the
-  // typed view with the result's members (orderResult), getResultTaskCode()
-  // its code. A stored result that fails a test of its reading, an order that
-  // ended without a result and a code of OPERATOR_FAULT_CODES are an error of
-  // the node's side, which processTask sends again. A code other than 0 is the
-  // task's own failure: ERROR, the result kept. No event and no line of the
-  // log holds the result's text.
+  // The end of the order of `record` and its result (orderResult), kept as
+  // the runner's last result: getResult() the string view,
+  // getStructuredResult() the typed view with the result's members,
+  // getResultTaskCode() its code. Where the end's row says the task is sent
+  // again (resultReport), the order's request serves it no more and its
+  // session holds no output row (servedNoMore), nothing is kept and an error
+  // whose `sendAgain` is true and whose text is the end's (resultTold) is
+  // thrown: processTask sends the task again as a new request. Where the
+  // session holds a row SAVES_STAND is told, and where the end is a fault of
+  // the delivery of files above the validators' bound LARGE_FILES_KEPT: the
+  // result stands. The run then ends (finish).
   async getOrderResult(record) {
     this.progress = ECEvent.IN_PROGRESS;
     this.dispatchECEvent(`Order ${record.orderId} of node ${record.node} is processing.`);
     const read = await this.orderResult(record);
     if (read === null) throw this.requestFailed(record, `The keys of order ${record.orderId}'s request are not held: its result is not read.`, `attachTask(${record.orderId}) reads it where they are`);
     const { answer, view } = read;
-    const code = answer.resultTaskCodeInt;
-    if (answer.ended !== undefined || answer.resultReading !== null || isOperatorFaultCode(code)) {
-      const text = answer.ended !== undefined
-        ? `Order ${record.orderId} ended without a result: ${answer.ended}.`
-        : (answer.resultReading !== null
-          ? `The stored result of order ${record.orderId} fails its test ${answer.resultReading}: it is not the enclave's result of this order.`
-          : `Task failed on the operator side: ${answer.resultTaskCode} (${code})`);
-      this.dispatchECEvent(text);
-      throw Object.assign(this.requestFailed(record, text, `settlement(${record.orderId}) reads what was decided`), { operatorFault: true });
+    if (answer.report !== null && answer.report.sentAgain) {
+      const [servedNoMore, holdsRows] = await this.servedNoMore(record);
+      if (holdsRows) {
+        this.dispatchECEvent(SAVES_STAND, ECLog.WARNING);
+      } else if (answer.report.row === 'delivery' && record.largeFiles) {
+        this.dispatchECEvent(LARGE_FILES_KEPT, ECLog.WARNING);
+      } else if (servedNoMore) {
+        throw Object.assign(new RequestError(answer.resultTold, record.doRequestId, record.orderId), { sendAgain: true });
+      }
     }
     this.result = this._applyEnvelope(view);
     this.structuredResult = { ...this.structuredResult, ...resultMembers(answer) };
-    this.resultTaskCode = code;
+    this.resultTaskCode = answer.resultTaskCodeInt;
     this.resultTaskCodeName = answer.resultTaskCode;
+    this.finish(answer);
+  }
+
+  // The end of a run of the result `answer`: SUCCESS where every test of its
+  // stored result stands and its code is 0; else ERROR, the result kept, with
+  // getLastError() the sentence of its end: an order that ended without a
+  // result, a stored result that fails a test, or the task's own failure
+  // (an exception in the dApp, a checksum mismatch, ...), whose result holds
+  // the enclave's error report.
+  finish(answer) {
     this.progress = ECEvent.FINISHED;
-    if (code === 0) {
+    if (answer.success) {
       this.status = ECStatus.SUCCESS;
       this.dispatchECEvent('Task completed successfully.');
-    } else {
-      // The task's own failure (an exception in the dApp, a checksum
-      // mismatch, ...): the result is kept, its value is the enclave's
-      // error report.
-      this.status = ECStatus.ERROR;
-      this.lastError = `The task failed in the enclave with ${this.resultTaskCodeName} (${this.resultTaskCode})`;
-      this.dispatchECEvent(this.lastError, ECLog.ERROR);
+      return;
     }
+    this.status = ECStatus.ERROR;
+    if (answer.ended !== undefined) {
+      this.lastError = `Order ${answer.orderId} ended without a result: ${answer.ended}.`;
+    } else if (answer.resultReading !== null) {
+      this.lastError = `The stored result of order ${answer.orderId} fails its test ${answer.resultReading}: it is not the enclave's result of this order.`;
+    } else {
+      this.lastError = `The task failed in the enclave with ${answer.resultTaskCode} (${answer.resultTaskCodeInt}); the result holds its error report.`;
+    }
+    this.dispatchECEvent(this.lastError, ECLog.ERROR);
+  }
+
+  // [whether the order of `record`'s request serves it no more: the order
+  // CLOSED, or CANCELED with a settlementOutcome other than OUTCOME_REJECTED;
+  // whether its session holds an output row, sessionOf's lastOutputAt not
+  // 0], read at one block.
+  async servedNoMore(record) {
+    const pox = record.poxContract.getContract();
+    const reads = this.chainReads();
+    const [status, outcome, session] = await this.polled(async () => {
+      const block = (await reads.head()).number;
+      return [
+        Number(await reads.call(block, pox, 'getOrderStatus', record.orderId)),
+        Number(await reads.call(block, pox, 'settlementOutcome', record.orderId)),
+        await reads.call(block, pox, 'sessionOf', record.orderId)
+      ];
+    });
+    return [status === ORDER_CLOSED || (status === ORDER_CANCELED && outcome !== OUTCOME_REJECTED), Number(session[8]) !== 0];
   }
 
   // The chain id, the PoX and the account of a request, recorded in
@@ -1603,6 +1656,18 @@ class EthernityCloudRunner extends EventTarget {
     return [Number(newest[SET_ALLOWANCE_SECONDS]), Number(newest[SET_ALLOWANCE_BLOCKS])];
   }
 
+  // The result's members of its end's row `endRow` (resultReport.rowOf; null
+  // for a code without a row): report, { row, liesWith, pays, sentAgain,
+  // ends }, null for none; resultTold, what the runner tells of the end
+  // (resultReport.told), told at WARNING. `code` the task code, null for
+  // none.
+  report(endRow, orderId, code) {
+    const resultTold = told(endRow, orderId, code, code === null ? null : taskStatusName(code));
+    this.dispatchECEvent(resultTold, ECLog.WARNING);
+    const report = endRow === null ? null : { row: endRow.name, liesWith: endRow.liesWith, pays: endRow.pays, sentAgain: endRow.sentAgain, ends: [...endRow.ends] };
+    return { report, resultTold };
+  }
+
   // The result of the order of `record` once the order has ended, read with
   // the keys of its request (keysOf: those the record holds, else those the
   // key ring gives under its challenge's CID): { answer, view }, null where
@@ -1622,8 +1687,9 @@ class EthernityCloudRunner extends EventTarget {
   // where the signer and the tag stand its result.txt is read and opened
   // (resultText: resultValue and result its text, resultNote why there is
   // none). `success` where every test stands and the code is 0. The run's
-  // block and the start's time (runFields) stand beside them. A figure of a
-  // member is a Number, and no member is a bigint.
+  // block and the start's time (runFields), and the row of the end
+  // (resultReport.rowOf: its report and resultTold, report) stand beside
+  // them. A figure of a member is a Number, and no member is a bigint.
   async orderResult(record) {
     const keys = await this.foundKeys(record);
     if (!keys) {
@@ -1649,12 +1715,15 @@ class EthernityCloudRunner extends EventTarget {
       resultNote: null,
       runBlock: null,
       runStartedAt: null,
-      startRecordedAt: null
+      startRecordedAt: null,
+      report: null,
+      resultTold: null
     };
     if (end.resultBlock === 0) {
       const ended = ENDED_UNRESULTED[end.outcome] || `its settlement outcome is ${end.outcome}`;
       this.dispatchECEvent(`Order ${record.orderId} was canceled without a result: ${ended}.`, ECLog.WARNING);
-      return { answer: { ...answer, ended, outcome: end.outcome }, view: textResult(null) };
+      const endRow = end.outcome === 2 || end.outcome === 3 ? ROWS_BY_NAME.ended : null;
+      return { answer: { ...answer, ended, outcome: end.outcome, ...this.report(endRow, record.orderId, null) }, view: textResult(null) };
     }
     const [stored] = await this.polled(() => this.storedOf(reads, record, end.resultBlock, end.head));
     const reading = await readResult(stored, record.orderId, record.chainId, record.pox, keys.clientChallenge);
@@ -1667,6 +1736,7 @@ class EthernityCloudRunner extends EventTarget {
     const code = reading.code === null ? null : Number(reading.code);
     if (note !== null) this.dispatchECEvent(`Order ${record.orderId}, task code ${reading.code}: ${note}.`, ECLog.WARNING);
     const run = runBlock(fields.slice(0, -1));
+    const endRow = rowOf(reading.why, code, plainField(fields, 17), run, fields.length > 2 ? fields[2] : '', plainField(fields, 8), this.isUnsafe());
     Object.assign(answer, {
       success: reading.why === null && code === 0,
       resultHash: reading.cid || '',
@@ -1676,7 +1746,8 @@ class EthernityCloudRunner extends EventTarget {
       result: text,
       resultReading: reading.why,
       resultNote: note,
-      ...(await this.runFields(reads, record, end.head, run, reading.why === null))
+      ...(await this.runFields(reads, record, end.head, run, reading.why === null)),
+      ...this.report(endRow, record.orderId, reading.code)
     });
     const view = reading.why === null && code === 0 ? parseResultEnvelope(text, record.orderId, fields[3]) : textResult(text);
     return { answer, view };
@@ -1687,9 +1758,9 @@ class EthernityCloudRunner extends EventTarget {
   // imageHash, scriptHash, fileSetHash), the stored result's (success,
   // resultHash its object's CID, resultTaskCode, resultTaskCodeInt,
   // resultValue and result its text, resultReading, resultNote), the run's
-  // (runBlock, runStartedAt, startRecordedAt), and on an order CANCELED with
-  // no result `ended` and `outcome`; null where no keys of the request are
-  // held.
+  // (runBlock, runStartedAt, startRecordedAt), the end's (report, resultTold),
+  // and on an order CANCELED with no result `ended` and `outcome`; null where
+  // no keys of the request are held.
   async getResultFromOrder(record) {
     const read = await this.orderResult(record);
     return read === null ? null : read.answer;
@@ -1702,8 +1773,8 @@ class EthernityCloudRunner extends EventTarget {
   /**
    * Typed view of the last result: { type, data, esr, raw }, and of a result
    * read from the chain its members beside them (resultReading, resultNote,
-   * runBlock, runStartedAt, startRecordedAt; on an order canceled with no
-   * result ended and outcome); null before a result. Every member is JSON's:
+   * runBlock, runStartedAt, startRecordedAt, report, resultTold; on an order
+   * canceled with no result ended and outcome); null before a result. Every member is JSON's:
    * JSON.stringify gives it whole.
    */
   getStructuredResult() {
@@ -1995,7 +2066,7 @@ class EthernityCloudRunner extends EventTarget {
   // is held in the held cache. A sealed file above the bound of a file the
   // terms read (checkTerms) is refused before it is stored,
   // requestTerms.LARGE_FILE its text, unless options.allowLargeFiles, where
-  // that text is told.
+  // that text is told and record.largeFiles is set.
   async sealRequestFile(record, plaintext, kind) {
     const envelope = await sealEnvelope({
       kind,
@@ -2011,6 +2082,7 @@ class EthernityCloudRunner extends EventTarget {
     if (envelope.length > terms.fileMaxBytes) {
       if (!terms.settings.allowLargeFiles) throw new TermsRefused(LARGE_FILE, `a sealed file of ${envelope.length} bytes, above ${terms.fileMaxBytes}`);
       this.dispatchECEvent(LARGE_FILE, ECLog.WARNING);
+      record.largeFiles = true;
     }
     return record.storage.uploadToIPFS(envelope);
   }

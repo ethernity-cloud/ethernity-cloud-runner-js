@@ -3,8 +3,9 @@
 // once it is on chain and AVAILABLE, and (unless the world is made with
 // `post` false) starts each order once it is PROCESSING and posts its
 // result: the stored result of `w.result` ({ code,
-// text, storedObject, runBlock }) the trustedzone signs for the request's
-// keys, its result.txt served by the API's cat. `w.records` keeps the record
+// text, storedObject, runBlock }, or a function of the order's id that gives
+// it) the trustedzone signs for the request's keys, its result.txt served by
+// the API's cat. `w.records` keeps the record
 // of each request whose result the run read.
 import { ethers } from 'ethers';
 import { placeOrder, resultOrder, startOrder } from './poxModels.js';
@@ -26,7 +27,7 @@ export const OPTIONS = { v2: { maxPricePerCuHourWei: 5n * ETHER } };
 const postResult = async (w, orderId) => {
   const order = w.pox.state.orders[orderId];
   const keys = await (await w.runner.keyRing()).find(challengeOf(w.pox.state.requests[order.request].strings[0]));
-  const { stored, resultTxt, cid } = await storedOf(keys, orderId, w.chain.chainId, POX, w.result);
+  const { stored, resultTxt, cid } = await storedOf(keys, orderId, w.chain.chainId, POX, typeof w.result === 'function' ? w.result(orderId) : w.result);
   if (cid !== null) w.kubo.serve(CAT, cid, resultTxt);
   const taskWallet = new ethers.Wallet(taskKey(keys.clientChallenge)).address;
   w.chain.actions.push((ctx) => {

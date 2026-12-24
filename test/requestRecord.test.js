@@ -100,7 +100,7 @@ test('the gate is read at each attempt: a trustedzone registered between two att
   runner.processTaskAttempt = async function attempt(record, code) {
     await this.readImages(record);
     sealedFor.push(record.trustedZone.imageHash);
-    if (sealedFor.length === 1) throw Object.assign(new Error('the node failed the order'), { operatorFault: true });
+    if (sealedFor.length === 1) throw Object.assign(new Error('the node failed the order'), { sendAgain: true });
     return true;
   };
   await runner.processTask('f()', { resources: null, secureLock: 'demo', trustedZone: 'etny-pynithy-testnet-pox20' });

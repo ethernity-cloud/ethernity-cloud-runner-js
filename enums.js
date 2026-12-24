@@ -24,12 +24,9 @@ export const ECOrderTaskStatus = {
   5: 'PAYLOAD_NOT_DEFINED',
   6: 'PAYLOAD_CHECKSUM_ERROR',
   7: 'INPUT_CHECKSUM_ERROR',
-  // Extended diagnostics emitted by newer enclave builds (canonical registry:
-  // the trustedzone TaskStatus enum, etny_exec.py and task_status.js). 20-36
-  // and 38 are customer-side outcomes; 37, 39 and 40 are node-side faults the
-  // validator refunds, listed in OPERATOR_FAULT_CODES below; 41 and 42 are a
-  // session's handover outcomes and 43 a plain task's termination, asserted by
-  // the trustedzone alone and refunded by nobody.
+  8: 'EXECVE',
+  // The codes of 20 and above the trustedzones sign (their TaskStatus); what
+  // each end means is resultReport.js's.
   20: 'SIGNATURE_ERROR',
   21: 'SYNTAX_ERROR',
   22: 'MEMORY_ERROR',
@@ -44,35 +41,29 @@ export const ECOrderTaskStatus = {
   31: 'RUNTIME_ERROR',
   32: 'CONFIG_ERROR', // required enclave config value empty in the sealed image
   33: 'EXECUTION_TIMEOUT',
-  34: 'ESR_GAS_LIMIT_EXCEEDED', // ESR state commits would exceed the per-order relayed-gas budget
-  35: 'SECURITY_VIOLATION', // a state commit was authorized under a caller other than the task
-                           // submitter (the in-enclave ownership check was bypassed); set by the
-                           // securelock and/or the trustedzone re-adjudication
-  36: 'ESR_NONCE_VIOLATION', // a commit's idempotency nonce was already used -- duplicate suppressed
-  37: 'ESR_RELAY_TIMEOUT', // signed state commits did not land on the registry -- node relay failure; refundable
-  38: 'ESR_COMMIT_LIMIT_EXCEEDED', // more than 256 state commits in one run (per-run cap); dApp fault, no refund
-  39: 'SESSION_RELAY_FAULT', // the node withheld session input delivery or failed to relay; refundable
-  // The CAS that provisioned the enclave presented a quote the enclave could
-  // not bind to its own injected environment; the enclave terminated the
-  // order for refund.
-  40: 'CAS_ATTESTATION_FAULT',
-  // A reserved order's session handed over at its window's switch; the session
-  // continues on the successor's own order (a new order id on the same
-  // request). The trustedzone signs the code from the outputs it holds at the
-  // switch, whichever control (close or transfer) it wrote: 41 when every input
-  // it forwarded has its output, 42 when the input in hand, and any forwarded
-  // behind it, went unanswered when the securelock stopped.
+  34: 'ESR_GAS_LIMIT_EXCEEDED', // more saves than the request declared (commits, new keys)
+  35: 'SECURITY_VIOLATION', // a code the securelock does not produce, or a forged caller
+  36: 'ESR_NONCE_VIOLATION', // a commit's idempotency nonce was already used
+  38: 'ESR_COMMIT_LIMIT_EXCEEDED', // more than the per-run cap of state commits
+  39: 'SESSION_RELAY_FAULT', // a step of the node's past its limit
+  40: 'CAS_ATTESTATION_FAULT', // the CAS that provisioned the enclave failed its attestation
+  // 41 and 42 are a reserved order's session handed over to its next order;
+  // 43 a task its data owner terminated (orderTerminatedAt) while it ran.
   41: 'SERVICE_TRANSFERRED',
   42: 'SERVICE_TRANSFER_FORCED',
-  // A plain task ended by orderTerminatedAt while still running: the result is
-  // the securelock's when it arrived inside the idle tail, else empty.
   43: 'TERMINATED',
+  44: 'TRUSTEDZONE_FAILURE',
   // The file the node handed the trustedzone as the request's payload (45)
   // or input (46) is not the one the request names and does not open as the
-  // request's: the node's, signed over the empty text
-  // (spec/suite2-envelope.json binding.ends).
+  // request's (spec/suite2-envelope.json binding.ends).
   45: 'PAYLOAD_DELIVERY_FAULT',
-  46: 'INPUT_DELIVERY_FAULT'
+  46: 'INPUT_DELIVERY_FAULT',
+  47: 'CHAIN_UNAVAILABLE',
+  59: 'NETWORK_UNAVAILABLE',
+  60: 'PAYLOAD_CRASHED',
+  61: 'CONTENT_TOO_LARGE',
+  62: 'SECURELOCK_SILENT',
+  63: 'PAYLOAD_LOST'
 };
 
 // Name for a task code, tolerant of codes newer than this runner.
@@ -80,18 +71,6 @@ export const taskStatusName = (code) => {
   const n = parseInt(code, 10);
   return ECOrderTaskStatus[n] !== undefined ? ECOrderTaskStatus[n] : `UNKNOWN_${code}`;
 };
-
-// Task codes attributed to the node operator rather than the submitted code:
-// the node did not relay signed state commits (37), withheld session input or
-// output rows (39), was provisioned by a CAS whose self-attestation failed
-// the ValidatorRegistry checks (40), or handed the trustedzone another file
-// than the request's payload (45) or input (46). The escrow for such orders is
-// refunded by the validator, so resubmitting the same task as a new DO request
-// is safe and is what the runner's retry does. 38 (per-run commit cap) is a
-// dApp-side fault and is not refunded.
-export const OPERATOR_FAULT_CODES = [37, 39, 40, 45, 46];
-
-export const isOperatorFaultCode = (code) => OPERATOR_FAULT_CODES.includes(parseInt(code, 10));
 
 export const ECOrderTaskStatusCode = {
   SUCCESS: 'SUCCESS',
