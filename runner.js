@@ -44,7 +44,7 @@ import {
   APPROVALS_ABI, PARAM_EPOCH_SECONDS, PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS, PRICING_ABI, READER_ABI, REGISTRY_ABI,
   SET_ALLOWANCE_BLOCKS, SET_ALLOWANCE_SECONDS, SET_EFFECT_AT
 } from './contract/abi/poxAbi.js';
-import { ChainReads, Clock, Highest, NotHeld, challengeOf, requestOf, requestStrings } from './chainReads.js';
+import { CHAIN_POLL_SECONDS, ChainReads, Clock, Highest, NotHeld, challengeOf, requestOf, requestStrings } from './chainReads.js';
 import { FeeCeilingError, SendRefused, SendReverted, Sender, runEnded } from './sends.js';
 import {
   CLAIMS_ON, LARGE_FILE, NO_COMMITS, ORDER_CANCELED, ORDER_CLOSED, ORDER_OPEN, ORDER_PROCESSING, QUOTE_PAGE, QUOTE_PAGE_DEFAULT, REQUEST_AVAILABLE,
@@ -78,10 +78,7 @@ export const CANCEL_ATTEMPTS = 3;
 // The hours listRequests looks back past the longest order where it is
 // given none: a day.
 export const LIST_REQUESTS_EXTRA_HOURS = 24;
-// How often the chain is read while the order a node places on the request
-// and its approval are waited for, and a read of a wait that failed is made
-// again.
-export const CHAIN_POLL_SECONDS = 5;
+export { CHAIN_POLL_SECONDS };
 // What a run is refused with that names no IPFS API of the caller's own.
 export const NO_STORAGE = "No IPFS API of the caller's own is set: a run's files are added to a Kubo RPC API the caller names " +
   'with initializeStorage(url, undefined, undefined, token) before the run, and no payload intake serves a network of this ' +

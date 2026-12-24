@@ -60,14 +60,17 @@ const escrowOfAdd = (world) => (args, s, ctx) => {
   return work + (work * 5n) / 100n + (work * 2n) / 100n + (work * BigInt(t)) / 100n + (work * BigInt(sl)) / 100n + world.chainFee;
 };
 
-export const runnerWorld = ({ keySets, matching = true, version = '2.0', token = TOKEN, suites = 2 } = {}) => {
+// `chainId` and `pox`: the chain and the PoX's address, the runner given
+// them as the deployment's contracts where the PoX is not the bloxberg
+// testnet's.
+export const runnerWorld = ({ keySets, matching = true, version = '2.0', token = TOKEN, suites = 2, chainId = 8995, pox: poxAddress = POX } = {}) => {
   const clock = new TestClock();
-  const chain = new Chain(clock, 8995);
+  const chain = new Chain(clock, chainId);
   const world = { clock, chain, publisherFees: [10, 0], chainFee: 10n ** 15n, price: 5n * 10n ** 18n };
   const tokenModelOf = chain.deploy(TOKEN, tokenModel());
   tokenModelOf.state.balances[WALLET.toLowerCase()] = 10n ** 24n;
   const named = { ...NAMED, matching: matching ? NAMED.matching : ethers.ZeroAddress };
-  const pox = chain.deploy(POX, poxModel({ address: POX, token, escrow: escrowOfAdd(world), version, suites, named }));
+  const pox = chain.deploy(poxAddress, poxModel({ address: poxAddress, token, escrow: escrowOfAdd(world), version, suites, named }));
   Object.assign(pox.views, {
     NETWORK_FEE_PERCENT: () => 5,
     VALIDATOR_FEE_PERCENT: () => 2,
@@ -137,7 +140,8 @@ export const runnerWorld = ({ keySets, matching = true, version = '2.0', token =
   chain.mine();
   chain.every = 5;
   world.provider = chain.provider();
-  world.runner = new EthernityCloudRunner(TOKEN, { privateKey: KEY, provider: world.provider });
+  const contracts = poxAddress === POX ? {} : { contracts: { pox: poxAddress, token: TOKEN } };
+  world.runner = new EthernityCloudRunner(TOKEN, { privateKey: KEY, provider: world.provider, ...contracts });
   world.runner.clock = clock;
   world.events = [];
   world.runner.dispatchECEvent = (message, level) => world.events.push([message, level]);

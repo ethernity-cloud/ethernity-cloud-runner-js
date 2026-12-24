@@ -149,8 +149,10 @@ export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = 
     orderTerminatedAt: (s, [id]) => (s.orders[Number(id)] && s.orders[Number(id)].terminatedAt) || 0,
     sessionOf: (s, [id]) => {
       const o = s.orders[Number(id)] || {};
-      return [o.taskWallet || ZERO, o.startedAt || 0, o.startBlock || 0, o.sessionStatus || 0, 0, 0, 0, 0, o.lastOutputAt || 0, 0,
-        ethers.ZeroHash, ethers.ZeroHash, o.node || ZERO, o.owner || ZERO];
+      const rows = o.session || {};
+      return [o.taskWallet || ZERO, o.startedAt || 0, o.startBlock || 0, o.sessionStatus || 0, rows.outputs || 0, rows.inputs || 0,
+        rows.lastOutputBlock || 0, rows.lastInputBlock || 0, o.lastOutputAt || 0, rows.admitted || 0,
+        rows.outputHead || ethers.ZeroHash, rows.inputHead || ethers.ZeroHash, o.node || ZERO, o.owner || ZERO];
     },
     endTerms: (s) => s.endTerms,
     orderTerms: (s, [id]) => {
@@ -258,9 +260,63 @@ export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = 
       s.ledger[ctx.from] = held - BigInt(amount);
       const t = ctx.model(s.token).state;
       t.balances[ctx.from] = (t.balances[ctx.from] || 0n) + BigInt(amount);
+    },
+    // The PoX's addInput: its refusals in their order; the row at the next
+    // position, the input head folded over it, InputRow; a row whose first
+    // byte is 0x02 closes the session's inputs.
+    addInput: (s, [id, row], ctx) => {
+      const o = s.orders[Number(id)] || {};
+      const status = o.sessionStatus || 0;
+      if (status === 2) throw new Revert('session inputs closed');
+      if (status !== 1) throw new Revert('session not running');
+      if (low(o.owner) !== ctx.from) throw new Revert("allowed only for the order's requester");
+      const rows = o.session;
+      if (rows.inputs >= rows.admitted) throw new Revert('rows above the purchase');
+      const bytes = ethers.getBytes(row);
+      if (bytes.length === 0 || bytes.length > 512) throw new Revert('row invalid');
+      const position = rows.inputs;
+      ctx.emit('InputRow', [id, position, rows.lastInputBlock, rows.inputHead, row]);
+      rows.inputHead = ethers.keccak256(ethers.concat([rows.inputHead, ethers.keccak256(row)]));
+      rows.inputs += 1;
+      rows.lastInputBlock = ctx.block;
+      if (bytes[0] === 0x02) o.sessionStatus = 2;
+      return position;
     }
   }
 });
+
+// A node's start of the session of order `orderId` of `pox` (a model) on
+// chain `chainId` with `taskWallet` and `attestation` in the block of `ctx`,
+// its purchase admitting `admitted` rows in each direction, as the PoX's
+// start leaves it: the output head keccak256(abi.encode("PoxSessions.start",
+// chainId, pox, orderId, taskWallet, keccak256(attestation))), the blocks of
+// both directions the start's, SessionStarted.
+export const startSession = (pox, orderId, { chainId, taskWallet, attestation, admitted }, ctx) => {
+  startOrder(pox, orderId, taskWallet, ctx);
+  const outputHead = ethers.keccak256(ethers.AbiCoder.defaultAbiCoder().encode(
+    ['string', 'uint256', 'address', 'uint256', 'address', 'bytes32'],
+    ['PoxSessions.start', chainId, pox.address, orderId, taskWallet, ethers.keccak256(attestation)]
+  ));
+  pox.state.orders[Number(orderId)].session = {
+    outputs: 0, inputs: 0, lastOutputBlock: ctx.block, lastInputBlock: ctx.block, admitted, outputHead, inputHead: ethers.ZeroHash
+  };
+  ctx.emit(pox.address, 'SessionStarted', [orderId, taskWallet, attestation]);
+};
+
+// A node's output row `row` with `signature` of order `orderId` of `pox` in
+// the block of `ctx`, as the PoX's addOutput leaves it: the row at the next
+// position below the purchase, the output head folded over it, the block
+// and the time of the last output row, OutputRow.
+export const outputRow = (pox, orderId, row, signature, ctx) => {
+  const o = pox.state.orders[Number(orderId)];
+  const rows = o.session;
+  if (rows.outputs >= rows.admitted) throw new Error('rows above the purchase');
+  ctx.emit(pox.address, 'OutputRow', [orderId, rows.outputs, rows.lastOutputBlock, rows.outputHead, row, signature]);
+  rows.outputHead = ethers.keccak256(ethers.concat([rows.outputHead, ethers.keccak256(row)]));
+  rows.outputs += 1;
+  rows.lastOutputBlock = ctx.block;
+  o.lastOutputAt = ctx.timestamp;
+};
 
 // A node's start of order `orderId` of `pox` (a model) with `taskWallet` in
 // the block of `ctx` (a chain action's), as the PoX's start leaves it.

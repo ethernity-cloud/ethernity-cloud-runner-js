@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import { labelBytes } from './helpers/labelBytes.js';
-import { sessionChain, sessionOn } from './helpers/sessionChain.js';
+import { sessionWorld, texts } from './helpers/sessionWorld.js';
 import {
   KEM_MLKEM768_X25519, aesGcmSeal, bytesToHex, concatBytes, decapsulate, encapsulate, hexToBytes, keySchedule, nonceOf, utf8Bytes
 } from '../suite2Crypto.js';
@@ -21,7 +21,7 @@ import { outputTagMessage, proofKey } from '../proofTags.js';
 import { readOutputRow, foldHead } from '../sessionRows.js';
 import { OUTPUT_HEADER_BYTES, OUTPUT_OBJECT_MAX_BYTES, OUTPUT_READER_TESTS, outputSealInfo, readOutputObject } from '../outputSeal.js';
 import { BACK_MAX_BYTES, openResult } from '../resultSeal.js';
-import { PAYLOAD_RETRY_MS, PROGRAM_ENDED_TEXT, SESSION_ERROR_CODE_NAMES, programEnded, sessionCodeName } from '../session.js';
+import { OBJECT_WAIT_SECONDS, PROGRAM_ENDED_TEXT, SESSION_ERROR_CODE_NAMES, programEnded, sessionCodeName } from '../session.js';
 
 const hex = (bytes) => `0x${bytesToHex(bytes)}`;
 const sha256Hex = (bytes) => `0x${createHash('sha256').update(bytes).digest('hex')}`;
@@ -189,32 +189,35 @@ test('an error row\'s code is named by the notices\' table, else by the task cod
   assert.equal(sessionCodeName({ status: 'ok', code: 0, sha256: new Uint8Array(32) }), null);
 });
 
-test('a row whose object is not served yet waits with the rows after it, and is given as not served after PAYLOAD_RETRY_MS', async (t) => {
+test('a row whose object is not served yet waits with the rows after it, and is given as not served OBJECT_WAIT_SECONDS of chain time after it was found so', async (t) => {
   const f = fixtures(t);
   if (!f) return;
   const { os, seed } = f;
   const sr = specOrSkip(t, 'session-rows.json');
   const keyPem = specOrSkip(t, 'capability-record.json').trustedzoneKey.publicKeyPem;
+  assert.equal(OBJECT_WAIT_SECONDS, 600);
   const rows = os.vectors.rows.filter((r) => r.position <= 2);
   const run = async () => {
-    const chain = sessionChain({ orderId: sr.orderId, pox: sr.pox, taskWallet: sr.session.taskWallet, attestation: sr.suite2Session.start.attestation });
-    chain.start();
-    const { session, events } = await sessionOn(chain, { orderId: sr.orderId, pox: sr.pox, keyPem, challenge: sr.suite2Session.challenge, seed });
-    for (const r of rows) chain.output(hexToBytes(r.row.row), r.row.signature);
-    for (const r of rows.slice(1)) chain.objects[r.pointer.cid] = utf8Bytes(r.storedObject);
-    return { chain, session, events };
+    const w = await sessionWorld(t, { sr, keyPem, seed });
+    w.start();
+    for (const r of rows) w.output(hexToBytes(r.row.row), r.row.signature);
+    for (const r of rows.slice(1)) w.serve(r.pointer.cid, utf8Bytes(r.storedObject));
+    w.mine();
+    return w;
   };
 
   const served = await run();
   assert.deepEqual(await served.session.pollOutputs(), [], 'row 0 waits, and rows 1 and 2 behind it');
-  served.chain.objects[rows[0].pointer.cid] = utf8Bytes(rows[0].storedObject);
+  served.serve(rows[0].pointer.cid, utf8Bytes(rows[0].storedObject));
   const later = await served.session.pollOutputs();
-  assert.deepEqual(later.map((m) => [m.seq, m.data]), rows.map((r) => [r.position, r.plaintext]));
+  assert.deepEqual(later.map((m) => [m.position, m.data]), rows.map((r) => [r.position, r.plaintext]));
 
   const never = await run();
   assert.deepEqual(await never.session.pollOutputs(), []);
-  never.session.objectWaits[0] = Date.now() - PAYLOAD_RETRY_MS;
+  never.mine(OBJECT_WAIT_SECONDS - 10);
+  assert.deepEqual(await never.session.pollOutputs(), [], 'the wait is counted on the chain\'s time');
+  never.mine(10);
   const given = await never.session.pollOutputs();
-  assert.deepEqual(given.map((m) => [m.seq, m.data, m.why ?? null]), [[0, null, 'pointer'], [1, rows[1].plaintext, null], [2, rows[2].plaintext, null]]);
-  assert.match(never.events.join('\n'), /output 0: its object was not served/);
+  assert.deepEqual(given.map((m) => [m.position, m.data, m.why ?? null]), [[0, null, 'pointer'], [1, rows[1].plaintext, null], [2, rows[2].plaintext, null]]);
+  assert.match(texts(never), /output 0: its object was not served/);
 });

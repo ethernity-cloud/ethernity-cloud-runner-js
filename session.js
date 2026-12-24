@@ -5,11 +5,12 @@ import { KIND } from './suite2Envelope.js';
 import { sha256, utf8Bytes } from './suite2Crypto.js';
 import { proofKey } from './proofTags.js';
 import { openResultKeyStore } from './resultKeyStore.js';
-import { readOutputObject } from './outputSeal.js';
+import { OUTPUT_OBJECT_MAX_BYTES, readOutputObject } from './outputSeal.js';
 import {
-  INPUT_ROW_BYTES, INPUT_ROW_VERSION, NO_INPUT_ACK, closeRow, inputRow, readOutputRow, startCheck
+  INPUT_ROW_BYTES, INPUT_ROW_VERSION, closeRow, foldHead, inputRow, readOutputRow, startCheck, startHead
 } from './sessionRows.js';
-import { taskStatusName } from './enums.js';
+import { CHAIN_POLL_SECONDS, NotHeld } from './chainReads.js';
+import { ECError, ECLog, taskStatusName } from './enums.js';
 
 /**
  * Interactive session handle -- created by runner.runSession() /
@@ -17,31 +18,96 @@ import { taskStatusName } from './enums.js';
  * (pox-smart-contract-litvm spec/session-rows.json):
  *
  *   const session = await runner.runSession(resources, enclave, code);
- *   const seq = await session.sendInput('hello');   // an input row of version 2
- *   const answer = await session.awaitOutput(seq);  // the output row answering it
- *   const final = await session.close();            // the close row -> summary
+ *   const handle = await session.sendInput('hello');   // an input row of version 2
+ *   const answer = await session.awaitOutput(handle);  // the output row answering it
+ *   const final = await session.close();               // the close row -> summary
  *
- * The session's start (SessionStarted) names the task wallet; its
- * attestation is the trustedzone's DER signature of the start's statement,
- * verified against the trustedzone's certificate, followed by the start's
- * tag under the order's proof key. No row and no result of a session whose
- * start fails is used. Each output row (OutputRow) is used only once it is
- * 119 bytes of version 2 and its tag verifies at its position; no reader
- * tests its signature. Each input the runner writes is a row of version 2
- * (addInput) that names the sealed input's pointer and carries its tag.
+ * The session is read at one block, its rows walked back from the blocks
+ * sessionOf names (read). The session's start (SessionStarted) names the
+ * task wallet; its attestation is the trustedzone's DER signature of the
+ * start's statement, verified against the trustedzone's certificate,
+ * followed by the start's tag under the order's proof key. No row and no
+ * result of a session whose start fails is used. Each output row (OutputRow)
+ * is used only once it is 119 bytes of version 2 and its tag verifies at its
+ * position; no reader tests its signature. Each input the runner writes is a
+ * row of version 2 (addInput) that names the sealed input's pointer and
+ * carries its tag. Every wait counts the chain's time and sleeps on the
+ * runner's clock.
  */
 
-// How long the object of a verified output row is read again while the bytes
-// served under its pointer are not the object the row names, before the
-// output is given as not served: the node pins the object in the background
-// and the gateway may lag the row.
-export const PAYLOAD_RETRY_MS = 600000;
+// The chain time from the read that first finds the bytes served under an
+// output row's pointer not to be its object (output-seal.json reader.tests
+// e) to the read at which the output is given as not served; the rows after
+// it wait with it. The figure is this runner's: the node pins the object in
+// the background, and the gateways may lag the row.
+export const OBJECT_WAIT_SECONDS = 600;
 export const MAX_SESSION_MESSAGES = 256;
 // Mirror of the enclave's input-acceptance margin (M3): sending inside this
 // window would only earn a signed 'late' notice, so refuse client-side.
 export const SEND_CUTOFF_SECONDS = 600;
 
-export class SessionError extends Error {}
+// A session's refusal, or the end of a wait for an answer that cannot come:
+// `reason` rows-used, terminated, closed or program-ended where the wait
+// ended (awaitOutput), null otherwise; `code` the program's task code where
+// it ended before its session opened.
+export class SessionError extends Error {
+  constructor(message, reason = null, code = null) {
+    super(message);
+    this.name = 'SessionError';
+    this.reason = reason;
+    this.code = code;
+  }
+}
+
+// The text of the end of a wait for an answer where the output rows number
+// the rows the purchase admits and none answers the input.
+export const ROWS_USED = 'the rows of this purchase are used: this input gets no answer';
+
+const ZERO_HEAD = ethers.ZeroHash;
+const LOW_ACKS = 2n ** 32n;
+
+// The rows of order `orderId` of `event` (OutputRow or InputRow) at the
+// positions from `held` to `count` - 1, read by walking the chain back from
+// `lastBlock`, the block of the last row the state names: all rows of a block
+// in one query of that block alone (ChainReads.logsAt), then the block the
+// lowest of them names as its previousBlock, until the row at `held` is read;
+// [{ position, row, block, signature }] in position order. NotHeld where the
+// rows are not all read, or where the head they fold `head` (the one after
+// the rows held) to is not `stateHead`: a replica behind answers a block's
+// query with fewer logs, and the walk is made again.
+const walkRows = async ({ reads, pox, orderId, event, held, head, count, lastBlock, stateHead }) => {
+  if (count <= held) return [];
+  const address = await pox.getAddress();
+  const topics = [pox.interface.getEvent(event).topicHash, ethers.toBeHex(orderId, 32)];
+  const rows = new Map();
+  for (let block = lastBlock; ;) {
+    const logs = await reads.logsAt(block, address, topics);
+    const found = [];
+    for (const log of logs) {
+      const parsed = pox.interface.parseLog({ topics: log.topics, data: log.data });
+      const position = Number(parsed.args.position);
+      if (position < held || position >= count) continue;
+      found.push(position);
+      rows.set(position, { position, row: ethers.getBytes(parsed.args.row), block, previousBlock: Number(parsed.args.previousBlock), signature: parsed.args.signature ?? null });
+    }
+    if (found.length === 0) throw new NotHeld(`no ${event} of order ${orderId} at or past position ${held} in block ${block}`);
+    const lowest = Math.min(...found);
+    if (lowest === held) break;
+    const previous = rows.get(lowest).previousBlock;
+    if (previous >= block) throw new NotHeld(`the ${event} of position ${lowest - 1} of order ${orderId} is not in block ${block}`);
+    block = previous;
+  }
+  const ordered = [];
+  let folded = head;
+  for (let position = held; position < count; position += 1) {
+    const row = rows.get(position);
+    if (!row) throw new NotHeld(`the ${event} of position ${position} of order ${orderId} was not read`);
+    folded = foldHead(folded, row.row);
+    ordered.push(row);
+  }
+  if (folded !== stateHead) throw new NotHeld(`the ${event} rows of order ${orderId} do not fold to the head of its state`);
+  return ordered;
+};
 
 // The session status of a result (field 11), result-v5.json's
 // constants.sessionStatusCodes: 0f (15) is an order without a session or a
@@ -111,41 +177,66 @@ export class EthernityCloudSession {
     this.runner = runner;
     this.record = { ...record, secureLock: { ...record.secureLock }, trustedZone: { ...record.trustedZone } };
     this.orderId = Number(record.orderId);
-    this.outputs = [];
     this.closed = false;
-    // The verified start: { taskWallet }, null until SessionStarted has been
-    // read and verified; startRefusal names the test a start failed.
+    // The verified start: { taskWallet, attestation, startHead }, null until
+    // SessionStarted has been read and verified; startRefusal names the test
+    // a start failed.
     this.start = null;
     this.startRefusal = null;
-    this.startBlock = null;
-    // The position of the next output row to read, and the block to read
-    // OutputRow logs from.
-    this.nextPosition = 0;
-    this.outputFrom = null;
-    // Position -> when its object was first found not served; the row is
-    // read again until PAYLOAD_RETRY_MS after that.
-    this.objectWaits = {};
+    // The session's state at the block of the last read that stood
+    // (sessionOf, orderTerminatedAt and the block's number and time), null
+    // before one; a read whose status or counts fall below it is a replica
+    // behind and is passed over.
+    this.state = null;
+    // The rows held of each direction, in position order, { position, row,
+    // block }, and the head they fold to; of an output row also its reading
+    // (sessionRows.readOutputRow).
+    this.outputRows = [];
+    this.outputHead = null;
+    this.inputRows = [];
+    this.inputHead = ZERO_HEAD;
+    // The outputs given, in their rows' order; the rows whose output is given
+    // or that give none (a row that fails its test, a row of status save);
+    // the row whose object is waited for, { position, since }, since the
+    // chain time of the read that first found it not served; the outputs
+    // pollOutputs gave.
+    this.outputs = [];
+    this.given = 0;
+    this.objectWait = null;
+    this.polled = 0;
+    // The read in flight (read): one at a time.
+    this.reading = null;
     // The owner's signature that lodges this session's inputs with the intake
     // before their rows (_lodgeInput): undefined until asked for, null when
     // the wallet refused to sign.
     this.ownerSignature = undefined;
   }
 
+  // The handle of the session of `record`'s order: the order's request, its
+  // end (orderPlacedAt and the request's seconds) and its start deadline
+  // (orderApprovedAt, its start time-out and a second), read at one block,
+  // the head read first, and made again while a read fails (runner.polled);
+  // the keys of its request (runner.keysOf).
   static async create(runner, record) {
     const session = new EthernityCloudSession(runner, record);
     const contract = session.record.poxContract.getContract();
-    // The order and its request's hours, read at one block, the head read
-    // first, and made again while a read fails (runner.polled).
     const reads = runner.chainReads();
-    const [order, doreq] = await runner.polled(async () => {
+    const [order, stamp, placedAt, approvedAt, declared] = await runner.polled(async () => {
       const block = (await reads.head()).number;
       const placed = await reads.call(block, contract, '_getOrder', session.orderId);
-      return [placed, await reads.call(block, contract, '_getDORequest', placed[2])];
+      return [
+        placed,
+        await reads.call(block, contract, 'getDORequestStamp', placed[2]),
+        Number(await reads.call(block, contract, 'orderPlacedAt', session.orderId)),
+        Number(await reads.call(block, contract, 'orderApprovedAt', session.orderId)),
+        await reads.call(block, contract, 'orderDeclared', session.orderId)
+      ];
     });
     session.doReq = Number(order[2]);
-    session.durationHours = Number(doreq[5]);
-    session.startedAt = Date.now();
-    session.deadline = session.startedAt + session.durationHours * 3600 * 1000;
+    session.durationHours = Number(stamp[4]) / 3600;
+    session.end = placedAt + Number(stamp[4]);
+    session.startDeadline = approvedAt + Number(declared[2]) + 1;
+    session.deadline = Date.now() + Number(stamp[4]) * 1000;
     session.sessions = contract;
     const secrets = await runner.keysOf(session.record);
     if (!secrets) {
@@ -167,11 +258,180 @@ export class EthernityCloudSession {
     return this.record.poxContract.getProvider();
   }
 
-  /** The session's verified start, { taskWallet }, or null: not started yet,
-      or a start that failed its test (startRefusal names it), of which no row
-      and no result is used. */
+  /* --------------------------------------------------------------- reading */
+
+  /** Reads the session at one block, one read at a time: a caller while a
+      read is in flight is given what that read found. */
+  read() {
+    if (!this.reading) this.reading = this._read().finally(() => { this.reading = null; });
+    return this.reading;
+  }
+
+  // The read: the head, then sessionOf and orderTerminatedAt at its block;
+  // the start once the state names one (in its startBlock, verified); the
+  // rows of each direction the state names past those held (walkRows); then
+  // the outputs of the rows held (give). A read that fails, or that a
+  // replica answers for a block it does not hold, keeps what is held, and
+  // the next read is made again.
+  async _read() {
+    const reads = this.runner.chainReads();
+    const pox = this.record.poxContract.getContract();
+    let head;
+    let state;
+    try {
+      head = await reads.head();
+      const s = await reads.call(head.number, pox, 'sessionOf', this.orderId);
+      state = {
+        taskWallet: s[0], startedAt: Number(s[1]), startBlock: Number(s[2]), status: Number(s[3]), outputs: Number(s[4]), inputs: Number(s[5]),
+        lastOutputBlock: Number(s[6]), lastInputBlock: Number(s[7]), lastOutputAt: Number(s[8]), admitted: Number(s[9]),
+        outputHead: s[10], inputHead: s[11], block: head.number, timestamp: head.timestamp,
+        terminatedAt: Number(await reads.call(head.number, pox, 'orderTerminatedAt', this.orderId))
+      };
+    } catch (error) {
+      if (error.code === ECError.CLOSED) throw error;
+      this.runner.dispatchECEvent(`Session ${this.orderId}: a read failed (${error.message}); it is made again`, ECLog.DEBUG);
+      return;
+    }
+    const held = this.state;
+    if (held && (state.status < held.status || state.outputs < held.outputs || state.inputs < held.inputs || state.block < held.block)) return;
+    this.state = state;
+    if (state.status === 0) return;
+    try {
+      if (!this.start && !this.startRefusal) await this._takeStart(reads, pox, state);
+      if (!this.start) return;
+      const outputs = await walkRows({
+        reads, pox, orderId: this.orderId, event: 'OutputRow', held: this.outputRows.length, head: this.outputHead,
+        count: state.outputs, lastBlock: state.lastOutputBlock, stateHead: state.outputHead
+      });
+      const order = this._order(this.start.taskWallet);
+      for (const row of outputs) {
+        row.read = await readOutputRow({ row: row.row, position: row.position, key: this.proofKey, order });
+        this.outputRows.push(row);
+        this.outputHead = foldHead(this.outputHead, row.row);
+      }
+      const inputs = await walkRows({
+        reads, pox, orderId: this.orderId, event: 'InputRow', held: this.inputRows.length, head: this.inputHead,
+        count: state.inputs, lastBlock: state.lastInputBlock, stateHead: state.inputHead
+      });
+      for (const row of inputs) {
+        this.inputRows.push(row);
+        this.inputHead = foldHead(this.inputHead, row.row);
+      }
+    } catch (error) {
+      if (error.code === ECError.CLOSED) throw error;
+      this.runner.dispatchECEvent(`Session ${this.orderId}: its rows were not read at block ${state.block} (${error.message}); they are read again`, ECLog.DEBUG);
+    }
+    await this._give(state);
+  }
+
+  // The start of the session `state` names: its one SessionStarted log in
+  // the state's startBlock, of the state's task wallet, verified by its DER
+  // signature under the trustedzone's certificate, its length and its tag
+  // (sessionRows.startCheck); a start that fails a test is refused, and no
+  // row and no result of the session is used. NotHeld where the block holds
+  // no such log, or more than one.
+  async _takeStart(reads, pox, state) {
+    const topics = [pox.interface.getEvent('SessionStarted').topicHash, ethers.toBeHex(this.orderId, 32)];
+    const logs = await reads.logsAt(state.startBlock, await pox.getAddress(), topics);
+    if (logs.length !== 1) throw new NotHeld(`${logs.length} SessionStarted logs of order ${this.orderId} in block ${state.startBlock}`);
+    const { taskWallet, attestation } = pox.interface.parseLog({ topics: logs[0].topics, data: logs[0].data }).args;
+    if (taskWallet.toLowerCase() !== String(state.taskWallet).toLowerCase()) throw new NotHeld(`the SessionStarted log of order ${this.orderId} names another task wallet`);
+    const bytes = ethers.getBytes(attestation);
+    const order = this._order(taskWallet);
+    const why = await startCheck({ attestation: bytes, keyPem: this.record.trustedZone.certificate, key: this.proofKey, order });
+    if (why) {
+      this.startRefusal = why;
+      this.runner.dispatchECEvent(`Session ${this.orderId}: the start fails its ${why} test; no row and no result of this session is used`, ECLog.ERROR);
+      return;
+    }
+    this.start = { taskWallet, attestation: bytes, startHead: startHead({ ...order, attestation: bytes }) };
+    this.outputHead = this.start.startHead;
+    this.runner.dispatchECEvent(`Session: task wallet attested by the trustedzone: ${taskWallet}`);
+  }
+
+  // The outputs of the output rows held past those given, in their order,
+  // at the chain time of `state`: a row that fails its test is not used and
+  // a row of status save gives no output; a used row's stored object is read
+  // by spec/output-seal.json's reader (readOutputObject) through the storage
+  // of the request (fetchObject). While the bytes served under a row's
+  // pointer are not its object, that row and the rows after it wait, until
+  // OBJECT_WAIT_SECONDS of chain time after the read that first found it so,
+  // after which its output is given as not served (why pointer).
+  async _give(state) {
+    while (this.given < this.outputRows.length) {
+      const { position, read } = this.outputRows[this.given];
+      if (read.why) {
+        this.runner.dispatchECEvent(`Session output ${position}: the row fails its ${read.why} test -- not used`, ECLog.WARNING);
+        this.given += 1;
+        continue;
+      }
+      if (read.status === 'save') {
+        this.given += 1;
+        continue;
+      }
+      const none = read.digest.every((b) => b === 0);
+      const cid = none ? null : ipfsClient.pointerCid(read.kind, read.digest);
+      const object = cid === null ? null : await this._fetchObject(cid);
+      const opened = await readOutputObject({ row: read, object, orderId: this.orderId, position, chainId: this.record.chainId, pox: this.record.pox, seed: this.resultSeed });
+      if (opened.why === 'pointer') {
+        if (!this.objectWait || this.objectWait.position !== position) this.objectWait = { position, since: state.timestamp };
+        if (state.timestamp < this.objectWait.since + OBJECT_WAIT_SECONDS) return;
+      }
+      this.objectWait = null;
+      const output = {
+        position,
+        ack: read.ack < LOW_ACKS ? Number(read.ack) : -1,
+        rowAck: read.ack.toString(),
+        status: read.status,
+        code: read.code,
+        name: sessionCodeName(read),
+        cid,
+        data: opened.plaintext ? new TextDecoder().decode(opened.plaintext) : null,
+        block: Number(read.block)
+      };
+      if (opened.why) {
+        output.why = opened.why;
+        this.runner.dispatchECEvent(`Session output ${position}: its object ${opened.why === 'pointer' ? 'was not served' : `does not open (${opened.why})`}`, ECLog.WARNING);
+      }
+      this.outputs.push(output);
+      this.given += 1;
+    }
+  }
+
+  // The output that answers the input row at `position`, null where none is
+  // given yet.
+  _answer(position) {
+    return this.outputs.find((output) => output.ack === position) || null;
+  }
+
+  // Why no output can answer the input row at `position`, read at the block
+  // of the last read, as a SessionError: a row of the notice of a program
+  // that ended before its session opened (program-ended, its code); the rows
+  // of the session all held and none of them that answers it, where they
+  // number the rows the purchase admits (rows-used), and where the session
+  // is closed, by a termination (terminated) or otherwise (closed). Null
+  // where an answer can come, or one held waits for its object.
+  _noAnswer(position) {
+    const { state } = this;
+    if (!state || !this.start) return null;
+    const ended = this.outputRows.find((row) => !row.read.why && programEnded(row.read));
+    if (ended) {
+      const { code } = ended.read;
+      return new SessionError(`The program of order ${this.orderId} ended before its session opened, under ${taskStatusName(code)} (${code}): this input gets no answer.`, 'program-ended', code);
+    }
+    if (this.outputRows.length < state.outputs) return null;
+    if (this.outputRows.some((row) => !row.read.why && row.read.status !== 'save' && row.read.ack === BigInt(position))) return null;
+    if (state.outputs >= state.admitted) return new SessionError(`Session ${this.orderId}: ${ROWS_USED}.`, 'rows-used');
+    if (state.status !== 3) return null;
+    if (state.terminatedAt) return new SessionError(`Order ${this.orderId} is terminated: this input gets no answer.`, 'terminated');
+    return new SessionError(`The session of order ${this.orderId} is closed: this input gets no answer.`, 'closed');
+  }
+
+  /** The session's verified start as sendInput reads it, { taskWallet }, or
+      null: not started yet, or a start that failed its test (startRefusal
+      names it), of which no row and no result is used. */
   async _readStart() {
-    if (this.start || this.startRefusal) return this.start;
+    if (this.sendStart || this.startRefusal) return this.sendStart || null;
     const state = await this.sessions.sessionOf(this.orderId);
     if (state.taskWallet === ethers.ZeroAddress) return null;
     this.startBlock = Number(state.startBlock);
@@ -189,10 +449,8 @@ export class EthernityCloudSession {
       this.runner.dispatchECEvent(`Session ${this.orderId}: the start fails its ${why} test; no row and no result of this session is used`, 1);
       return null;
     }
-    this.start = { taskWallet };
-    this.outputFrom = this.startBlock;
-    this.runner.dispatchECEvent(`Session: task wallet attested by the trustedzone: ${taskWallet}`);
-    return this.start;
+    this.sendStart = { taskWallet };
+    return this.sendStart;
   }
 
   /** The seq of the next input: the input rows of version 2 this order's
@@ -330,120 +588,95 @@ export class EthernityCloudSession {
 
   /** The bytes served under `cid` in one round over the endpoints
       (ipfs.Storage.getFileContent: the caller's own API, the network's
-      gateway, the public one), held to the CID, or null when none served
-      them. */
+      gateway, the public one), held to the CID and to the bound of an output's
+      object, or null when none served them. */
   async _fetchObject(cid) {
     const storage = this.record.storage || new ipfsClient.Storage();
-    return storage.getFileContent(cid, ipfsClient.ETHERNITY_GATEWAY);
+    return storage.getFileContent(cid, ipfsClient.ETHERNITY_GATEWAY, OUTPUT_OBJECT_MAX_BYTES);
   }
 
-  /** Read new output rows: once the start is verified, each OutputRow from
-      the next position on is read by its length, its version and its tag at
-      its position; a row that fails is not used. A used row's stored object is
-      read by spec/output-seal.json's reader and opened with the request's
-      result key: the row is delivered as { seq, ack, status, code, name, cid,
-      data }, ack -1 for a row that answers no input, name the name of an
-      error row's code (sessionCodeName), cid its object's CID (null for
-      none), data the object's UTF-8 text (null for a row with no object); an
-      object that does not open gives data null and why, the test it failed. While
-      the bytes served under a row's pointer are not its object, that row and
-      the rows after it wait for the next poll, up to PAYLOAD_RETRY_MS, after
-      which the row is delivered with why 'pointer' (not served). Returns only
-      the NEW messages (also appended to this.outputs). */
+  /** The outputs given since the last call (read): every output once, in
+      its row's order, also to a caller while another call is in flight. An
+      output is { position, ack, rowAck, status, code, name, cid, data,
+      block, why }: position its row's; ack the position of the input row it
+      answers, -1 where it answers no input of this session (rowAck the row's
+      ack, its 8 bytes as a decimal string: 2^64 - 1 a row that answers no
+      input, 2^63 + p the answer of a predecessor's replay p); status ok,
+      late or error; code the row's; name the name of an error row's code
+      (sessionCodeName); cid the CID of its object, null for none; data the
+      object's text, opened with the request's result key, null without one;
+      block the newest block the trustedzone had taken when it made the row;
+      why, the reader's test the object fails, where it does not open
+      (pointer: not served within OBJECT_WAIT_SECONDS). */
   async pollOutputs() {
-    let start;
-    let logs;
-    let head;
-    try {
-      start = await this._readStart();
-      if (!start) return [];
-      head = await this._provider().getBlockNumber();
-      logs = await queryFilterChunked(this.sessions, this.sessions.filters.OutputRow(this.orderId), this.outputFrom, head);
-    } catch (e) { return []; }
-    const order = this._order(start.taskWallet);
-    const fresh = [];
-    for (const log of logs) {
-      const position = Number(log.args.position);
-      if (position < this.nextPosition) continue;
-      this.nextPosition = position + 1;
-      const row = ethers.getBytes(log.args.row);
-      const read = await readOutputRow({ row, position, key: this.proofKey, order });
-      if (read.why) {
-        this.runner.dispatchECEvent(`Session output ${position}: the row fails its ${read.why} test -- not used`, 2);
-        continue;
-      }
-      const cid = read.digest.some((b) => b !== 0) ? ipfsClient.pointerCid(read.kind, read.digest) : null;
-      const object = cid === null ? null : await this._fetchObject(cid);
-      const opened = await readOutputObject({ row: read, object, orderId: this.orderId, position, chainId: order.chainId, pox: order.pox, seed: this.resultSeed });
-      if (opened.why === 'pointer') {
-        if (!(position in this.objectWaits)) this.objectWaits[position] = Date.now();
-        if (Date.now() - this.objectWaits[position] < PAYLOAD_RETRY_MS) {
-          this.nextPosition = position;
-          this.outputFrom = log.blockNumber;
-          return fresh;
-        }
-      }
-      delete this.objectWaits[position];
-      const msg = {
-        seq: position,
-        ack: read.ack === NO_INPUT_ACK ? -1 : Number(read.ack),
-        status: read.status,
-        code: read.code,
-        name: sessionCodeName(read),
-        cid,
-        data: opened.plaintext ? new TextDecoder().decode(opened.plaintext) : null
-      };
-      if (opened.why) {
-        msg.why = opened.why;
-        this.runner.dispatchECEvent(`Session output ${position}: its object ${opened.why === 'pointer' ? 'was not served' : `does not open (${opened.why})`}`, 2);
-      }
-      this.outputs.push(msg);
-      fresh.push(msg);
-    }
-    this.outputFrom = head + 1;
+    await this.read();
+    const fresh = this.outputs.slice(this.polled);
+    this.polled = this.outputs.length;
     return fresh;
   }
 
-  /** The verified output answering input `seq` (the row whose ack is `seq`;
-      an 'ok' reply, or an 'error' or 'late' notice), polled for until it
-      arrives or `timeoutMs` passes: null then. Outputs answering other
-      inputs that arrive meanwhile stay in this.outputs. This is the wait for
-      a request-reply exchange; waitOutputs returns any new output, so there
-      a late answer to an earlier input would be taken for the current one's. */
-  async awaitOutput(seq, timeoutMs = 300000, pollMs = 5000) {
-    const answer = () => this.outputs.find((m) => m.ack === seq) || null;
-    const deadline = Date.now() + timeoutMs;
-    while (answer() === null && Date.now() < deadline) {
-      await this.pollOutputs();
-      if (answer() === null) await delay(pollMs);
+  /** The output that answers input `handle` ({ orderId, position }, the
+      order and the position of its input row: sendInput's): the output whose
+      ack is that position, at any position of the session, found among the
+      outputs given or by a read made every CHAIN_POLL_SECONDS of the
+      runner's clock, for `timeoutSeconds` of chain time from the first read:
+      null then. An answer that cannot come ends the wait with a SessionError
+      whose reason is rows-used, terminated, closed or program-ended
+      (_noAnswer), read at one block. */
+  async awaitOutput(handle, timeoutSeconds = 300) {
+    if (!handle || typeof handle !== 'object' || Number(handle.orderId) !== this.orderId || !Number.isSafeInteger(handle.position) || handle.position < 0) {
+      throw new TypeError(`awaitOutput takes the handle of an input of order ${this.orderId}, { orderId, position }, not ${JSON.stringify(handle)}`);
     }
-    return answer();
+    let until = null;
+    for (let reads = 0; ; reads += 1) {
+      const answer = this._answer(handle.position);
+      if (answer && answer.name === 'program-ended') {
+        throw new SessionError(`The program of order ${this.orderId} ended before its session opened, under ${taskStatusName(answer.code)} (${answer.code}): this input gets no answer.`, 'program-ended', answer.code);
+      }
+      if (answer) return answer;
+      const ended = this._noAnswer(handle.position);
+      if (ended) throw ended;
+      if (reads > 0 && this.state) {
+        if (until === null) until = this.state.timestamp + timeoutSeconds;
+        else if (this.state.timestamp >= until) return null;
+      }
+      if (reads > 0) await this.runner.clock.sleep(CHAIN_POLL_SECONDS);
+      await this.read();
+    }
   }
 
-  /** Block until `count` new verified outputs arrive (or timeout). */
-  async waitOutputs(count = 1, timeoutMs = 300000, pollMs = 5000) {
+  /** The outputs given until `count` of them are, or for `timeoutSeconds`
+      of chain time (pollOutputs). */
+  async waitOutputs(count = 1, timeoutSeconds = 300) {
     const collected = [];
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline && collected.length < count) {
+    let until = null;
+    for (;;) {
       collected.push(...await this.pollOutputs());
-      if (collected.length >= count) break;
-      await delay(pollMs);
+      if (collected.length >= count) return collected;
+      if (this.state) {
+        if (until === null) until = this.state.timestamp + timeoutSeconds;
+        else if (this.state.timestamp >= until) return collected;
+      }
+      await this.runner.clock.sleep(CHAIN_POLL_SECONDS);
     }
-    return collected;
   }
 
-  /** Poll in the background, invoking callback per verified message, until
-      the session leaves PROCESSING. Returns a stop() function. */
-  onOutput(callback, pollMs = 5000) {
+  /** Gives `callback` each output as pollOutputs gives it, every
+      CHAIN_POLL_SECONDS of the runner's clock, until the session is closed
+      and every output of its rows is given, or until the stop() it returns
+      is called. */
+  onOutput(callback) {
     let stopped = false;
     (async () => {
-      while (!stopped && await this.isRunning()) {
-        for (const msg of await this.pollOutputs()) {
-          try { callback(msg); } catch (e) {
-            this.runner.dispatchECEvent(`Session output callback failed: ${e.message}`, 2);
+      while (!stopped) {
+        for (const output of await this.pollOutputs()) {
+          try { callback(output); } catch (e) {
+            this.runner.dispatchECEvent(`Session output callback failed: ${e.message}`, ECLog.WARNING);
           }
         }
-        await delay(pollMs);
+        const { state } = this;
+        if (state && state.status === 3 && this.given === state.outputs) return;
+        await this.runner.clock.sleep(CHAIN_POLL_SECONDS);
       }
     })();
     return () => { stopped = true; };

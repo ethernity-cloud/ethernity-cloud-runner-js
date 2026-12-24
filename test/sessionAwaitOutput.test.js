@@ -1,66 +1,78 @@
-// EthernityCloudSession.awaitOutput: the output answering one input, by the
-// row's ack, however many outputs for other inputs arrive around it; a row
-// that answers no input (ack 0xffffffffffffffff) is delivered with ack -1.
-// The rows are output rows of version 2 tagged under the proof key of
-// spec/session-rows.json suite2Session and signed by its task wallet; the
-// chain is a stand-in (test/helpers/sessionChain.js).
+// EthernityCloudSession.awaitOutput: the output answering one input's handle,
+// by the row's ack, however many outputs for other inputs arrive around it; a
+// row that answers no input (ack 0xffffffffffffffff) is given with ack -1
+// and answers no handle; a time-out of the caller's, counted on the chain's
+// time, answers null. The rows are output rows of version 2 tagged under the
+// proof key of spec/session-rows.json suite2Session; the chain is the
+// stand-in (test/helpers/sessionWorld.js).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
-import { sessionChain, sessionOn } from './helpers/sessionChain.js';
+import { sessionWorld } from './helpers/sessionWorld.js';
 import { beBytes, concatBytes } from '../suite2Crypto.js';
 import { outputTagMessage, proofKey, tag } from '../proofTags.js';
 import { NO_INPUT_ACK } from '../sessionRows.js';
 
-// A session of suite2Session's start whose chain gains, through `answer`,
-// an ok row answering input `ack` at the next position.
+// A session of suite2Session's start whose chain gains, through `answer`, an
+// ok row with no object answering input `ack` at the next position.
 const sessionWith = async (t) => {
   const sr = specOrSkip(t, 'session-rows.json');
   if (!sr) return null;
   const keyPem = specOrSkip(t, 'capability-record.json').trustedzoneKey.publicKeyPem;
-  const chain = sessionChain({ orderId: sr.orderId, pox: sr.pox, taskWallet: sr.session.taskWallet, attestation: sr.suite2Session.start.attestation });
-  chain.start();
-  const { session } = await sessionOn(chain, { orderId: sr.orderId, pox: sr.pox, keyPem, challenge: sr.suite2Session.challenge });
+  const w = await sessionWorld(t, { sr, keyPem });
+  w.start();
+  w.mine();
   const key = await proofKey(sr.suite2Session.challenge);
   const order = { chainId: sr.chainId, pox: sr.pox, orderId: sr.orderId, taskWallet: sr.session.taskWallet };
+  let position = 0;
   const answer = async (ack) => {
-    const position = chain.state.outputPosition;
     const fields = concatBytes(Uint8Array.of(0x02), beBytes(ack, 8), Uint8Array.of(0), beBytes(0, 4), Uint8Array.of(2), new Uint8Array(64), beBytes(1200 + position, 8));
-    const row = concatBytes(fields, await tag(key, outputTagMessage(order, position, fields)));
-    chain.output(row, ethers.ZeroHash);
+    w.output(concatBytes(fields, await tag(key, outputTagMessage(order, position, fields))));
+    position += 1;
   };
-  return { session, answer };
+  return { w, session: w.session, answer, handle: (p) => ({ orderId: sr.orderId, position: p }) };
 };
 
 test('the answer to the input is returned, not an earlier input\'s late answer', async (t) => {
   const s = await sessionWith(t);
   if (!s) return;
-  const { session, answer } = s;
+  const { session, answer, handle } = s;
   await answer(7);
   await answer(8);
   await answer(9);
-  const got = await session.awaitOutput(9, 1000, 10);
+  const got = await session.awaitOutput(handle(9), 60);
   assert.equal(got.ack, 9);
+  assert.equal(got.position, 2);
   assert.deepEqual(session.outputs.map((m) => m.ack), [7, 8, 9]);
 });
 
-test('an answer that arrived during an earlier wait is found without polling', async (t) => {
+test('an answer that arrived during an earlier wait is found without reading', async (t) => {
   const s = await sessionWith(t);
   if (!s) return;
-  const { session, answer } = s;
+  const { session, answer, handle } = s;
   await answer(1);
   await answer(2);
-  await session.awaitOutput(1, 1000, 10);
-  session.pollOutputs = async () => { throw new Error('polled'); };
-  assert.equal((await session.awaitOutput(2, 1000, 10)).ack, 2);
+  await session.awaitOutput(handle(1), 60);
+  session.read = async () => { throw new Error('read'); };
+  assert.equal((await session.awaitOutput(handle(2), 60)).ack, 2);
 });
 
-test('no answer within the timeout is null; a row answering no input has ack -1', async (t) => {
+test('no answer within the time-out of chain time is null; a row answering no input has ack -1', async (t) => {
   const s = await sessionWith(t);
   if (!s) return;
-  const { session, answer } = s;
+  const { w, session, answer, handle } = s;
   await answer(NO_INPUT_ACK);
-  assert.equal(await session.awaitOutput(0, 50, 10), null);
-  assert.deepEqual(session.outputs.map((m) => m.ack), [-1]);
+  const from = w.clock.now();
+  assert.equal(await session.awaitOutput(handle(0), 50), null);
+  assert.ok(w.clock.now() - from >= 50, 'the time-out is the chain\'s');
+  assert.deepEqual(session.outputs.map((m) => [m.ack, m.rowAck]), [[-1, NO_INPUT_ACK.toString()]]);
+});
+
+test('a handle is the order and the position of an input row', async (t) => {
+  const s = await sessionWith(t);
+  if (!s) return;
+  const { session } = s;
+  for (const bad of [0, null, { orderId: 8, position: 0 }, { orderId: 7, position: -1 }, { orderId: 7, position: 1.5 }]) {
+    await assert.rejects(session.awaitOutput(bad, 10), TypeError, JSON.stringify(bad));
+  }
 });

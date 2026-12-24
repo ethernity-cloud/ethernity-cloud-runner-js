@@ -25,6 +25,10 @@ import { providerMessage } from './utils.js';
 export const NOT_HELD_TEXTS = ['header not found', 'unknown block', 'block cannot be found', 'block not found'];
 export const AT_BLOCK_ATTEMPTS = 5;
 export const AT_BLOCK_RETRY_SECONDS = 2;
+// How often a wait reads the chain again: the wait for a node's order and its
+// approval, for an order's end and its result, for a session's rows, and a
+// read of a wait that failed.
+export const CHAIN_POLL_SECONDS = 5;
 // A field of metadata1 counted from 0 at v3: field 4 is the challenge's CID.
 const CHALLENGE_FIELD = 4;
 
