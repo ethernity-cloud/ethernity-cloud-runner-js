@@ -212,8 +212,7 @@ export class Sender {
   // The fee fields `fee` under the send's feeCap: a gasPrice above it
   // SendRefused; a maxFeePerGas lowered to it, the priority fee at most it,
   // waited for every POLL_SECONDS while the newest base fee is above the
-  // cap (a head that names none is not above it; a read that fails decides
-  // nothing).
+  // cap, and while no base fee is read.
   async capped(send, fee) {
     const cap = send.feeCap;
     if (cap === null || cap === undefined) return fee;
@@ -223,13 +222,13 @@ export class Sender {
     }
     for (;;) {
       this.ensureRunning();
-      let head = null;
+      let baseFee = null;
       try {
-        head = await this.reads.head();
+        baseFee = (await this.reads.head()).baseFee;
       } catch (error) {
-        head = null;
+        baseFee = null;
       }
-      if (head !== null && (head.baseFee === null || head.baseFee <= cap)) {
+      if (baseFee !== null && baseFee <= cap) {
         return { ...fee, maxFeePerGas: fee.maxFeePerGas < cap ? fee.maxFeePerGas : cap, maxPriorityFeePerGas: fee.maxPriorityFeePerGas < cap ? fee.maxPriorityFeePerGas : cap };
       }
       await this.clock.sleep(POLL_SECONDS);
