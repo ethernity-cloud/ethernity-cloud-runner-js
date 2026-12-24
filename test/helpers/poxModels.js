@@ -44,13 +44,55 @@ export const transferFrom = (token, owner, spender, to, amount) => {
   return true;
 };
 
+// An order's deadline as the PoX's _due and _resultDue count it: with no
+// start, the second after its approval plus its start time-out; with one,
+// its placement plus its request's hours plus the pricing's epochSeconds, or
+// its termination plus epochSeconds where that is earlier.
+const dueOf = (s, o, ctx) => {
+  const epoch = Number(ctx.model(s.named.pricing).state.params[10]);
+  if (o.status === 1 && !o.startedAt) return o.approvedAt + o.startTimeout + 1;
+  const ends = o.placedAt + s.requests[o.request].hours * 3600 + epoch;
+  return o.terminatedAt && o.terminatedAt + epoch < ends ? o.terminatedAt + epoch : ends;
+};
+
+// Whether the approvals contract the PoX names holds a sealed verdict of
+// order `id`.
+const heldOf = (s, id, ctx) => {
+  const approvals = s.named.approvals && ctx.model(s.named.approvals);
+  return Boolean(approvals && approvals.state.held && approvals.state.held[Number(id)]);
+};
+
+// The tests of a notice and an expiry of order `id` (the PoX's
+// _requireOverdue, _requireNotHeld, _lateEnd): { due, late }, or a Revert.
+const overdueOf = (s, id, ctx) => {
+  const o = s.orders[Number(id)];
+  if (!o || (o.status !== 0 && o.status !== 1)) throw new Revert('order not live');
+  const due = dueOf(s, o, ctx);
+  if (ctx.timestamp < due) throw new Revert('order not yet expired');
+  const judging = s.endTerms[2];
+  if (o.status === 1 && o.lastOutputAt && ctx.timestamp < due + judging) throw new Revert('order to be judged');
+  if (heldOf(s, id, ctx)) throw new Revert('verdict held');
+  return { o, due, late: judging !== 0 && ctx.timestamp >= due + judging };
+};
+
+// The gas test of a send of order `o` (the PoX's _requireSendable): a gas
+// price above the order's gasPriceCapWei, a cap of 0 bounding nothing.
+const requireSendable = (s, o, ctx) => {
+  const cap = BigInt(o.gasCap ?? s.gasCap ?? 0);
+  if (cap !== 0n && ctx.gasPrice !== null && BigInt(ctx.gasPrice) > cap) throw new Revert("gas above the order's factor");
+};
+
 // The PoX at `address` paid in `token`: the escrow of an add is `escrow`
 // (a function of the add's arguments, the state and the context), taken from
-// the owner's ledger balance first and the rest pulled from the token.
+// the owner's ledger balance first and the rest pulled from the token. Its
+// end terms are [bondPerOffer, noticeSeconds, judgingSeconds, unbondSeconds,
+// graceSeconds]; its pricing (`named.pricing`) holds params and baseFee.
 export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = '2.0', suites = 2, named = {} }) => ({
   iface: new ethers.Interface(POX_ABI),
   address,
-  state: { requests: [], orders: [], ledger: {}, version, suites, token: low(token), named },
+  state: {
+    requests: [], orders: [], ledger: {}, version, suites, token: low(token), named, endTerms: [0n, 600, 0, 0, 0], gasCap: 0n, verdicts: {}
+  },
   views: {
     VERSION: (s) => s.version,
     erc20Address: (s) => s.token,
@@ -109,7 +151,13 @@ export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = 
       const o = s.orders[Number(id)] || {};
       return [o.taskWallet || ZERO, o.startedAt || 0, o.startBlock || 0, o.sessionStatus || 0, 0, 0, 0, 0, o.lastOutputAt || 0, 0,
         ethers.ZeroHash, ethers.ZeroHash, o.node || ZERO, o.owner || ZERO];
-    }
+    },
+    endTerms: (s) => s.endTerms,
+    orderTerms: (s, [id]) => {
+      const o = s.orders[Number(id)] || {};
+      return [0n, 0, 0n, BigInt(o.gasCap ?? s.gasCap ?? 0), 0n, 0n];
+    },
+    verdictOf: (s, [id]) => s.verdicts[Number(id)] || [0, 0]
   },
   sends: {
     addDORequestV2: (s, args, ctx) => {
@@ -158,6 +206,58 @@ export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = 
       r.status = 2;
       s.ledger[r.owner] = (s.ledger[r.owner] || 0n) + r.escrow;
       r.escrow = 0n;
+    },
+    terminateOrder: (s, [id], ctx) => {
+      const o = s.orders[Number(id)];
+      if (!o) throw new Revert('The order id does not exist');
+      if (low(o.owner) !== ctx.from) throw new Revert('allowed only for downer');
+      if (o.status !== 1) throw new Revert('order must be processing');
+      if (o.terminatedAt) throw new Revert('already terminated');
+      o.terminatedAt = ctx.timestamp;
+      o.sessionStatus = 3;
+    },
+    notice: (s, [id], ctx) => {
+      const { o, late } = overdueOf(s, id, ctx);
+      if (!ctx.model(s.named.pricing).state.baseFee) throw new Revert('no notice on this chain');
+      if (late) throw new Revert('late end');
+      if (o.noticedAt) throw new Revert('order noticed');
+      requireSendable(s, o, ctx);
+      o.noticedAt = ctx.timestamp;
+      ctx.emit('OrderNoticed', [id, ethers.getAddress(ctx.from)]);
+    },
+    expire: (s, [id], ctx) => {
+      const { o, due, late } = overdueOf(s, id, ctx);
+      if (ctx.model(s.named.pricing).state.baseFee && !late) {
+        requireSendable(s, o, ctx);
+        if (!o.noticedAt || o.noticedAt < due || ctx.timestamp < o.noticedAt + s.endTerms[1]) throw new Revert('notice required');
+      }
+      const r = s.requests[o.request];
+      Object.assign(o, { status: 3, outcome: 3, sessionStatus: 3 });
+      const refund = r.escrow;
+      s.ledger[low(o.owner)] = (s.ledger[low(o.owner)] || 0n) + refund;
+      r.escrow = 0n;
+      ctx.emit('OrderExpired', [id, refund]);
+    },
+    reclaim: (s, [id], ctx) => {
+      const o = s.orders[Number(id)];
+      if (!o || o.status !== 2 || o.outcome !== 0) throw new Revert('order not closed');
+      const judging = s.endTerms[2];
+      if (!judging) throw new Revert('reclaim not set');
+      if (ctx.timestamp < o.resultAt + judging) throw new Revert('order not yet reclaimable');
+      if (heldOf(s, id, ctx)) throw new Revert('verdict held');
+      const r = s.requests[o.request];
+      o.outcome = 5;
+      const refund = r.escrow;
+      s.ledger[low(o.owner)] = (s.ledger[low(o.owner)] || 0n) + refund;
+      r.escrow = 0n;
+      ctx.emit('OrderReclaimed', [id, refund]);
+    },
+    withdraw: (s, [amount], ctx) => {
+      const held = s.ledger[ctx.from] || 0n;
+      if (held < BigInt(amount)) throw new Revert('ledger balance exceeded');
+      s.ledger[ctx.from] = held - BigInt(amount);
+      const t = ctx.model(s.token).state;
+      t.balances[ctx.from] = (t.balances[ctx.from] || 0n) + BigInt(amount);
     }
   }
 });

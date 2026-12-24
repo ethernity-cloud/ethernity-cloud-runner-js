@@ -584,7 +584,7 @@ test('cancelRequest refuses a request whose order runs', async (t) => {
   const sent = w.chain.sent.length;
   const error = await w.runner.cancelRequest(0).catch((e) => e);
   assert.ok(error instanceof RequestError);
-  assert.match(error.message, /the PoX's terminateOrder\(0\) ends it, cancelRequest does not\.$/);
+  assert.match(error.message, /is running: terminateOrder\(0\) ends it, cancelRequest does not\.$/);
   assert.deepEqual([error.doRequestId, error.orderId], [0, 0]);
   assert.equal(w.chain.sent.length, sent);
 });

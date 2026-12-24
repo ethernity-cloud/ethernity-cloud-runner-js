@@ -47,6 +47,18 @@ export const notHeld = (error) => {
   return NOT_HELD_TEXTS.some((text) => message.includes(text));
 };
 
+// The contract's answer to a read of an id the caller passed: a call that
+// reverts with the contract's reason at a block not below the highest head
+// the reads read (ChainReads.reverted). It ends the call that made the read.
+export class ReadReverted extends Error {
+  constructor(reason, block) {
+    super(`The contract reverts the read at block ${block}: ${reason}. Nothing was sent.`);
+    this.name = 'ReadReverted';
+    this.reason = reason;
+    this.block = block;
+  }
+}
+
 // The machine's steady clock, in seconds, and its sleep.
 export class Clock {
   // eslint-disable-next-line class-methods-use-this
@@ -64,12 +76,14 @@ const hex = (n) => `0x${BigInt(n).toString(16)}`;
 
 // The reads of one chain through `provider`, with `clock` for the waits
 // between tries; `ended()` answers whether the run they are made for has
-// ended, after which nothing is read again.
+// ended, after which nothing is read again. `highest` is the number of the
+// highest head they read, null before one.
 export class ChainReads {
   constructor(provider, clock = new Clock(), ended = () => false) {
     this.provider = provider;
     this.clock = clock;
     this.ended = ended;
+    this.highest = null;
   }
 
   // The block `tag` names (a number, 'latest' or 'finalized') as
@@ -84,8 +98,10 @@ export class ChainReads {
       throw error;
     }
     if (!block) throw new NotHeld(`no block ${tag}`);
+    const number = Number(BigInt(block.number));
+    if (tag === 'latest' && (this.highest === null || number > this.highest)) this.highest = number;
     return {
-      number: Number(BigInt(block.number)),
+      number,
       timestamp: Number(BigInt(block.timestamp)),
       baseFee: block.baseFeePerGas == null ? null : BigInt(block.baseFeePerGas)
     };
@@ -104,17 +120,28 @@ export class ChainReads {
 
   // `read(block)`, made again at the same block while the replica that
   // answers does not hold it, AT_BLOCK_ATTEMPTS times AT_BLOCK_RETRY_SECONDS
-  // apart; then NotHeld. Any other error is thrown as it is.
+  // apart; then NotHeld. Any other error is thrown as it is, at its first
+  // try, with `readBlock` the block it was read at.
   async at(block, read) {
     for (let attempt = 1; ; attempt += 1) {
       try {
         return await read(block);
       } catch (error) {
-        if (!notHeld(error)) throw error;
+        if (!notHeld(error)) throw Object.assign(error, { readBlock: block });
         if (attempt === AT_BLOCK_ATTEMPTS || this.ended()) throw new NotHeld(`block ${block}: ${providerMessage(error)}`);
       }
       await this.clock.sleep(AT_BLOCK_RETRY_SECONDS);
     }
+  }
+
+  // ReadReverted of `error` where it is a call that reverts with the
+  // contract's reason (an ethers CALL_EXCEPTION that carries one), read at a
+  // block not below the highest head these reads read; else null: a read at
+  // a head a replica behind answered asks again.
+  reverted(error) {
+    if (!error || error.code !== 'CALL_EXCEPTION' || typeof error.reason !== 'string' || error.reason === '') return null;
+    if (typeof error.readBlock !== 'number' || (this.highest !== null && error.readBlock < this.highest)) return null;
+    return new ReadReverted(error.reason, error.readBlock);
   }
 
   // The call of `contract`'s function `name` with `args` at `block` (at).

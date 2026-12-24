@@ -114,13 +114,15 @@ export class Chain {
   }
 
   // A call of `model`'s function `name` with `args` by `from`, on the live
-  // state: its result, or a Revert.
-  execute(address, data, from, emitted) {
+  // state, a transaction's at `gasPrice` (its maxFeePerGas or its gas price;
+  // null for a call): its result, or a Revert.
+  execute(address, data, from, emitted, gasPrice = null) {
     const model = this.model(address);
     if (!model) throw new Revert('no contract');
     const parsed = model.iface.parseTransaction({ data });
     const ctx = {
       from: String(from).toLowerCase(),
+      gasPrice,
       chain: this,
       timestamp: Math.floor(this.clock.now()),
       block: this.head + 1,
@@ -167,7 +169,7 @@ export class Chain {
           const emitted = [];
           let status = 1;
           try {
-            this.execute(tx.to, tx.data, tx.sender, emitted);
+            this.execute(tx.to, tx.data, tx.sender, emitted, tx.maxFee ?? tx.gasPrice);
           } catch (error) {
             for (const [address, state] of saved) this.models.get(address).state = state;
             emitted.length = 0;

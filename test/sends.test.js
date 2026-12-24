@@ -312,6 +312,50 @@ test('a base fee above the open send\'s fee signs it again at the same nonce: on
   assert.equal(requests(w), 1);
 });
 
+test('a send of a fee cap waits while the base fee is above it and is never signed above it: one request', async () => {
+  const address = `0x${'b1'.repeat(20)}`;
+  const w = world({ entry: networkEntry('POLYGON', 'TESTNET'), chainId: 80002, baseFee: 50n * 10n ** 9n, address, tokenAddress: `0x${'c1'.repeat(20)}` });
+  const cap = 45n * 10n ** 9n;
+  const start = w.clock.now();
+  w.clock.waits.push((now) => {
+    if (now - start >= 60) w.chain.baseFee = 40n * 10n ** 9n;
+  });
+  await w.sender.send({ ...add(w), feeCap: cap });
+  const signed = ours(w);
+  assert.equal(signed.length, 1);
+  assert.equal(w.chain.transactions.get(signed[0]).maxFee, cap);
+  assert.ok(w.clock.now() - start >= 60);
+  assert.equal(requests(w), 1);
+});
+
+test('a gas price above a send\'s fee cap is refused and nothing is sent: no request', async () => {
+  const w = world();
+  await assert.rejects(w.sender.send({ ...add(w), feeCap: 1n }), (e) => e instanceof SendRefused && e.reason.includes("above the order's cap of 1 wei"));
+  assert.deepEqual(w.chain.sent, []);
+  assert.equal(requests(w), 0);
+});
+
+test('a send that is not sent again ends lost with one transaction: no request', async () => {
+  const w = world();
+  receiptsLate(w, 10 ** 6);
+  const other = new ethers.Wallet(KEY);
+  let taken = false;
+  w.chain.sendHooks.push((hash, handed, tx) => {
+    if (taken) return null;
+    taken = true;
+    const nonce = w.chain.nonces.get(WALLET.toLowerCase()) || 0;
+    const data = tokenIface.encodeFunctionData('approve', [NODE, 1]);
+    const signed = ethers.Transaction.from({ to: TOKEN, data, nonce, gasLimit: 60000, gasPrice: 3000000, chainId: 8995 });
+    signed.signature = other.signingKey.sign(signed.unsignedHash);
+    w.chain.pool.set(signed.hash, { sender: WALLET.toLowerCase(), nonce, to: TOKEN, data, maxFee: null, gasPrice: 3000000n });
+    w.chain.transactions.set(signed.hash, { nonce, maxFee: null, block: null });
+    return tx.hash;
+  });
+  await assert.rejects(w.sender.send({ ...add(w), again: false }), (e) => e instanceof SendRefused && e.reason === `transaction ${ours(w)[0]} was lost: another transaction took its nonce, and it is not sent again`);
+  assert.equal(ours(w).length, 1);
+  assert.equal(requests(w), 0);
+});
+
 test('a fee above the ceiling is refused before anything is sent: no request', async () => {
   const address = `0x${'b1'.repeat(20)}`;
   const w = world({ entry: networkEntry('POLYGON', 'TESTNET'), chainId: 80002, baseFee: 1000n * 10n ** 9n, address, tokenAddress: `0x${'c1'.repeat(20)}` });

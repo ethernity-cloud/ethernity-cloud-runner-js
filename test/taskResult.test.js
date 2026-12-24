@@ -5,8 +5,8 @@
 // result; the input metadata runs on stand-in state.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import EthernityCloudRunner from '../runner.js';
-import { ECStatus, ZERO_CHECKSUM } from '../enums.js';
+import EthernityCloudRunner, { MONEY_BACK } from '../runner.js';
+import { ECLog, ECStatus, ZERO_CHECKSUM } from '../enums.js';
 import { sha256 } from '../crypto.js';
 import * as ipfsClient from '../ipfs.js';
 import { hexToBytes } from '../suite2Crypto.js';
@@ -90,6 +90,19 @@ test('an order result with a non-zero task code is an error that keeps the repor
   assert.equal(w.runner.getStatus(), ECStatus.ERROR);
   assert.match(w.runner.getLastError(), /BASE_EXCEPTION \(4\)/);
   assert.equal(await w.runner.getResult(), report);
+});
+
+test('a run on the chain ends telling where the unused escrow goes, whatever its task code', async (t) => {
+  for (const code of [0, 4]) {
+    const w = await chainResult(t, code, 'the text');
+    if (!w) return;
+    assert.equal(await runOf(w), null);
+    const end = code === 0 ? 'Task completed successfully.' : w.runner.getLastError();
+    const finished = w.events.findIndex(([message]) => message === end);
+    const told = w.events.findIndex(([message, level]) => message === MONEY_BACK && level === ECLog.WARNING);
+    assert.ok(finished >= 0);
+    assert.equal(told, finished + 1);
+  }
 });
 
 test('an input dataset is stored sealed as an input of suite 2 and named with its sha256', async (t) => {

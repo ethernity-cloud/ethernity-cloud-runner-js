@@ -41,8 +41,8 @@ import {
 } from './enums.js';
 import PoxContract, { deploymentOf } from './contract/operation/poxContract.js';
 import {
-  PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS, PRICING_ABI, REGISTRY_ABI, SET_ALLOWANCE_BLOCKS,
-  SET_ALLOWANCE_SECONDS, SET_EFFECT_AT
+  APPROVALS_ABI, PARAM_EPOCH_SECONDS, PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS, PRICING_ABI, READER_ABI, REGISTRY_ABI,
+  SET_ALLOWANCE_BLOCKS, SET_ALLOWANCE_SECONDS, SET_EFFECT_AT
 } from './contract/abi/poxAbi.js';
 import { ChainReads, Clock, Highest, NotHeld, challengeOf, requestOf, requestStrings } from './chainReads.js';
 import { FeeCeilingError, SendRefused, SendReverted, Sender, runEnded } from './sends.js';
@@ -150,6 +150,39 @@ export const LARGE_FILES_KEPT = "The order's files are above the bound the valid
 // What a run tells after the first attempt's sentence where the request
 // that sends the task again is refused its terms.
 export const RESENT_UNCOVERED = "The task is sent again as a new request with an escrow of its own before the first order's comes back with the validators' verdict, and the wallet does not cover it";
+// What attachTask tells of a request whose keys the key store does not
+// give, and of a file of it no endpoint serves.
+export const KEYS_NOT_HELD = (id, location) => `The keys of request ${id} are not in ${location}: its result could not be opened. Attach where they are, or cancelRequest(${id}).`;
+export const FILE_NOT_SERVED = (cid, id) => `The file ${cid} of request ${id} is served by no endpoint (the caller's IPFS API, the network's gateway, the public one): nothing is approved. cancelRequest(${id}) returns its escrow.`;
+export const TERMINATED = (order) => `Order ${order} is terminated: its result counts the hours served, at least one once it started, and the rest of its escrow returns to your balance inside the PoX with the validators' verdict.`;
+export const MONEY_BACK = 'The unused escrow returns to your balance inside the PoX when the validators judged the order; the next request draws on it, withdraw() takes it out.';
+// The settlement outcomes of an order (settlementOutcome, settlementOf).
+export const OUTCOMES = { 0: 'not judged yet', 1: 'validated', 2: 'invalidated', 3: 'expired', 4: 'rejected', 5: 'reclaimed' };
+export const OUTCOME_RECLAIMED = 5;
+export const VALIDATORS_JUDGE = 'The validators judge this order: it ended without a result.';
+export const VERDICT_HELD = 'the approvals contract holds a sealed verdict of the order: it is waited for.';
+export const EXPIRY_OFF = (order) => `Order ${order} has no result at its deadline, and the setting expireOrders is off: the order stays live, and nothing was sent for it.`;
+export const EXPIRED = (order, refund) => `Order ${order} has expired: it ended without a result, and its escrow, less the fixed pay of the notice and the expiry, is in the balance inside the PoX${refund === null ? '' : ` of ${refund} wei`}.`;
+
+// { due, lateAt, holdsRow } of a PROCESSING order of `figures`
+// (runner.endFigures), as the PoX counts them (_due, _resultDue,
+// _requireOverdue, _lateEnd): due, with no start, the second after its
+// approval plus its start time-out; with one, its result's deadline, the
+// earlier of its end and its termination plus the epoch. lateAt, where
+// judgingSeconds is not 0, the deadline plus it, from which an expiry needs
+// no notice and no gas test; holdsRow, whether the session holds an output
+// row, which the PoX does not expire before lateAt (its validators judge
+// it).
+const overdue = (figures, started, terminated, lastOutputAt) => {
+  let due;
+  if (!started) {
+    due = figures.approvedAt + figures.startTimeout + 1;
+  } else {
+    due = figures.placedAt + figures.seconds + figures.epochSeconds;
+    if (terminated && terminated + figures.epochSeconds < due) due = terminated + figures.epochSeconds;
+  }
+  return { due, lateAt: figures.judgingSeconds ? due + figures.judgingSeconds : null, holdsRow: lastOutputAt !== 0 };
+};
 
 // Field `index` of a result string as a plain decimal, null where it is
 // absent or of another form.
@@ -225,8 +258,15 @@ class EthernityCloudRunner extends EventTarget {
     this.clock = new Clock();
     this.closed = false;
     this.maxFeePerGas = null;
+    this.expireOrders = true;
     this.resetState();
     this.initializeContracts();
+  }
+
+  // Whether a wait for a result expires the order past its deadline (on by
+  // default): with it off the wait ends there and names the order as live.
+  setExpireOrders(on) {
+    this.expireOrders = Boolean(on);
   }
 
   // The sends of the runner (sends.Sender) through its PoX contract's
@@ -829,14 +869,20 @@ class EthernityCloudRunner extends EventTarget {
   }
 
   // `read()`, made again every CHAIN_POLL_SECONDS while it fails: a read of
-  // a wait decides nothing when it fails. The end close() makes ends it.
-  async polled(read) {
+  // a wait decides nothing when it fails. The end close() makes ends it. A
+  // read of an id the caller passed names the ChainReads it reads through
+  // (`idReads`): a call of it that reverts with the contract's reason at a
+  // block not below a head they read is the contract's answer and ends the
+  // read with chainReads.ReadReverted.
+  async polled(read, idReads = null) {
     for (;;) {
       if (this.closed) throw runEnded();
       try {
         return await read();
       } catch (error) {
         if (error.code === ECError.CLOSED) throw error;
+        const reverted = idReads === null ? null : idReads.reverted(error);
+        if (reverted !== null) throw reverted;
         this.dispatchECEvent(`A read of the wait failed (${providerMessage(error)}); it is made again`, ECLog.DEBUG);
       }
       await this.clock.sleep(CHAIN_POLL_SECONDS);
@@ -1201,9 +1247,10 @@ class EthernityCloudRunner extends EventTarget {
   // order has the order rejected and is then cancelled, again where a node
   // placed in between, CANCEL_ATTEMPTS times at most. True once cancelled,
   // or where it is cancelled already. RequestError for a request whose
-  // order is running (the PoX's terminateOrder ends it, not this call) or
-  // has ended, and after CANCEL_ATTEMPTS placements. Nothing is sent where
-  // the request's state refuses.
+  // order is running (terminateOrder ends it, not this call) or has ended,
+  // and after CANCEL_ATTEMPTS placements; chainReads.ReadReverted, the PoX's
+  // reason, for an id the PoX does not hold. Nothing is sent where the
+  // request's state refuses.
   async cancelRequest(id) {
     await this.resolveNetworkContext();
     this.pox.requireDeployment();
@@ -1211,25 +1258,295 @@ class EthernityCloudRunner extends EventTarget {
     const reads = this.chainReads();
     for (let attempt = 0; attempt < CANCEL_ATTEMPTS; attempt += 1) {
       const head = await this.polled(() => reads.head());
-      const status = Number((await this.polled(() => reads.call(head.number, pox, 'getDORequestStamp', id)))[9]);
+      const status = Number((await this.polled(() => reads.call(head.number, pox, 'getDORequestStamp', id), reads))[9]);
       if (status === REQUEST_CANCELED) return true;
       if (status === REQUEST_AVAILABLE) {
         if (await this.cancelAvailable(id)) return true;
         continue;
       }
-      const [, ordered] = await this.polled(() => reads.call(head.number, pox, 'orderOfDORequest', id));
+      const [, ordered] = await this.polled(() => reads.call(head.number, pox, 'orderOfDORequest', id), reads);
       const orderId = Number(ordered);
-      const orderStatus = Number(await this.polled(() => reads.call(head.number, pox, 'getOrderStatus', orderId)));
+      const orderStatus = Number(await this.polled(() => reads.call(head.number, pox, 'getOrderStatus', orderId), reads));
       if (orderStatus === ORDER_OPEN) {
         await this.reject(orderId);
         continue;
       }
       if (orderStatus === ORDER_PROCESSING) {
-        throw new RequestError(`Request ${id}'s order ${orderId} is running: the PoX's terminateOrder(${orderId}) ends it, cancelRequest does not.`, Number(id), orderId);
+        throw new RequestError(`Request ${id}'s order ${orderId} is running: terminateOrder(${orderId}) ends it, cancelRequest does not.`, Number(id), orderId);
       }
       throw new RequestError(`Request ${id}'s order ${orderId} has ended (status ${orderStatus}): the request is not cancelled.`, Number(id), orderId);
     }
     throw new RequestError(`Request ${id} was booked by a node each of ${CANCEL_ATTEMPTS} times it was to be cancelled: cancelRequest again.`, Number(id), null);
+  }
+
+  // The PoX's contract and reads of a call outside a run, the network
+  // resolved and its deployment required.
+  async poxReads() {
+    await this.resolveNetworkContext();
+    this.pox.requireDeployment();
+    return [this.pox.getContract(), this.chainReads()];
+  }
+
+  // Terminates order `orderId` of this wallet while it is PROCESSING
+  // (terminateOrder, its effect orderTerminatedAt not 0): its result counts
+  // the hours served, at least one once it started (TERMINATED). True once
+  // terminated, or where it is already. RequestError for an order of another
+  // wallet or one not PROCESSING, and for a refusal; chainReads.ReadReverted,
+  // the PoX's reason, for an order it does not hold. Nothing is sent where
+  // the order refuses.
+  async terminateOrder(orderId) {
+    const [pox, reads] = await this.poxReads();
+    const wallet = await this.pox.getSigner().getAddress();
+    const head = await this.polled(() => reads.head());
+    const [order, status, terminated] = await this.polled(async () => [
+      await reads.call(head.number, pox, '_getOrder', orderId),
+      Number(await reads.call(head.number, pox, 'getOrderStatus', orderId)),
+      Number(await reads.call(head.number, pox, 'orderTerminatedAt', orderId))
+    ], reads);
+    const requestId = Number(order[2]);
+    if (String(order[0]).toLowerCase() !== wallet.toLowerCase()) throw new RequestError(`Order ${orderId} is not of this wallet: nothing was sent.`, requestId, Number(orderId));
+    if (terminated) return true;
+    if (status !== ORDER_PROCESSING) throw new RequestError(`Order ${orderId} is not running (status ${status}): nothing was sent.`, requestId, Number(orderId));
+    try {
+      await this.sender().send({
+        what: `The termination of order ${orderId}`,
+        build: () => callOf(pox, 'terminateOrder', orderId),
+        effect: async (block) => Number(await reads.call(block, pox, 'orderTerminatedAt', orderId)) !== 0
+      });
+    } catch (refused) {
+      if (!(refused instanceof SendRefused || refused instanceof SendReverted)) throw refused;
+      throw new RequestError(`The termination of order ${orderId} was refused (${refused.reason}).`, requestId, Number(orderId), { cause: refused });
+    }
+    this.dispatchECEvent(TERMINATED(orderId), ECLog.WARNING);
+    return true;
+  }
+
+  // What was decided of order `orderId`, read at one block, nothing sent:
+  // the reader's settlementOf ({ hoursBilled, workWei, feesWei,
+  // chainPaidWei, refundWei, outcome }: 0 not judged yet, its figures then
+  // those a verdict that pays would give, 1 validated, 2 invalidated, 3
+  // expired, 4 rejected, 5 reclaimed; outcomeName its name) and the PoX's
+  // verdictOf (verdictWord, the low 24 bits of the verdict's word, and
+  // judgedAt, its time; 0 and 0 for none). The figures in wei are bigints.
+  async settlement(orderId) {
+    const [pox, reads] = await this.poxReads();
+    const head = await this.polled(() => reads.head());
+    const [[hours, work, fees, chainPaid, refund, outcome], [word, judgedAt]] = await this.polled(async () => {
+      const reader = this.pox.at(await reads.call(head.number, pox, 'readerAddress'), READER_ABI);
+      return [
+        [...(await reads.call(head.number, reader, 'settlementOf', orderId))],
+        [...(await reads.call(head.number, pox, 'verdictOf', orderId))]
+      ];
+    }, reads);
+    return {
+      orderId: Number(orderId),
+      hoursBilled: Number(hours),
+      workWei: BigInt(work),
+      feesWei: BigInt(fees),
+      chainPaidWei: BigInt(chainPaid),
+      refundWei: BigInt(refund),
+      outcome: Number(outcome),
+      outcomeName: OUTCOMES[Number(outcome)] || String(outcome),
+      verdictWord: Number(word),
+      judgedAt: Number(judgedAt)
+    };
+  }
+
+  // The wallet's balance inside the PoX (balanceOfLedger), in wei (a
+  // bigint), at the head: what refunds and cancels credit and the next
+  // request draws on first.
+  async ledgerBalance() {
+    const [pox, reads] = await this.poxReads();
+    const wallet = await this.pox.getSigner().getAddress();
+    return BigInt(await this.polled(async () => reads.call((await reads.head()).number, pox, 'balanceOfLedger', wallet)));
+  }
+
+  // Takes `amountWei` of the wallet's balance inside the PoX out to the
+  // wallet (withdraw), all of it where none is given; the amount withdrawn
+  // (a bigint), 0 with nothing sent for a balance of 0. TypeError for an
+  // amount of another form and RangeError for one above the balance, before
+  // anything is sent; a withdrawal judged lost is not sent again
+  // (sends.SendRefused).
+  async withdraw(amountWei = null) {
+    const whole = typeof amountWei === 'bigint' || Number.isSafeInteger(amountWei);
+    if (amountWei !== null && amountWei !== undefined && (!whole || BigInt(amountWei) < 1n)) {
+      throw new TypeError(`amountWei is a whole number of wei of 1 or more, not ${typeof amountWei === 'string' ? JSON.stringify(amountWei) : String(amountWei)}`);
+    }
+    const [pox, reads] = await this.poxReads();
+    const wallet = await this.pox.getSigner().getAddress();
+    const balance = await this.ledgerBalance();
+    const amount = amountWei === null || amountWei === undefined ? balance : BigInt(amountWei);
+    if (amount > balance) throw new RangeError(`The balance inside the PoX holds ${balance} wei, less than ${amount}: nothing was sent.`);
+    if (amount === 0n) return 0n;
+    await this.sender().send({
+      what: `The withdrawal of ${amount} wei`,
+      build: () => callOf(pox, 'withdraw', amount),
+      effect: async (block) => BigInt(await reads.call(block, pox, 'balanceOfLedger', wallet)) <= balance - amount,
+      again: false
+    });
+    this.dispatchECEvent(`${amount} wei of the balance inside the PoX are withdrawn to ${wallet}.`, ECLog.INFO);
+    return amount;
+  }
+
+  // Takes back the whole escrow of order `orderId`, CLOSED with a result no
+  // verdict judged within the end terms' judgingSeconds (reclaim, by anyone,
+  // its effect settlementOutcome OUTCOME_RECLAIMED); waits while the
+  // approvals contract holds a sealed verdict of it, which then decides. The
+  // order's settlement once it is reclaimed or judged. RequestError for an
+  // order not CLOSED with no outcome, where the end terms set no judging
+  // time-out, and before its time, naming it; nothing is sent then.
+  async reclaim(orderId) {
+    const [pox, reads] = await this.poxReads();
+    const record = { ...this.newRecord(), orderId: Number(orderId), poxContract: this.pox };
+    let told = false;
+    for (;;) {
+      const head = await this.polled(() => reads.head());
+      const [status, outcome, [resultAt], endTerms, held] = await this.polled(async () => [
+        Number(await reads.call(head.number, pox, 'getOrderStatus', orderId)),
+        Number(await reads.call(head.number, pox, 'settlementOutcome', orderId)),
+        [...(await reads.call(head.number, pox, 'orderResultAt', orderId))].map(Number),
+        await reads.call(head.number, pox, 'endTerms'),
+        await this.verdictHeld(reads, head.number, record)
+      ], reads);
+      if (outcome !== 0 && told) return this.settlement(orderId);
+      if (status !== ORDER_CLOSED || outcome !== 0) {
+        throw new RequestError(`Order ${orderId} is not closed with a result no verdict judged (status ${status}, outcome ${outcome}): nothing was sent.`, null, Number(orderId));
+      }
+      const judging = Number(endTerms[2]);
+      if (judging === 0) throw new RequestError('The end terms of this PoX set no judging time-out: no order is reclaimed. Nothing was sent.', null, Number(orderId));
+      const opens = resultAt + judging;
+      if (head.timestamp < opens) {
+        throw new RequestError(`Order ${orderId} is reclaimable from ${opens}, its result's time and the judging time-out of ${judging} s, ${opens - head.timestamp} s from now: nothing was sent.`, null, Number(orderId));
+      }
+      if (held) {
+        if (!told) {
+          told = true;
+          this.dispatchECEvent(`Order ${orderId}: ${VERDICT_HELD}`, ECLog.INFO);
+        }
+        await this.clock.sleep(CHAIN_POLL_SECONDS);
+        continue;
+      }
+      try {
+        await this.sender().send({
+          what: `The reclaim of order ${orderId}`,
+          build: () => callOf(pox, 'reclaim', orderId),
+          effect: async (block) => Number(await reads.call(block, pox, 'settlementOutcome', orderId)) === OUTCOME_RECLAIMED
+        });
+      } catch (refused) {
+        if (!(refused instanceof SendRefused || refused instanceof SendReverted)) throw refused;
+        this.dispatchECEvent(`The reclaim of order ${orderId} was refused (${refused.reason}); the order is read again.`, ECLog.INFO);
+        told = true;
+        await this.clock.sleep(CHAIN_POLL_SECONDS);
+        continue;
+      }
+      return this.settlement(orderId);
+    }
+  }
+
+  // Goes on with a task of this wallet from where its request stands, and
+  // never sends the task again: the runner does not hold its code.
+  // attachTask(orderId) of an order, attachTask({ request: id }) of a
+  // request without one. Before anything is approved, read at one block: the
+  // request's strings (DORequestData in its createdBlock); the keys the key
+  // ring gives under field 4 of its metadata1 (else RequestError,
+  // KEYS_NOT_HELD); each CID its strings name served by the storage, the
+  // first bytes read (ipfs.Storage.serves; else RequestError,
+  // FILE_NOT_SERVED). Then: a request AVAILABLE waits for a node
+  // (waitForOrder); an OPEN order is approved (approveTask), or, where its
+  // end lies too near to run (APPROVAL_MARGIN_SECONDS past its start
+  // time-out), rejected and its request cancelled (NoNodeError); a
+  // PROCESSING or ended order's result is read (getResultFromOrder), and
+  // answered. The call is the runner's run in progress, as a run() is.
+  // TypeError for a target of another form; an Error for an order or a
+  // request of another wallet; RequestError for a request canceled already;
+  // chainReads.ReadReverted, the PoX's reason, for an id it does not hold.
+  async attachTask(target) {
+    const byRequest = target !== null && typeof target === 'object';
+    const id = byRequest ? target.request : target;
+    if (!Number.isSafeInteger(id) || id < 0 || (byRequest && Object.keys(target).join() !== 'request')) {
+      throw new TypeError(`attachTask takes an order id, or { request: <request id> }, not ${JSON.stringify(target)}`);
+    }
+    if (this.localMode) throw new Error('attachTask is not available in LOCAL mode');
+    const previous = this._runQueue || Promise.resolve();
+    let release;
+    this._runQueue = new Promise((r) => { release = r; });
+    await previous.catch(() => {});
+    this._runInFlight = true;
+    try {
+      return await this.attached(byRequest ? null : id, byRequest ? id : null);
+    } finally {
+      this._runInFlight = false;
+      release();
+    }
+  }
+
+  // attachTask's work in the run it holds.
+  async attached(orderId, requestId) {
+    const [pox, reads] = await this.poxReads();
+    const wallet = await this.pox.getSigner().getAddress();
+    const head = await this.polled(() => reads.head());
+    let id = requestId;
+    let owner;
+    if (orderId !== null) {
+      const order = await this.polled(() => reads.call(head.number, pox, '_getOrder', orderId), reads);
+      id = Number(order[2]);
+      owner = String(order[0]);
+    } else {
+      owner = String((await this.polled(() => reads.call(head.number, pox, '_getDORequest', id), reads))[0]);
+    }
+    if (owner.toLowerCase() !== wallet.toLowerCase()) throw new Error(`Request ${id} is not of this wallet (${wallet}).`);
+    const strings = await this.polled(() => requestStrings(reads, pox, id, head.number), reads);
+    const fields = String(strings[0]).split(':');
+    const record = this.newRecord({ secureLock: null, trustedZone: fields[2] || null });
+    await this.requestBinding(record);
+    await this.verifyProtocol(record);
+    record.secureLock.imageHash = fields[1] || null;
+    record.challenge = { line: null, cid: challengeOf(strings[0]), digest: null };
+    record.doRequestId = id;
+    record.orderId = orderId;
+    const storage = record.storage || new ipfsClient.Storage(this.clock);
+    const keys = record.challenge.cid ? await this.foundKeys(record) : null;
+    if (!keys) throw new RequestError(KEYS_NOT_HELD(id, openResultKeyStore().location()), id, orderId);
+    [record.clientChallenge, record.seed] = [keys.clientChallenge, keys.seed];
+    const files = [record.challenge.cid, ...strings.slice(1, 3).map((text) => String(text).split(':')[1]).filter(Boolean)];
+    for (const cid of files) {
+      if (!(await storage.serves(cid, ipfsClient.ETHERNITY_GATEWAY))) throw new RequestError(FILE_NOT_SERVED(cid, id), id, orderId);
+    }
+    this.holdRequest(id);
+    try {
+      const status = Number((await this.polled(() => reads.call(head.number, pox, 'getDORequestStamp', id), reads))[9]);
+      if (status === REQUEST_CANCELED) throw new RequestError(`Request ${id} is canceled; its escrow is in your balance inside the PoX.`, id, orderId);
+      const [booked, bookedId] = await this.polled(() => reads.call(head.number, pox, 'orderOfDORequest', id), reads);
+      if (!booked) await this.waitForOrder(record);
+      else await this.takeOrder(record, Number(bookedId), head.number);
+      const now = await this.polled(() => reads.head());
+      const orderStatus = Number(await this.polled(() => reads.call(now.number, pox, 'getOrderStatus', record.orderId), reads));
+      if (orderStatus === ORDER_OPEN) {
+        if (await this.tooLate(reads, record)) {
+          await this.reject(record.orderId);
+          await this.cancelAvailable(id);
+          throw new NoNodeError(`Order ${record.orderId} ends too near to run: it is rejected, and request ${id} was cancelled; its escrow is in your balance inside the PoX.`, id, record.orderId);
+        }
+        await this.approveTask(record);
+      }
+      return await this.getResultFromOrder(record);
+    } finally {
+      this.releaseRequests();
+    }
+  }
+
+  // Whether the OPEN order of `record`'s end, orderPlacedAt plus its
+  // request's seconds, lies less than its start time-out and
+  // APPROVAL_MARGIN_SECONDS ahead of the head's time (approveTask).
+  async tooLate(reads, record) {
+    const pox = record.poxContract.getContract();
+    const head = await this.polled(() => reads.head());
+    const [placed, declared, stamp] = await this.polled(async () => [
+      Number(await reads.call(head.number, pox, 'orderPlacedAt', record.orderId)),
+      await reads.call(head.number, pox, 'orderDeclared', record.orderId),
+      await reads.call(head.number, pox, 'getDORequestStamp', record.doRequestId)
+    ]);
+    return placed + Number(stamp[4]) < head.timestamp + Number(declared[2]) + APPROVAL_MARGIN_SECONDS;
   }
 
   // This wallet's requests added in the last `hours` of chain time, by
@@ -1337,7 +1654,7 @@ class EthernityCloudRunner extends EventTarget {
   // thrown: processTask sends the task again as a new request. Where the
   // session holds a row SAVES_STAND is told, and where the end is a fault of
   // the delivery of files above the validators' bound LARGE_FILES_KEPT: the
-  // result stands. The run then ends (finish).
+  // result stands. The run then ends (finish) with MONEY_BACK.
   async getOrderResult(record) {
     this.progress = ECEvent.IN_PROGRESS;
     this.dispatchECEvent(`Order ${record.orderId} of node ${record.node} is processing.`);
@@ -1359,6 +1676,7 @@ class EthernityCloudRunner extends EventTarget {
     this.resultTaskCode = answer.resultTaskCodeInt;
     this.resultTaskCodeName = answer.resultTaskCode;
     this.finish(answer);
+    this.dispatchECEvent(MONEY_BACK, ECLog.WARNING);
   }
 
   // The end of a run of the result `answer`: SUCCESS where every test of its
@@ -1529,19 +1847,30 @@ class EthernityCloudRunner extends EventTarget {
   // below the head ({ head, resultAt, resultBlock, outcome: null }), or where
   // the order is CANCELED with no result ({ head, resultAt: 0, resultBlock:
   // 0, outcome }, its settlementOutcome at that block). A status below one
-  // already read is a replica behind and is passed over.
+  // already read is a replica behind and is passed over. A PROCESSING order
+  // past its deadline (overdue) is expired (expire) where expireOrders is
+  // on, at a head at least CANCEL_AFTER_SECONDS of chain time past the first
+  // one read beyond the deadline, and not while the approvals contract holds
+  // a sealed verdict of it (VERDICT_HELD); an order whose session holds an
+  // output row is not expired before its late end (VALIDATORS_JUDGE). With
+  // expireOrders off the wait ends with a RequestError naming the order as
+  // live (EXPIRY_OFF).
   async orderEnd(record, reads) {
     const pox = record.poxContract.getContract();
     const id = record.orderId;
     const status = new Highest();
     let told = false;
+    let figures = null;
+    let past = null;
+    let judged = false;
+    let held = false;
     for (;;) {
       const head = await this.polled(() => reads.head());
-      const [readStatus, started, [resultAt, resultBlock]] = await this.polled(async () => [
+      const [readStatus, started, [resultAt, resultBlock], terminated, session] = await this.polled(async () => [
         Number(await reads.call(head.number, pox, 'getOrderStatus', id)),
         Number(await reads.call(head.number, pox, 'orderStartedAt', id)),
         [...(await reads.call(head.number, pox, 'orderResultAt', id))].map(Number),
-        await reads.call(head.number, pox, 'orderTerminatedAt', id),
+        Number(await reads.call(head.number, pox, 'orderTerminatedAt', id)),
         await reads.call(head.number, pox, 'sessionOf', id)
       ]);
       if (readStatus < status.keep(readStatus)) {
@@ -1557,8 +1886,153 @@ class EthernityCloudRunner extends EventTarget {
         const outcome = Number(await this.polled(() => reads.call(head.number, pox, 'settlementOutcome', id)));
         return { head: head.number, resultAt: 0, resultBlock: 0, outcome };
       }
+      if (readStatus === ORDER_PROCESSING && !resultBlock) {
+        figures = figures || await this.polled(() => this.endFigures(reads, head.number, record));
+        const { due, lateAt, holdsRow } = overdue(figures, started, terminated, Number(session[8]));
+        if (head.timestamp >= due) {
+          if (!this.expireOrders) throw this.requestFailed(record, EXPIRY_OFF(id), `attachTask(${id}) waits for it again`);
+          if (holdsRow && lateAt !== null && head.timestamp < lateAt) {
+            if (!judged) {
+              judged = true;
+              this.dispatchECEvent(`Order ${id}: ${VALIDATORS_JUDGE}`, ECLog.WARNING);
+            }
+          } else {
+            past = past !== null && past.due === due ? past : { due, at: head.timestamp };
+            if (head.timestamp >= past.at + CANCEL_AFTER_SECONDS) {
+              if (await this.polled(() => this.verdictHeld(reads, head.number, record))) {
+                if (!held) {
+                  held = true;
+                  this.dispatchECEvent(`Order ${id}: ${VERDICT_HELD}`, ECLog.INFO);
+                }
+              } else {
+                await this.expire(reads, record, figures, past, lateAt !== null && head.timestamp >= lateAt);
+              }
+            }
+          }
+        }
+      }
       await this.clock.sleep(CHAIN_POLL_SECONDS);
     }
+  }
+
+  // What the deadlines of the order of `record` are made of, read at
+  // `block`: orderApprovedAt and the start time-out frozen on it
+  // (orderDeclared), orderPlacedAt and its request's seconds, the pricing's
+  // epochSeconds and hasBaseFee(), the end terms' noticeSeconds and
+  // judgingSeconds, the order's gasPriceCapWei (orderTerms).
+  async endFigures(reads, block, record) {
+    const pox = record.poxContract.getContract();
+    const id = record.orderId;
+    if (!record.contracts) await this.verifyProtocol(record);
+    const pricing = this.pox.at(record.contracts.pricing, PRICING_ABI);
+    const requestId = (await reads.call(block, pox, '_getOrder', id))[2];
+    const endTerms = await reads.call(block, pox, 'endTerms');
+    return {
+      approvedAt: Number(await reads.call(block, pox, 'orderApprovedAt', id)),
+      startTimeout: Number((await reads.call(block, pox, 'orderDeclared', id))[2]),
+      placedAt: Number(await reads.call(block, pox, 'orderPlacedAt', id)),
+      seconds: Number((await reads.call(block, pox, 'getDORequestStamp', requestId))[4]),
+      epochSeconds: Number((await reads.call(block, pricing, 'params'))[PARAM_EPOCH_SECONDS]),
+      hasBaseFee: Boolean(await reads.call(block, pricing, 'hasBaseFee')),
+      noticeSeconds: Number(endTerms[1]),
+      judgingSeconds: Number(endTerms[2]),
+      gasCap: BigInt((await reads.call(block, pox, 'orderTerms', id))[3])
+    };
+  }
+
+  // Whether the approvals contract the PoX names holds a sealed verdict of
+  // the order of `record` at `block` (verdictHeld); false where it names
+  // none.
+  async verdictHeld(reads, block, record) {
+    if (!record.contracts) await this.verifyProtocol(record);
+    if (BigInt(record.contracts.approvals) === 0n) return false;
+    return Boolean(await reads.call(block, this.pox.at(record.contracts.approvals, APPROVALS_ABI), 'verdictHeld', record.orderId));
+  }
+
+  // The expiry of the order of `record`, overdue at `past.due`: on a chain
+  // with a base fee and before its late end (`late`), a notice first
+  // (notice) and the expiry noticeSeconds and CANCEL_AFTER_SECONDS after it,
+  // both within the order's gasPriceCapWei (a cap of 0 bounding nothing);
+  // else the expiry alone, at any gas price. Its effect is the order
+  // CANCELED. A refusal is no error: the wait reads the order again. Told:
+  // EXPIRED, with the refund the receipt's OrderExpired states.
+  async expire(reads, record, figures, past, late) {
+    const pox = record.poxContract.getContract();
+    const id = record.orderId;
+    const head = await this.polled(() => reads.head());
+    const bounded = figures.hasBaseFee && !late;
+    const cap = bounded && figures.gasCap !== 0n ? figures.gasCap : null;
+    if (bounded) {
+      const noticedAt = await this.notice(reads, record, past, cap);
+      if (noticedAt === null || head.timestamp < noticedAt + figures.noticeSeconds + CANCEL_AFTER_SECONDS) return;
+    }
+    let landed;
+    try {
+      landed = await this.sender().send({
+        what: `The expiry of order ${id}`,
+        build: () => callOf(pox, 'expire', id),
+        effect: async (block) => Number(await reads.call(block, pox, 'getOrderStatus', id)) === ORDER_CANCELED,
+        feeCap: cap
+      });
+    } catch (refused) {
+      if (!(refused instanceof SendRefused || refused instanceof SendReverted)) throw refused;
+      this.dispatchECEvent(`The expiry of order ${id} was refused (${refused.reason}); the order is read again.`, ECLog.INFO);
+      return;
+    }
+    this.dispatchECEvent(EXPIRED(id, this.receiptRefund(pox, landed, 'OrderExpired')), ECLog.WARNING);
+  }
+
+  // The refundWei of the `name` log of the PoX in the receipt of `landed`,
+  // null where it carries none.
+  // eslint-disable-next-line class-methods-use-this
+  receiptRefund(pox, landed, name) {
+    if (!landed.receipt) return null;
+    for (const log of landed.receipt.logs || []) {
+      let parsed = null;
+      try {
+        parsed = pox.interface.parseLog(log);
+      } catch (error) {
+        parsed = null;
+      }
+      if (parsed && parsed.name === name) return BigInt(parsed.args.refundWei);
+    }
+    return null;
+  }
+
+  // The time of the notice of the order of `record` at or after its
+  // deadline `past.due`: the block time of its OrderNoticed log, read from
+  // the first block at or past the deadline (kept as `past.first`), this
+  // wallet's notice sent where none stands (within `cap`); null where none
+  // is read yet. A notice refused because one stands ("order noticed") is
+  // another's, found by its log.
+  async notice(reads, record, past, cap) {
+    const pox = record.poxContract.getContract();
+    const id = record.orderId;
+    const head = await this.polled(() => reads.head());
+    if (past.first === undefined) past.first = await this.polled(() => blockAtTime(reads, past.due, head));
+    const { first } = past;
+    const noticed = async (block) => {
+      let last = null;
+      for (let from = first; from <= block; from += LOG_RANGE_BLOCKS) {
+        const logs = await pox.queryFilter(pox.filters.OrderNoticed(id), from, Math.min(from + LOG_RANGE_BLOCKS - 1, block));
+        if (logs.length) last = logs[logs.length - 1].blockNumber;
+      }
+      return last === null ? null : (await reads.block(Number(last))).timestamp;
+    };
+    const at = await this.polled(() => noticed(head.number));
+    if (at !== null) return at;
+    try {
+      await this.sender().send({
+        what: `The notice of order ${id}`,
+        build: () => callOf(pox, 'notice', id),
+        effect: async (block) => (await noticed(block)) !== null,
+        feeCap: cap
+      });
+    } catch (refused) {
+      if (!(refused instanceof SendRefused || refused instanceof SendReverted)) throw refused;
+      this.dispatchECEvent(`The notice of order ${id} was refused (${refused.reason}).`, ECLog.INFO);
+    }
+    return this.polled(async () => noticed((await reads.head()).number));
   }
 
   // [the stored result, its transaction's hash]: the bytes of the one

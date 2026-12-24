@@ -193,11 +193,12 @@ export const READ_TIMEOUT_MS = 60000;
 export const ETHERNITY_GATEWAY = 'https://ipfs.ethernity.cloud/ipfs';
 export const PUBLIC_GATEWAY = 'https://ipfs.io/ipfs';
 
-// The bytes `fetch(url, init)` answers with 200; null for an answer of
-// another status, a body longer than `maxBytes` where that is given, and a
-// request that fails or that READ_TIMEOUT_MS passes in without an answer or
-// a chunk of its body.
-const readBytes = async (url, init, maxBytes = null) => {
+// The bytes `fetch(url, init)` answers with 200: all of them, or, with
+// `first`, its first chunk that holds a byte; null for an answer of another
+// status, a body longer than `maxBytes` where that is given, no byte with
+// `first`, and a request that fails or that READ_TIMEOUT_MS passes in
+// without an answer or a chunk of its body.
+const readBytes = async (url, init, maxBytes = null, first = false) => {
   const controller = new AbortController();
   let timer = null;
   const touch = () => {
@@ -209,7 +210,7 @@ const readBytes = async (url, init, maxBytes = null) => {
     const response = await fetch(url, { ...init, signal: controller.signal });
     if (response.status !== 200 || !response.body) {
       if (response.body) await response.body.cancel();
-      return response.status === 200 ? new Uint8Array(0) : null;
+      return response.status === 200 && !first ? new Uint8Array(0) : null;
     }
     const reader = response.body.getReader();
     const chunks = [];
@@ -220,13 +221,17 @@ const readBytes = async (url, init, maxBytes = null) => {
       const { value, done } = await reader.read();
       if (done) break;
       total += value.length;
+      if (first && value.length > 0) {
+        await reader.cancel();
+        return value;
+      }
       if (maxBytes !== null && total > maxBytes) {
         await reader.cancel();
         return null;
       }
       chunks.push(value);
     }
-    return concat(chunks);
+    return first ? null : concat(chunks);
   } catch (error) {
     return null;
   } finally {
@@ -674,8 +679,8 @@ export class Storage {
   // GET <gateway>/<cid>.
   reads(cid, gateway) {
     const reads = [];
-    if (this.api) reads.push((maxBytes) => readBytes(`${this.api.url}/cat?arg=${cid}`, { method: 'POST', headers: this.api.headers }, maxBytes));
-    for (const base of [gateway, PUBLIC_GATEWAY]) reads.push((maxBytes) => readBytes(`${base.replace(/\/+$/, '')}/${cid}`, { method: 'GET' }, maxBytes));
+    if (this.api) reads.push((maxBytes, first) => readBytes(`${this.api.url}/cat?arg=${cid}`, { method: 'POST', headers: this.api.headers }, maxBytes, first));
+    for (const base of [gateway, PUBLIC_GATEWAY]) reads.push((maxBytes, first) => readBytes(`${base.replace(/\/+$/, '')}/${cid}`, { method: 'GET' }, maxBytes, first));
     return reads;
   }
 
@@ -689,9 +694,20 @@ export class Storage {
   async getFileContent(cid, gateway = ETHERNITY_GATEWAY, maxBytes = null) {
     for (const read of this.reads(cid, gateway)) {
       // eslint-disable-next-line no-await-in-loop
-      const body = await read(maxBytes);
+      const body = await read(maxBytes, false);
       if (body !== null && unixfsCid(body) === cid) return body;
     }
     return null;
+  }
+
+  // Whether an endpoint of reads' order serves the object `cid`: an answer
+  // of 200 whose first bytes come within READ_TIMEOUT_MS; nothing more of it
+  // is read.
+  async serves(cid, gateway = ETHERNITY_GATEWAY) {
+    for (const read of this.reads(cid, gateway)) {
+      // eslint-disable-next-line no-await-in-loop
+      if ((await read(null, true)) !== null) return true;
+    }
+    return false;
   }
 }

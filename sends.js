@@ -1,13 +1,19 @@
 // One transaction for one purpose.
 //
-// A send is { what, build, effect, depth }: `what`, the text of its purpose;
-// `build()`, the call that serves it ({ to, data }); `effect(block)`, whether
-// the purpose stands on chain at that block: a value other than null and
-// false where it does (the add's is its request's id), false where it does
-// not, and chainReads.NotHeld, or any other error of a read, where the reads
-// decide nothing; `depth`, the blocks below the head (or 'finalized') at
-// which the wallet's count and the effect are judged where no receipt
-// decides (0: the head). Sender.send takes it to its end:
+// A send is { what, build, effect, depth, feeCap, again }: `what`, the text
+// of its purpose; `build()`, the call that serves it ({ to, data });
+// `effect(block)`, whether the purpose stands on chain at that block: a
+// value other than null and false where it does (the add's is its request's
+// id), false where it does not, and chainReads.NotHeld, or any other error
+// of a read, where the reads decide nothing; `depth`, the blocks below the
+// head (or 'finalized') at which the wallet's count and the effect are
+// judged where no receipt decides (0: the head); `feeCap`, where given, the
+// highest gas price the purpose takes, in wei (an order's gasPriceCapWei):
+// a gas price above it is SendRefused, a maxFeePerGas and a priority fee are
+// lowered to it and the send waits every POLL_SECONDS while the newest base
+// fee is above it, and no fee signed again passes it; the send of another
+// signer names it as its fee; `again` false: a purpose judged lost is
+// SendRefused and not sent again. Sender.send takes it to its end:
 //
 // 1. The gas is estimated. An estimate that reverts is refused only where
 //    the call reverts at the head read before it too (SendRefused with the
@@ -184,7 +190,8 @@ export class Sender {
   // `send` to its end: { receipt, effect, transactionHash }, or
   // SendRefused, SendReverted, FeeCeilingError, the error of runEnded. A
   // purpose judged lost is sent again as a new transaction,
-  // NEXT_NONCE_ATTEMPTS times at most.
+  // NEXT_NONCE_ATTEMPTS times at most, and not at all where `again` is
+  // false.
   async send(send) {
     for (let attempt = 0; attempt < NEXT_NONCE_ATTEMPTS; attempt += 1) {
       const opened = this.held ? await this.open(send) : await this.openUnsigned(send);
@@ -195,8 +202,38 @@ export class Sender {
         this.close(opened);
       }
       if (landed) return landed;
+      if (send.again === false) {
+        throw new SendRefused(send.what, `transaction ${this.lastHash(opened)} was lost: another transaction took its nonce, and it is not sent again`);
+      }
     }
     throw new SendRefused(send.what, `it was lost ${NEXT_NONCE_ATTEMPTS} times`);
+  }
+
+  // The fee fields `fee` under the send's feeCap: a gasPrice above it
+  // SendRefused; a maxFeePerGas lowered to it, the priority fee at most it,
+  // waited for every POLL_SECONDS while the newest base fee is above the
+  // cap (a head that names none is not above it; a read that fails decides
+  // nothing).
+  async capped(send, fee) {
+    const cap = send.feeCap;
+    if (cap === null || cap === undefined) return fee;
+    if (fee.gasPrice !== undefined) {
+      if (BigInt(fee.gasPrice) > cap) throw new SendRefused(send.what, `the network's gas price of ${fee.gasPrice} wei is above the order's cap of ${cap} wei`);
+      return fee;
+    }
+    for (;;) {
+      this.ensureRunning();
+      let head = null;
+      try {
+        head = await this.reads.head();
+      } catch (error) {
+        head = null;
+      }
+      if (head !== null && (head.baseFee === null || head.baseFee <= cap)) {
+        return { ...fee, maxFeePerGas: fee.maxFeePerGas < cap ? fee.maxFeePerGas : cap, maxPriorityFeePerGas: fee.maxPriorityFeePerGas < cap ? fee.maxPriorityFeePerGas : cap };
+      }
+      await this.clock.sleep(POLL_SECONDS);
+    }
   }
 
   // The fee ceiling of a type-2 send, in wei, and what set it.
@@ -293,7 +330,7 @@ export class Sender {
   async open(send) {
     const call = await send.build();
     const gas = await this.estimate(send, call);
-    const fee = await this.feeFields();
+    const fee = await this.capped(send, await this.feeFields());
     let least = 0;
     for (let attempt = 0; attempt < NEXT_NONCE_ATTEMPTS; attempt += 1) {
       this.ensureRunning();
@@ -346,13 +383,27 @@ export class Sender {
     throw new SendRefused(send.what, `no node received it (${providerMessage(untakenError)})`);
   }
 
+  // The fee another signer's send names: none, which the wallet states,
+  // but for a send of a feeCap, which names the cap: on a network whose fees
+  // follow EIP-1559 as its maxFeePerGas, the entry's priority fee at most the
+  // cap, waited for while the newest base fee is above it (capped); else as
+  // its gas price.
+  async namedFee(send) {
+    const cap = send.feeCap;
+    if (cap === null || cap === undefined) return {};
+    if (!this.entry.eip1559) return { gasPrice: cap };
+    const priority = BigInt(this.entry.priorityFeeGwei) * 10n ** 9n;
+    return this.capped(send, { type: 2, maxFeePerGas: cap, maxPriorityFeePerGas: priority });
+  }
+
   // The send of another signer, which signs and hands it over itself: its
   // hash, or a hash its error carries, or neither (opened.unseen).
   async openUnsigned(send) {
     const call = await send.build();
     const gas = await this.estimate(send, call);
+    const fee = await this.namedFee(send);
     this.ensureRunning();
-    const tx = { from: await this.account(), ...call, gasLimit: gas };
+    const tx = { from: await this.account(), ...call, gasLimit: gas, ...fee };
     let hash = null;
     try {
       hash = typeof this.signer.sendUncheckedTransaction === 'function'
@@ -522,7 +573,7 @@ export class Sender {
       if (fee) {
         const least = (lastFee * FEE_STEP[0] + FEE_STEP[1] - 1n) / FEE_STEP[1];
         if (fee.maxFeePerGas < least) fee.maxFeePerGas = least;
-        if (fee.maxFeePerGas <= this.feeCeiling()[0]) {
+        if (fee.maxFeePerGas <= this.feeCeiling()[0] && (send.feeCap === null || send.feeCap === undefined || fee.maxFeePerGas <= send.feeCap)) {
           const [hash, raw] = await this.sign(opened.call, opened, fee);
           await this.handOver(send, hash, raw, false);
           opened.rehandedAt = now;

@@ -76,8 +76,11 @@ export const runnerWorld = ({ keySets, matching = true, version = '2.0', token =
     recordOf: (s, [node]) => (s.nodes && s.nodes[node.toLowerCase()] ? s.nodes[node.toLowerCase()].record : [0n, 0, 0, 0, false, 0, ethers.ZeroHash, []]),
     nodeTermsOf: (s, [node]) => (s.nodes && s.nodes[node.toLowerCase()] ? s.nodes[node.toLowerCase()].terms : [false, false, 0, 0, false, 0n, 0, false])
   });
-  chain.deploy(NAMED.pricing, model(PRICING_ABI, { params: PARAMS }, { params: (s) => [s.params], hasBaseFee: () => false }));
-  chain.deploy(NAMED.reader, model(READER_ABI, {}, { quote: () => [world.price, 0n, 0n, 0n, 0n, 0n, 0n, PARAMS] }));
+  world.pricing = chain.deploy(NAMED.pricing, model(PRICING_ABI, { params: PARAMS, baseFee: false }, { params: (s) => [s.params], hasBaseFee: (s) => s.baseFee }));
+  world.reader = chain.deploy(NAMED.reader, model(READER_ABI, { settlements: {} }, {
+    quote: () => [world.price, 0n, 0n, 0n, 0n, 0n, 0n, PARAMS],
+    settlementOf: (s, [id]) => s.settlements[Number(id)] || [0, 0n, 0n, 0n, 0n, 0]
+  }));
   if (matching) {
     chain.deploy(NAMED.matching, model(MATCHING_ABI, { claims: false, sets: [parameterSet()], marked: {}, banned: {} }, {
       claimsOn: (s) => s.claims,
@@ -115,7 +118,10 @@ export const runnerWorld = ({ keySets, matching = true, version = '2.0', token =
       return s.zone;
     }
   }));
-  chain.deploy(NAMED.approvals, model(APPROVALS_ABI, {}, { registry: () => VALIDATOR_REGISTRY }));
+  world.approvals = chain.deploy(NAMED.approvals, model(APPROVALS_ABI, { held: {} }, {
+    registry: () => VALIDATOR_REGISTRY,
+    verdictHeld: (s, [id]) => Boolean(s.held[Number(id)])
+  }));
   chain.deploy(VALIDATOR_REGISTRY, model(VALIDATOR_REGISTRY_KEY_STORE_ABI, {}, { keyStore: () => KEY_STORE }));
   const records = {};
   if (images) {

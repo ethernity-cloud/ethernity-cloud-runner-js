@@ -1,0 +1,478 @@
+// An order without a result, and the money, over the stand-in chain with the
+// release's contracts (runnerWorld.js) whose PoX ends orders by its own
+// rules (poxModels.js: the deadlines, the late end, notice, expire, reclaim,
+// terminateOrder, withdraw): the expiry of an order past its deadline, at a
+// block 60 s of chain time past the first read beyond it, with a notice first
+// on a chain with a base fee and both within the order's gas price cap, which
+// a wallet that signs itself is given as their fee; an order whose session
+// holds a row judged by the validators first; a verdict
+// the approvals contract holds; the setting expireOrders; terminateOrder,
+// settlement, ledgerBalance, withdraw, reclaim; attachTask, which approves
+// nothing without the keys of its request or with a file nobody serves; and
+// a read of an id the PoX does not hold, which ends with the PoX's reason.
+import { test, before, after, beforeEach } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ethers } from 'ethers';
+import { CHAIN, NODE, at, newKeys, orderOf } from './helpers/orderWorld.js';
+import { KEY, POX, WALLET } from './helpers/runnerWorld.js';
+import { placeOrder, resultOrder, startOrder } from './helpers/poxModels.js';
+import { CAT } from './helpers/kubo.js';
+import { storedOf, taskKey } from './helpers/resultStandIn.js';
+import {
+  CANCEL_AFTER_SECONDS, EXPIRY_OFF, FILE_NOT_SERVED, KEYS_NOT_HELD, NoNodeError, RequestError, VALIDATORS_JUDGE, VERDICT_HELD
+} from '../runner.js';
+import { ReadReverted } from '../chainReads.js';
+import { MemoryResultKeyStore, configureResultKeyStore, openResultKeyStore } from '../resultKeyStore.js';
+import { configureHeldCache } from '../heldCache.js';
+import { plainEntry } from '../entrySeal.js';
+import { imageString } from '../suitePrefix.js';
+import { cidv1Raw } from '../ipfs.js';
+import { utf8Bytes } from '../suite2Crypto.js';
+
+const OTHER = ethers.getAddress(`0x${'44'.repeat(20)}`);
+const CAP = 2000000n;
+
+let directory = '';
+before(async () => {
+  directory = await mkdtemp(join(tmpdir(), 'etny-end-'));
+  configureHeldCache({ directory });
+});
+after(async () => {
+  configureResultKeyStore();
+  await rm(directory, { recursive: true, force: true });
+});
+beforeEach(() => configureResultKeyStore({ store: new MemoryResultKeyStore() }));
+
+// The world of order 0, PROCESSING with no start, its start time-out
+// START_TIMEOUT and the end terms' noticeSeconds NOTICE_SECONDS; on a chain
+// whose pricing answers hasBaseFee() true with the base fee `baseFee` where
+// it is given, the runner's entry of EIP-1559's fees, the order's gas price
+// cap CAP.
+const START_TIMEOUT = 60;
+const NOTICE_SECONDS = 60;
+const endOf = async (t, baseFee = null) => {
+  const o = await orderOf(t);
+  o.w.pox.state.orders[0].startTimeout = START_TIMEOUT;
+  o.w.pox.state.endTerms[1] = NOTICE_SECONDS;
+  if (baseFee !== null) {
+    o.w.chain.baseFee = baseFee;
+    o.w.pricing.state.baseFee = true;
+    o.w.pox.state.gasCap = CAP;
+    o.w.runner.entry = { ...o.w.runner.entry, eip1559: true, maxFeePerGasGwei: 1000, priorityFeeGwei: 0 };
+  }
+  o.w.chain.mine();
+  return o;
+};
+
+// [function name, maxFeePerGas or null, the time of its block or null] of
+// each transaction the wallet handed over, in order.
+const sent = (w) => [...new Set(w.chain.sent)].filter((hash) => w.chain.transactions.has(hash)).map((hash) => {
+  const tx = w.chain.transactions.get(hash);
+  return [w.chain.model(tx.to).iface.parseTransaction({ data: tx.data }).name, tx.maxFee, tx.block === null ? null : w.chain.blocks[tx.block].timestamp];
+});
+
+const dueOf = (w) => w.pox.state.orders[0].approvedAt + START_TIMEOUT + 1;
+
+// The test's clock `seconds` on with no block between, then one block at
+// that time.
+const jump = async (w, seconds) => {
+  w.chain.every = null;
+  await w.clock.sleep(seconds);
+  w.chain.every = 5;
+  w.chain.lastAuto = w.clock.now();
+  w.chain.mine();
+};
+
+// A send of the PoX's `name` with `args` by `from` in the next block, as
+// another wallet makes it.
+const another = (w, name, args, from = OTHER) => w.chain.actions.push((ctx) => w.pox.sends[name](w.pox.state, args, {
+  from: from.toLowerCase(), gasPrice: null, timestamp: ctx.timestamp, block: ctx.block, model: (address) => w.chain.model(address),
+  emit: (event, values) => ctx.emit(POX, event, values)
+}));
+
+// The time of the block of the head.
+const headTime = (w) => w.chain.blocks[w.chain.head].timestamp;
+
+test('an order whose start never comes is expired 60 s past its deadline at any gas price', async (t) => {
+  const { w, record } = await endOf(t);
+  const result = await w.runner.getResultFromOrder(record);
+  const [[name, maxFee, time], ...more] = sent(w);
+  assert.equal(more.length, 0);
+  assert.deepEqual([name, maxFee], ['expire', null]);
+  assert.ok(time >= dueOf(w) + CANCEL_AFTER_SECONDS);
+  assert.deepEqual([result.ended, result.outcome], ['it expired', 3]);
+  assert.deepEqual([result.report.row, result.report.sentAgain], ['ended', true]);
+  assert.equal(w.pox.state.ledger[WALLET.toLowerCase()], 10n ** 18n);
+});
+
+test('on a chain with a base fee a notice comes first and both within the order\'s cap', async (t) => {
+  const { w, record } = await endOf(t, 1000000n);
+  const result = await w.runner.getResultFromOrder(record);
+  const transactions = sent(w);
+  assert.deepEqual(transactions.map(([name]) => name), ['notice', 'expire']);
+  assert.ok(transactions.every(([, maxFee]) => maxFee !== null && maxFee <= CAP));
+  assert.ok(transactions[0][2] >= dueOf(w) + CANCEL_AFTER_SECONDS);
+  assert.ok(transactions[1][2] >= w.pox.state.orders[0].noticedAt + w.pox.state.endTerms[1]);
+  assert.equal(result.outcome, 3);
+});
+
+// A wallet that signs and hands over itself, as a browser wallet does, put in
+// the place of the runner's signer: it keeps each transaction it is asked
+// for and signs it with the world's key at the pending count, at the fee the
+// transaction names, else at a gas price of its own.
+const browserWallet = (w) => {
+  const wallet = {
+    asked: [],
+    async getAddress() { return WALLET; },
+    async sendUncheckedTransaction(tx) {
+      wallet.asked.push(tx);
+      const nonce = Number(BigInt(await w.provider.send('eth_getTransactionCount', [WALLET, 'pending'])));
+      const fee = tx.maxFeePerGas !== undefined
+        ? { type: 2, maxFeePerGas: tx.maxFeePerGas, maxPriorityFeePerGas: tx.maxPriorityFeePerGas }
+        : { gasPrice: tx.gasPrice ?? 1000000n };
+      const raw = await new ethers.Wallet(KEY).signTransaction({ to: tx.to, data: tx.data, nonce, gasLimit: tx.gasLimit, chainId: CHAIN, ...fee });
+      await w.provider.send('eth_sendRawTransaction', [raw]);
+      return ethers.keccak256(raw);
+    }
+  };
+  w.runner.pox.getSigner = () => wallet;
+  return wallet;
+};
+
+const FEE_FIELDS = ['type', 'gasPrice', 'maxFeePerGas', 'maxPriorityFeePerGas'];
+
+test('another signer\'s notice and expiry name the order\'s cap as their fee on a chain with a base fee', async (t) => {
+  const { w, record } = await endOf(t, 1000000n);
+  const wallet = browserWallet(w);
+  assert.equal((await w.runner.getResultFromOrder(record)).outcome, 3);
+  assert.deepEqual(sent(w).map(([name]) => name), ['notice', 'expire']);
+  assert.equal(wallet.asked.length, 2);
+  for (const tx of wallet.asked) {
+    assert.deepEqual([tx.type, tx.maxFeePerGas, tx.gasPrice], [2, CAP, undefined]);
+    assert.ok(tx.maxPriorityFeePerGas <= CAP);
+  }
+});
+
+test('on a chain without a base fee another signer\'s expiry names no fee', async (t) => {
+  const { w, record } = await endOf(t);
+  const wallet = browserWallet(w);
+  assert.equal((await w.runner.getResultFromOrder(record)).outcome, 3);
+  assert.deepEqual(sent(w).map(([name]) => name), ['expire']);
+  assert.equal(wallet.asked.length, 1);
+  assert.deepEqual(FEE_FIELDS.filter((field) => field in wallet.asked[0]), []);
+});
+
+test('a base fee above the order\'s cap is waited for and nothing is sent above it', async (t) => {
+  const { w, record } = await endOf(t, 3000000n);
+  let lowered = null;
+  w.clock.waits.push(() => {
+    if (lowered === null && headTime(w) >= dueOf(w) + 120) {
+      lowered = headTime(w);
+      w.chain.baseFee = 1500000n;
+    }
+  });
+  await w.runner.getResultFromOrder(record);
+  const transactions = sent(w);
+  assert.deepEqual(transactions.map(([name]) => name), ['notice', 'expire']);
+  assert.ok(transactions[0][2] > lowered);
+  assert.ok(transactions.every(([, maxFee]) => maxFee <= CAP));
+});
+
+test('a start after a standstill carries the gap and nothing is expired', async (t) => {
+  const { w, record, keys } = await endOf(t);
+  const { stored, resultTxt, cid } = await storedOf(keys, 0, CHAIN, POX);
+  w.kubo.serve(CAT, cid, resultTxt);
+  w.chain.every = null;
+  const standstill = headTime(w);
+  let resumed = false;
+  w.clock.waits.push((now) => {
+    if (!resumed && now >= standstill + 5 * START_TIMEOUT) {
+      resumed = true;
+      w.chain.actions.push((ctx) => {
+        startOrder(w.pox, 0, new ethers.Wallet(taskKey(keys.clientChallenge)).address, ctx);
+        resultOrder(w.pox, 0, stored, ctx);
+      });
+      w.chain.mine();
+      w.chain.every = 5;
+      w.chain.lastAuto = now;
+    }
+  });
+  const result = await w.runner.getResultFromOrder(record);
+  assert.deepEqual(sent(w), []);
+  assert.equal(result.resultValue, 'Hello, World!');
+});
+
+test('an order whose session holds a row is judged first and expired alone at its late end', async (t) => {
+  const { w, record } = await endOf(t, 1000000n);
+  const order = w.pox.state.orders[0];
+  Object.assign(order, { startedAt: order.placedAt, startBlock: 1, taskWallet: WALLET, lastOutputAt: order.placedAt, sessionStatus: 1 });
+  w.pox.state.endTerms[2] = 1200;
+  await jump(w, 7200 + 1100);
+  const due = order.placedAt + 3600 + 3600;
+  const result = await w.runner.getResultFromOrder(record);
+  const [[name, , time], ...more] = sent(w);
+  assert.equal(more.length, 0);
+  assert.equal(name, 'expire');
+  assert.ok(time >= due + 1200 + CANCEL_AFTER_SECONDS);
+  assert.ok(w.events.some(([message, level]) => message === `Order 0: ${VALIDATORS_JUDGE}` && level === 2));
+  assert.equal(result.outcome, 3);
+});
+
+test('a verdict the approvals contract holds is waited for and decides', async (t) => {
+  const { w, record } = await endOf(t);
+  w.approvals.state.held[0] = true;
+  const order = w.pox.state.orders[0];
+  Object.assign(order, { startedAt: order.placedAt, startBlock: 1, lastOutputAt: order.placedAt, sessionStatus: 1 });
+  w.pox.state.endTerms[2] = 0;
+  await jump(w, 7200 - 100);
+  const due = order.placedAt + 3600 + 3600;
+  let judged = false;
+  w.clock.waits.push(() => {
+    if (!judged && headTime(w) >= due + 120) {
+      judged = true;
+      w.chain.actions.push(() => {
+        delete w.approvals.state.held[0];
+        Object.assign(order, { status: 3, outcome: 2 });
+      });
+    }
+  });
+  const result = await w.runner.getResultFromOrder(record);
+  assert.deepEqual(sent(w), []);
+  assert.ok(w.events.some(([message]) => message === `Order 0: ${VERDICT_HELD}`));
+  assert.deepEqual([result.ended, result.outcome], ['the validators refunded the order while it ran', 2]);
+});
+
+test('an expiry another sent ends the wait and nothing is sent', async (t) => {
+  const { w, record } = await endOf(t);
+  let expired = false;
+  w.clock.waits.push(() => {
+    if (!expired && headTime(w) >= dueOf(w) + 10) {
+      expired = true;
+      another(w, 'expire', [0n]);
+    }
+  });
+  assert.equal((await w.runner.getResultFromOrder(record)).outcome, 3);
+  assert.deepEqual(sent(w), []);
+});
+
+test('a notice another sent stands and the expiry follows its time', async (t) => {
+  const { w, record } = await endOf(t, 1000000n);
+  let noticed = false;
+  w.clock.waits.push(() => {
+    if (!noticed && headTime(w) >= dueOf(w) + 10) {
+      noticed = true;
+      another(w, 'notice', [0n]);
+    }
+  });
+  await w.runner.getResultFromOrder(record);
+  const [[name, , time], ...more] = sent(w);
+  assert.equal(more.length, 0);
+  assert.equal(name, 'expire');
+  assert.ok(time >= w.pox.state.orders[0].noticedAt + w.pox.state.endTerms[1]);
+});
+
+test('with expireOrders off the wait ends naming the order as live', async (t) => {
+  const { w, record } = await endOf(t);
+  w.runner.setExpireOrders(false);
+  const error = await w.runner.getResultFromOrder(record).catch((e) => e);
+  assert.ok(error instanceof RequestError);
+  assert.equal(error.message, `${EXPIRY_OFF(0)} Request 0, order 0: attachTask(0) waits for it again.`);
+  assert.deepEqual(sent(w), []);
+  assert.equal(w.pox.state.orders[0].status, 1);
+});
+
+test('terminateOrder ends a running order of this wallet once', async (t) => {
+  const { w } = await endOf(t);
+  assert.equal(await w.runner.terminateOrder(0), true);
+  assert.ok(w.pox.state.orders[0].terminatedAt);
+  assert.deepEqual(sent(w).map(([name]) => name), ['terminateOrder']);
+  assert.equal(await w.runner.terminateOrder(0), true);
+  assert.equal(sent(w).length, 1);
+  w.pox.state.orders[0].owner = OTHER.toLowerCase();
+  w.chain.mine();
+  await assert.rejects(w.runner.terminateOrder(0), (e) => e instanceof RequestError && e.message === 'Order 0 is not of this wallet: nothing was sent.');
+  Object.assign(w.pox.state.orders[0], { owner: WALLET.toLowerCase(), status: 2, terminatedAt: 0 });
+  w.chain.mine();
+  await assert.rejects(w.runner.terminateOrder(0), (e) => e instanceof RequestError && e.message === 'Order 0 is not running (status 2): nothing was sent.');
+  assert.equal(sent(w).length, 1);
+});
+
+test('settlement reads the reader\'s settlement and the PoX\'s verdict', async (t) => {
+  const { w } = await endOf(t);
+  w.reader.state.settlements[0] = [1, 10n, 2n, 3n, 4n, 1];
+  w.pox.state.verdicts[0] = [0x10, 1234];
+  w.chain.mine();
+  assert.deepEqual(await w.runner.settlement(0), {
+    orderId: 0, hoursBilled: 1, workWei: 10n, feesWei: 2n, chainPaidWei: 3n, refundWei: 4n, outcome: 1, outcomeName: 'validated', verdictWord: 0x10, judgedAt: 1234
+  });
+});
+
+test('the ledger balance is withdrawn in part or whole and never above it', async (t) => {
+  const { w } = await endOf(t);
+  w.pox.state.ledger[WALLET.toLowerCase()] = 100n;
+  w.chain.mine();
+  assert.equal(await w.runner.ledgerBalance(), 100n);
+  assert.equal(await w.runner.withdraw(30n), 30n);
+  assert.equal(await w.runner.ledgerBalance(), 70n);
+  await assert.rejects(w.runner.withdraw(71n), (e) => e instanceof RangeError && e.message === 'The balance inside the PoX holds 70 wei, less than 71: nothing was sent.');
+  await assert.rejects(w.runner.withdraw(0), TypeError);
+  assert.equal(await w.runner.withdraw(), 70n);
+  assert.equal(await w.runner.ledgerBalance(), 0n);
+  assert.equal(await w.runner.withdraw(), 0n);
+  assert.deepEqual(sent(w).map(([name]) => name), ['withdraw', 'withdraw']);
+});
+
+test('reclaim takes back an unjudged result only from its time', async (t) => {
+  const { w } = await endOf(t);
+  w.pox.state.endTerms[2] = 1200;
+  const order = w.pox.state.orders[0];
+  w.chain.mine();
+  await assert.rejects(w.runner.reclaim(0), RequestError);
+  Object.assign(order, { status: 2, resultAt: headTime(w), resultBlock: w.chain.head });
+  w.chain.mine();
+  await assert.rejects(w.runner.reclaim(0), (e) => e instanceof RequestError && /reclaimable from/.test(e.message));
+  assert.deepEqual(sent(w), []);
+  await w.clock.sleep(1300);
+  w.reader.state.settlements[0] = [0, 0n, 0n, 0n, 10n ** 18n, 5];
+  const settled = await w.runner.reclaim(0);
+  assert.equal(order.outcome, 5);
+  assert.equal(settled.outcome, 5);
+  assert.deepEqual(sent(w).map(([name]) => name), ['reclaim']);
+});
+
+test('reclaim waits while a verdict is held, and the verdict decides', async (t) => {
+  const { w } = await endOf(t);
+  w.pox.state.endTerms[2] = 1200;
+  const order = w.pox.state.orders[0];
+  Object.assign(order, { status: 2, resultAt: headTime(w), resultBlock: w.chain.head });
+  w.approvals.state.held[0] = true;
+  await jump(w, 2000);
+  at(w, 30, () => w.chain.actions.push((ctx) => {
+    delete w.approvals.state.held[0];
+    order.outcome = 1;
+    w.pox.state.verdicts[0] = [0x10, ctx.timestamp];
+  }));
+  assert.equal((await w.runner.reclaim(0)).verdictWord, 0x10);
+  assert.deepEqual(sent(w), []);
+});
+
+// ---- attachTask ----
+
+// A request of the wallet with its strings, its keys kept in the store
+// where `kept`, its files served by the caller's API where `served`, and an
+// order of NODE placed on it `placedAgo` seconds ago, approved where
+// `approved`; the runner holds no keys of it.
+const attachable = async (t, { served = true, kept = true, placedAgo = 0, approved = false } = {}) => {
+  const { w } = await endOf(t);
+  const keys = newKeys();
+  const challenge = utf8Bytes('the challenge\'s line');
+  const payload = utf8Bytes('the sealed payload');
+  const challengeCid = cidv1Raw(challenge);
+  const payloadCid = cidv1Raw(payload);
+  if (kept) await (await w.runner.keyRing()).keep(challengeCid, keys);
+  w.kubo.serve(CAT, challengeCid, challenge);
+  if (served) w.kubo.serve(CAT, payloadCid, payload);
+  const strings = [imageString('QmSecurelockTree', 'tz', 'QmCompose', challengeCid), `v4:${payloadCid}:${'a'.repeat(64)}`, `v4::${'b'.repeat(64)}`, ''];
+  const requestId = w.pox.state.requests.length;
+  w.chain.actions.push((ctx) => {
+    w.pox.state.requests.push({
+      owner: WALLET.toLowerCase(), hours: 1, status: 0, escrow: 10n ** 18n, taken: 0n, createdAt: ctx.timestamp, createdBlock: ctx.block,
+      session: false, pinned: null, order: null, strings, arguments: []
+    });
+    ctx.emit(POX, 'DORequestData', [requestId, ...strings]);
+  });
+  w.chain.mine();
+  w.chain.actions.push((ctx) => placeOrder(w.pox, requestId, NODE, ctx.timestamp));
+  w.chain.mine();
+  const orderId = w.pox.state.orders.length - 1;
+  if (approved) Object.assign(w.pox.state.orders[orderId], { status: 1, approvedAt: w.pox.state.orders[orderId].placedAt });
+  if (placedAgo) await jump(w, placedAgo);
+  w.chain.mine();
+  return { w, keys, requestId, orderId, challengeCid, payloadCid };
+};
+
+test('attachTask without the keys of its request approves nothing', async (t) => {
+  const { w, requestId, orderId } = await attachable(t, { kept: false });
+  const error = await w.runner.attachTask(orderId).catch((e) => e);
+  assert.ok(error instanceof RequestError);
+  assert.equal(error.message, KEYS_NOT_HELD(requestId, openResultKeyStore().location()));
+  assert.deepEqual(sent(w), []);
+  assert.equal(w.pox.state.orders[orderId].status, 0);
+});
+
+test('attachTask with keys that do not open approves nothing', async (t) => {
+  const { w, requestId, orderId, challengeCid } = await attachable(t, { kept: false });
+  const keys = newKeys();
+  await openResultKeyStore().put(challengeCid, plainEntry(OTHER.toLowerCase(), keys.clientChallenge, keys.seed));
+  const error = await w.runner.attachTask(orderId).catch((e) => e);
+  assert.equal(error.message, KEYS_NOT_HELD(requestId, openResultKeyStore().location()));
+  assert.ok(w.events.some(([message]) => message.includes(`This entry is sealed for the wallet ${OTHER.toLowerCase()}`)));
+  assert.deepEqual(sent(w), []);
+  assert.equal(w.pox.state.orders[orderId].status, 0);
+});
+
+test('attachTask with a file nobody serves approves nothing', async (t) => {
+  const { w, requestId, orderId, payloadCid } = await attachable(t, { served: false });
+  const error = await w.runner.attachTask({ request: requestId }).catch((e) => e);
+  assert.ok(error instanceof RequestError);
+  assert.equal(error.message, FILE_NOT_SERVED(payloadCid, requestId));
+  assert.deepEqual(sent(w), []);
+  assert.equal(w.pox.state.orders[orderId].status, 0);
+});
+
+test('attachTask of an order placed hours ago rejects it and cancels its request', async (t) => {
+  const { w, requestId, orderId } = await attachable(t, { placedAgo: 3 * 3600 });
+  const error = await w.runner.attachTask(orderId).catch((e) => e);
+  assert.ok(error instanceof NoNodeError);
+  assert.deepEqual(sent(w).map(([name]) => name), ['rejectOrder', '_cancelDORequest']);
+  assert.equal(w.pox.state.requests[requestId].status, 2);
+});
+
+test('attachTask approves an open order and reads its result', async (t) => {
+  const { w, keys, orderId } = await attachable(t);
+  const { stored, resultTxt, cid } = await storedOf(keys, orderId, CHAIN, POX, { text: 'attached' });
+  w.kubo.serve(CAT, cid, resultTxt);
+  let posted = false;
+  w.clock.waits.push(() => {
+    if (!posted && w.pox.state.orders[orderId].status === 1) {
+      posted = true;
+      w.chain.actions.push((ctx) => {
+        startOrder(w.pox, orderId, new ethers.Wallet(taskKey(keys.clientChallenge)).address, ctx);
+        resultOrder(w.pox, orderId, stored, ctx);
+      });
+    }
+  });
+  const result = await w.runner.attachTask(orderId);
+  assert.equal(result.resultValue, 'attached');
+  assert.deepEqual(sent(w).map(([name]) => name), ['_approveOrder']);
+});
+
+// ---- a read that reverts ----
+
+test('cancelRequest of an id the PoX does not hold ends with the PoX\'s reason and sends nothing', async (t) => {
+  const { w } = await endOf(t);
+  const served = w.chain.served.length;
+  const error = await w.runner.cancelRequest(99).catch((e) => e);
+  assert.ok(error instanceof ReadReverted);
+  assert.equal(error.reason, 'The request id does not exist');
+  assert.equal(error.message, `The contract reverts the read at block ${error.block}: The request id does not exist. Nothing was sent.`);
+  assert.deepEqual(sent(w), []);
+  assert.ok(w.chain.served.slice(served).filter(([method]) => method === 'eth_call').length === 1);
+});
+
+test('a revert at a block below a head the reads read is asked again, and one at the head is the contract\'s answer', async (t) => {
+  const { w } = await endOf(t);
+  const reads = w.runner.chainReads();
+  const head = await reads.head();
+  const revert = (block) => Object.assign(new Error('execution reverted'), { code: 'CALL_EXCEPTION', reason: 'The order id does not exist', readBlock: block });
+  assert.equal(reads.reverted(revert(head.number - 1)), null);
+  assert.ok(reads.reverted(revert(head.number)) instanceof ReadReverted);
+  assert.equal(reads.reverted({ code: 'CALL_EXCEPTION', reason: null, readBlock: head.number }), null);
+  assert.equal(reads.reverted(Object.assign(new Error('header not found'), { readBlock: head.number })), null);
+  await assert.rejects(w.runner.terminateOrder(77), (e) => e instanceof ReadReverted && e.reason === 'The order id does not exist');
+  await assert.rejects(w.runner.reclaim(77), (e) => e instanceof ReadReverted && e.reason === 'The order id does not exist');
+  assert.deepEqual(sent(w), []);
+});
