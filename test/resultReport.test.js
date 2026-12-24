@@ -226,7 +226,10 @@ test('the result\'s object and a run\'s typed view are JSON\'s: JSON.stringify g
   assert.equal(await resultOf(again), null);
   const structured = again.w.runner.getStructuredResult();
   assert.deepEqual(JSON.parse(JSON.stringify(structured)), structured);
-  assert.deepEqual(Object.keys(structured), ['type', 'data', 'esr', 'raw', 'resultReading', 'resultNote', 'runBlock', 'runStartedAt', 'startRecordedAt', 'report', 'resultTold', 'resultStates']);
+  assert.deepEqual(Object.keys(structured), [
+    'type', 'data', 'esr', 'raw', 'resultReading', 'resultNote', 'runBlock', 'runStartedAt', 'startRecordedAt', 'report', 'resultTold', 'resultStates',
+    'outputsCounted', 'outputHead', 'landedAt'
+  ]);
   const cancelled = await orderOf(t);
   cancelled.w.chain.actions.push(() => Object.assign(cancelled.w.pox.state.orders[0], { status: 3, outcome: 3 }));
   const endedAnswer = await cancelled.w.runner.getResultFromOrder(cancelled.record);

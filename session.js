@@ -930,14 +930,16 @@ export class EthernityCloudSession {
 
   // The order's result read with the keys of its request
   // (runner.orderResult) once the order has ended, its session's rows read
-  // to the end, as the handle sums it up: getResultFromOrder's members, and
-  // outputsCounted, field 10 (the output rows the result counts; null where
-  // it holds no such field), unanswered, the handles of the input rows no
+  // to the end, as the handle sums it up: getResultFromOrder's members, its
+  // outputsCounted among them (field 10, the output rows the result counts;
+  // null where the stored result fails a test or the field is absent or
+  // outside its form), and unanswered, the handles of the input rows no
   // output row answers, and foldMatches, whether field 9 is the start head
-  // folded over the first outputsCounted rows (null where the result holds
-  // neither field). A field 9 of another fold is told and changes nothing
-  // else; after a termination COUNTED is told. Null where no keys of the
-  // request are held, and for a session whose start fails its test.
+  // folded over the first outputsCounted rows (null where outputsCounted is
+  // null). A field 9 of another fold is told and changes nothing else; after
+  // a termination COUNTED is told where outputsCounted is not null. Null
+  // where no keys of the request are held, and for a session whose start
+  // fails its test.
   async _summary() {
     const read = await this.runner.orderResult(this.record);
     if (read === null) return null;
@@ -952,10 +954,9 @@ export class EthernityCloudSession {
       return null;
     }
     const { answer, fields } = read;
-    const counted = fields.length > 10 && /^(0|[1-9][0-9]*)$/.test(fields[10]) ? Number(fields[10]) : null;
+    const counted = answer.outputsCounted;
     const summary = {
       ...answer,
-      outputsCounted: counted,
       unanswered: this._unanswered().map((position) => ({ orderId: id, position })),
       foldMatches: null
     };

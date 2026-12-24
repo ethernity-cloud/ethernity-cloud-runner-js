@@ -19,7 +19,9 @@ import { KeyRing, ResultKeyStoreError, mayLose, openResultKeyStore, resultKeySea
 export { configureResultKeyStore, openResultKeyStore } from './resultKeyStore.js';
 export { KeySetRefusedError } from './keySet.js';
 import { imageString, inputString, payloadString, readSuitePrefix, reservedPrefix } from './suitePrefix.js';
-import { fieldRefusal, readResult, runBlock } from './storedResult.js';
+import {
+  OUTPUTS_FIELD, OUTPUT_HEAD_FIELD, PLAIN_STATUS, SESSION_STATUS_FIELD, fieldRefusal, readResult, runBlock, statedRows
+} from './storedResult.js';
 import { ROWS_BY_NAME, rowOf, told } from './resultReport.js';
 import { resolveWalletContext } from './walletContext.js';
 import { NoStateRegistry, StateRegistry, keyHash, registryAddress } from './stateRegistry.js';
@@ -182,6 +184,10 @@ export const STARTED = "The node's enclave has started.";
 export const ENDED_UNRESULTED = { 2: 'the validators refunded the order while it ran', 3: 'it expired', 4: 'it was rejected' };
 export const STARTED_NO_PROGRAM = 'No program was started.';
 export const STARTED_LATE = (seconds) => `The program started ${seconds} s after the order's start was recorded.`;
+// What is told where a plain task's result counts output rows, or names
+// their head, otherwise than its order's session holds them: the two fields
+// as the result holds them, the session's count and head.
+export const PLAIN_COVER = (order, counted, head, outputs, sessionHead) => `Order ${order}: the result counts ${counted} output rows with the head ${head}, and the order's session holds ${outputs} with the head ${sessionHead}: its node posted a cover other than the result's. Nothing else of the result changes.`;
 // The readings of a stored result under which its signer and its tag stand,
 // and its result.txt is read.
 const TEXT_READ = [null, 'fields', 'noCode'];
@@ -261,6 +267,9 @@ const resultMembers = (answer) => ({
   report: answer.report,
   resultTold: answer.resultTold,
   resultStates: answer.resultStates,
+  outputsCounted: answer.outputsCounted,
+  outputHead: answer.outputHead,
+  landedAt: answer.landedAt,
   ...(answer.ended === undefined ? {} : { ended: answer.ended, outcome: answer.outcome })
 });
 
@@ -2236,11 +2245,12 @@ class EthernityCloudRunner extends EventTarget {
   // (resultText: resultValue and result its text, resultNote why there is
   // none). `success` where every test stands and the code is 0. The run's
   // block and the start's time (runFields), the row of the end
-  // (resultReport.rowOf: its report and resultTold, report) and the states
-  // its esr names held to the chain at the head the order's end was read at
-  // (resultStates, holdStates; [] for every result but a bound envelope)
-  // stand beside them. A figure of a member is a Number, or its decimal text
-  // where JavaScript does not write it back, and no member is a bigint.
+  // (resultReport.rowOf: its report and resultTold, report) and what the
+  // result gains of its saves (resultSaves: resultStates, outputsCounted,
+  // outputHead, landedAt; [] and three nulls on an order with no stored
+  // result and on a stored result that fails a test) stand beside them. A
+  // figure of a member is a Number, or its decimal text where JavaScript
+  // does not write it back, and no member is a bigint.
   async orderResult(record) {
     const keys = await this.foundKeys(record);
     if (!keys) {
@@ -2269,7 +2279,10 @@ class EthernityCloudRunner extends EventTarget {
       startRecordedAt: null,
       report: null,
       resultTold: null,
-      resultStates: []
+      resultStates: [],
+      outputsCounted: null,
+      outputHead: null,
+      landedAt: null
     };
     if (end.resultBlock === 0) {
       const ended = ENDED_UNRESULTED[end.outcome] || `its settlement outcome is ${end.outcome}`;
@@ -2302,8 +2315,33 @@ class EthernityCloudRunner extends EventTarget {
       ...this.report(endRow, record.orderId, reading.code)
     });
     const view = reading.why === null && code === 0 ? parseResultEnvelope(text, record.orderId, fields[3]) : textResult(text);
-    if (view.isEnvelope) answer.resultStates = await this.holdStates(record, reads, end, view);
+    Object.assign(answer, await this.resultSaves(record, reads, end, fields, reading.why === null, view));
     return { answer, view, fields };
+  }
+
+  // The four members a result gains of its saves, of the order of `record`
+  // read at its end `end` (orderEnd): resultStates, the states the esr of
+  // the bound envelope `view` names held to the chain (holdStates; [] for
+  // every other result); and of a stored result whose every test stands
+  // (`read`) the output rows its fields 10, 9 and 15 state
+  // (storedResult.statedRows: outputsCounted, outputHead, landedAt; null for
+  // each on every other result). On a plain task's result (field 11
+  // PLAIN_STATUS) fields 10 and 9 are held to sessionOf's outputs and
+  // outputHead at end.head: the PoX took the result with that cover, and a
+  // difference, a field outside its form among them, is told at WARNING
+  // (PLAIN_COVER) and changes nothing else.
+  async resultSaves(record, reads, end, fields, read, view) {
+    const rows = read ? statedRows(fields) : { outputsCounted: null, outputHead: null, landedAt: null };
+    if (read && fields[SESSION_STATUS_FIELD] === PLAIN_STATUS) {
+      const pox = record.poxContract.getContract();
+      const session = await this.polled(() => reads.call(end.head, pox, 'sessionOf', record.orderId));
+      const outputs = Number(session[4]);
+      const head = String(session[10]).slice(2).toLowerCase();
+      if (rows.outputsCounted !== outputs || rows.outputHead !== head) {
+        this.dispatchECEvent(PLAIN_COVER(record.orderId, fields[OUTPUTS_FIELD], fields[OUTPUT_HEAD_FIELD], outputs, head), ECLog.WARNING);
+      }
+    }
+    return { resultStates: view.isEnvelope ? await this.holdStates(record, reads, end, view) : [], ...rows };
   }
 
   // The resultStates of the result of the order of `record`, its order's end
@@ -2438,9 +2476,10 @@ class EthernityCloudRunner extends EventTarget {
   // resultHash its object's CID, resultTaskCode, resultTaskCodeInt,
   // resultValue and result its text, resultReading, resultNote), the run's
   // (runBlock, runStartedAt, startRecordedAt), the end's (report, resultTold),
-  // the states its esr names held to the chain (resultStates), and on an
-  // order CANCELED with no result `ended` and `outcome`; null where no keys
-  // of the request are held.
+  // the states its esr names held to the chain (resultStates), the output
+  // rows it states (outputsCounted, outputHead, landedAt), and on an order
+  // CANCELED with no result `ended` and `outcome`; null where no keys of the
+  // request are held.
   async getResultFromOrder(record) {
     const read = await this.orderResult(record);
     return read === null ? null : read.answer;
@@ -2454,7 +2493,8 @@ class EthernityCloudRunner extends EventTarget {
    * Typed view of the last result: { type, data, esr, raw }, and of a result
    * read from the chain its members beside them (resultReading, resultNote,
    * runBlock, runStartedAt, startRecordedAt, report, resultTold,
-   * resultStates; on an order canceled with no result ended and outcome), of
+   * resultStates, outputsCounted, outputHead, landedAt; on an order canceled
+   * with no result ended and outcome), of
    * a result of the local test API resultStates beside them; null before a
    * result. Every member is JSON's: JSON.stringify gives it whole.
    */

@@ -87,6 +87,7 @@ test('a session of two exchanges and its close: the close row, the hours it is p
   assert.equal(summary.success, true);
   assert.equal(summary.result, JS_SUMMARY);
   assert.deepEqual([summary.outputsCounted, summary.unanswered, summary.foldMatches], [2, [], true]);
+  assert.deepEqual([summary.resultStates, summary.outputHead, summary.landedAt], [[], w.order().session.outputHead.slice(2), 0]);
   assert.deepEqual(JSON.parse(JSON.stringify(summary)), summary);
   assert.equal(read.length, 1);
   assert.equal(read[0].orderId, w.sr.orderId, 'the result is read with the session\'s own record');

@@ -15,11 +15,11 @@ import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
-import { NAMED, POX, WALLET } from './helpers/runnerWorld.js';
-import { commitRefused, placeOrder, resultOrder, startOrder, stateCommit } from './helpers/poxModels.js';
+import { NAMED, POX } from './helpers/runnerWorld.js';
+import { commitRefused, stateCommit } from './helpers/poxModels.js';
 import { CAT } from './helpers/kubo.js';
-import { ENCLAVE_CHALLENGE, storedOf, taskKey } from './helpers/resultStandIn.js';
-import { CHAIN, NODE, at, newKeys, orderOf, posts } from './helpers/orderWorld.js';
+import { ENCLAVE_CHALLENGE, storedOf } from './helpers/resultStandIn.js';
+import { CHAIN, at, attachableOrder, newKeys, orderOf, posts } from './helpers/orderWorld.js';
 import {
   KEY_CHAIN_COMMITS, MAX_ENTRIES, REFUSED, REPLACED, SAVED, UNSAVED, entryRefusal, versionOf, walletRefusal
 } from '../resultStates.js';
@@ -30,7 +30,6 @@ import { NO_STATE_REGISTRY } from '../stateRegistry.js';
 import { readJsonText } from '../jsonText.js';
 import { cidv1Raw } from '../ipfs.js';
 import { utf8Bytes } from '../suite2Crypto.js';
-import { imageString } from '../suitePrefix.js';
 import { ECLog, ECStatus } from '../enums.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 
@@ -275,35 +274,12 @@ test('the registry is read again at a block the answering replica does not hold'
 test('a result read after the key\'s next save gives its save as replaced', async (t) => {
   const { w } = await orderOf(t);
   const keys = newKeys();
-  const challenge = utf8Bytes('the challenge\'s line');
-  const payload = utf8Bytes('the sealed payload');
-  await (await w.runner.keyRing()).keep(cidv1Raw(challenge), keys);
-  w.kubo.serve(CAT, cidv1Raw(challenge), challenge);
-  w.kubo.serve(CAT, cidv1Raw(payload), payload);
-  const strings = [imageString('QmSecurelockTree', 'tz', 'QmCompose', cidv1Raw(challenge)), `v4:${cidv1Raw(payload)}:${'a'.repeat(64)}`, `v4::${'b'.repeat(64)}`, ''];
-  const requestId = w.pox.state.requests.length;
-  w.chain.actions.push((ctx) => {
-    w.pox.state.requests.push({
-      owner: WALLET.toLowerCase(), hours: 1, status: 0, escrow: 10n ** 18n, taken: 0n, createdAt: ctx.timestamp, createdBlock: ctx.block,
-      session: false, pinned: null, order: null, strings, arguments: []
-    });
-    ctx.emit(POX, 'DORequestData', [requestId, ...strings]);
-  });
-  w.chain.mine();
-  w.chain.actions.push((ctx) => placeOrder(w.pox, requestId, NODE, ctx.timestamp));
-  w.chain.mine();
-  const orderId = w.pox.state.orders.length - 1;
-  Object.assign(w.pox.state.orders[orderId], { status: 1, approvedAt: w.pox.state.orders[orderId].placedAt });
   const saved = cidOf('the order\'s save');
   const next = cidOf('the next save');
-  const { stored, resultTxt, cid } = await storedOf(keys, orderId, CHAIN, POX, { text: envelope([{ key: 'counter', version: 1, cid: saved, state: { n: 1 } }], { order: orderId }) });
-  w.kubo.serve(CAT, cid, resultTxt);
   commits(w, 'counter', [saved]);
-  w.chain.actions.push((ctx) => {
-    startOrder(w.pox, orderId, new ethers.Wallet(taskKey(keys.clientChallenge)).address, ctx);
-    resultOrder(w.pox, orderId, stored, ctx);
-  });
-  w.chain.mine();
+  const orderId = await attachableOrder(w, keys, (order) => storedOf(keys, order, CHAIN, POX, {
+    text: envelope([{ key: 'counter', version: 1, cid: saved, state: { n: 1 } }], { order })
+  }));
   assert.equal((await w.runner.attachTask(orderId)).resultStates[0].standing, SAVED);
   commits(w, 'counter', [next]);
   w.chain.mine(3);

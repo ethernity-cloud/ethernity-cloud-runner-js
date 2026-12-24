@@ -19,9 +19,11 @@
 // and its tag over the pointer of the CID after the transaction, its
 // twenty-two fields, then the task code. The fields of the result string are
 // read by position: closingPosition its fields 18 and 19 and runBlock its
-// field 20, on a suite-2 result of twenty-two fields or more with its tag.
+// field 20, on a suite-2 result of twenty-two fields or more with its tag,
+// and statedRows its fields 10, 9 and 15.
 import { ethers } from 'ethers';
 import { cidPointer } from './ipfs.js';
+import { numberOf } from './jsonText.js';
 import { NO_POINTER, proofKey, v6tCheck } from './proofTags.js';
 import { bytesToHex, concatBytes } from './suite2Crypto.js';
 import { generateWallet } from './utils.js';
@@ -46,12 +48,19 @@ export const ADD_RESULT_SELECTOR = Uint8Array.of(0x14, 0xe9, 0xf3, 0x84);
 // Field 20, the run's block, is read from a suite-2 result of twenty-two
 // fields or more with its tag; fields 18 and 19, the closing position, from
 // one of twenty or more; field 11 is the session's status, 0f on a plain
-// task.
+// task. Fields 10, 9 and 15 state the output rows of the order the run
+// staged (result-fields.json v6.plainTaskRows and its session request's
+// alike): their count, their head and the time the last of them landed.
 export const RUN_FIELD = 20;
 const CLOSE_FIELDS = [18, 19];
 const CLOSING_READ_FIELDS = 20;
-const SESSION_STATUS_FIELD = 11;
-const PLAIN_STATUS = '0f';
+export const SESSION_STATUS_FIELD = 11;
+export const PLAIN_STATUS = '0f';
+export const OUTPUTS_FIELD = 10;
+export const OUTPUT_HEAD_FIELD = 9;
+const LANDED_AT_FIELD = 15;
+const UINT32_MAX = 2n ** 32n - 1n;
+const HEAD_TEXT = /^[0-9a-f]{64}$/;
 
 const COLON = 0x3a;
 const isLowerHex = (c) => (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66);
@@ -270,6 +279,20 @@ export const closingPosition = (fields, sessionRequest) => {
   if (status === PLAIN_STATUS && closeBlock !== 0n) return refused(SESSION_STATUS_FIELD, 'pairWithoutSession');
   if (closeBlock === 0n) return null;
   return { closeBlock, closeRows };
+};
+
+// The output rows the result whose fields are `fields` states:
+// { outputsCounted, field 10, a plain decimal of at most 2^32 - 1;
+// outputHead, field 9, 64 lower-case hex digits; landedAt, field 15, a plain
+// decimal of at most 2^64 - 1 }, each null where its field is absent or
+// outside its form, each number by jsonText.numberOf's rule.
+export const statedRows = (fields) => {
+  const plain = (index, maximum) => (fields.length > index && fieldRefusal(fields[index], maximum) === null ? numberOf(fields[index]) : null);
+  return {
+    outputsCounted: plain(OUTPUTS_FIELD, UINT32_MAX),
+    outputHead: fields.length > OUTPUT_HEAD_FIELD && HEAD_TEXT.test(fields[OUTPUT_HEAD_FIELD]) ? fields[OUTPUT_HEAD_FIELD] : null,
+    landedAt: plain(LANDED_AT_FIELD, UINT64_MAX)
+  };
 };
 
 // Field 20, the number of the run's block (a bigint), of the result whose

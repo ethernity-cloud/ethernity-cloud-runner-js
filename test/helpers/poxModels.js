@@ -321,6 +321,17 @@ export const outputRow = (pox, orderId, row, signature, ctx) => {
   o.lastOutputAt = ctx.timestamp;
 };
 
+// A node's output rows `rows` (each a row's bytes) of the plain task's order
+// `orderId` of `pox` after its start, landed in the block of `ctx`, as the
+// PoX's addOutputWithCommits leaves them: the session's count, its output
+// head folded over them from the start head `startHead`, the block and the
+// time of the last row.
+export const plainRows = (pox, orderId, startHead, rows, ctx) => {
+  const o = pox.state.orders[Number(orderId)];
+  o.session = { outputs: 0, inputs: 0, lastOutputBlock: o.startBlock, lastInputBlock: o.startBlock, admitted: rows.length, outputHead: startHead, inputHead: ethers.ZeroHash };
+  for (const row of rows) outputRow(pox, orderId, row, '0x', ctx);
+};
+
 // A node's start of order `orderId` of `pox` (a model) with `taskWallet` in
 // the block of `ctx` (a chain action's), as the PoX's start leaves it.
 export const startOrder = (pox, orderId, taskWallet, ctx) => {
