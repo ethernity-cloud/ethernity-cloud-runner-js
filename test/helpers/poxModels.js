@@ -1,11 +1,14 @@
 // Models of the PoX 2.0 contracts for the stand-in chain (chainStandIn.js),
 // in the release's fragments (contract/abi/poxAbi.js, tokenAbi.js): the
-// token, and the PoX's requests, escrows, ledger and orders as the
+// token, the PoX's requests, escrows, ledger and orders as the
 // specification's rules have them (Ethernity20.sol addDORequestV2,
-// _approveOrder, rejectOrder, _cancelDORequest; ledger.json rules.charge).
+// _approveOrder, rejectOrder, _cancelDORequest; ledger.json rules.charge),
+// and the state registry (EnclaveStateRegistry.sol getState, commitFor).
 import { ethers } from 'ethers';
-import { POX_ABI } from '../../contract/abi/poxAbi.js';
+import { POX_ABI, STATE_REGISTRY_ABI } from '../../contract/abi/poxAbi.js';
 import { TOKEN_ABI } from '../../contract/abi/tokenAbi.js';
+import { statePointer } from '../../ipfs.js';
+import { keyHash } from '../../stateRegistry.js';
 import { Revert } from './chainStandIn.js';
 
 const ZERO = ethers.ZeroAddress;
@@ -333,6 +336,36 @@ export const resultOrder = (pox, orderId, stored, ctx) => {
     status: 2, resultAt: ctx.timestamp, resultBlock: ctx.block, resultDigest: ethers.keccak256(stored), sessionStatus: 3
   });
   ctx.emit(pox.address, 'OrderResult', [orderId, ethers.toUtf8String(stored)]);
+};
+
+// The state registry at `address`: each (enclave, key hash) its pointer's
+// kind and digest, its version and the block of its last commit (getState;
+// zeros for a key never committed), the registry's commit sequence and the
+// block of its last commit.
+export const stateRegistryModel = (address) => ({
+  iface: new ethers.Interface(STATE_REGISTRY_ABI),
+  address,
+  state: { entries: {}, sequence: 0, lastBlock: 0 },
+  views: {
+    getState: (s, [enclave, key]) => s.entries[`${low(enclave)}|${key}`] || [0, ethers.ZeroHash, 0, 0]
+  },
+  sends: {}
+});
+
+// A commit of `cid` under the key of text `key` of `wallet` that the state
+// registry `registry` (a model) takes in the block of `ctx` (a chain
+// action's), as commitFor leaves it: the version one up, the block of the
+// commit, StateCommitted naming the block of the key's commit before it (0
+// for its first) and of the registry's commit before it.
+export const stateCommit = (registry, wallet, key, cid, ctx) => {
+  const s = registry.state;
+  const { kind, digest } = statePointer(cid);
+  const held = `${low(wallet)}|${keyHash(key)}`;
+  const [, , version, previous] = s.entries[held] || [0, ethers.ZeroHash, 0, 0];
+  s.sequence += 1;
+  s.entries[held] = [kind, ethers.hexlify(digest), version + 1, ctx.block];
+  ctx.emit(registry.address, 'StateCommitted', [wallet, keyHash(key), kind, digest, version + 1, s.sequence, previous, s.lastBlock]);
+  s.lastBlock = ctx.block;
 };
 
 // A node's placement of an order on request `id` of `pox` (a model), as the

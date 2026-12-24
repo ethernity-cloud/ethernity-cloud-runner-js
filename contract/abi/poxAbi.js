@@ -2,9 +2,10 @@
 // pox-smart-contract-litvm's abi/ files: the PoX
 // (EthernityImplementationV2_2_0), the pricing (IPoxPricing, and PoxPricing's
 // hasBaseFee), the reader (IPoxReader), the matching (IPoxMatching), the
-// matching's reader (IPoxMatchReader), the image registry (ECImageRegistryV4)
-// and the approvals contract (IPoxApprovals). test/releaseAbi.test.js holds
-// each to its entry of spec/abi-selectors.json and to its ABI file.
+// matching's reader (IPoxMatchReader), the image registry (ECImageRegistryV4),
+// the approvals contract (IPoxApprovals) and the state registry
+// (EnclaveStateRegistry). test/releaseAbi.test.js holds each to its entry of
+// spec/abi-selectors.json and to its ABI file.
 
 export const POX_ABI = [
   'function VERSION() view returns (string)',
@@ -68,7 +69,8 @@ export const POX_ABI = [
   'event OrderReclaimed(uint256 indexed orderId, uint256 refundWei)',
   'event SessionStarted(uint256 indexed orderId, address taskWallet, bytes attestation)',
   'event OutputRow(uint256 indexed orderId, uint32 position, uint64 previousBlock, bytes32 previousHead, bytes row, bytes signature)',
-  'event InputRow(uint256 indexed orderId, uint32 position, uint64 previousBlock, bytes32 previousHead, bytes row)'
+  'event InputRow(uint256 indexed orderId, uint32 position, uint64 previousBlock, bytes32 previousHead, bytes row)',
+  'event CommitRefused(uint256 indexed orderId, address indexed enclave, bytes32 indexed key, uint32 position)'
 ];
 
 // The pricing's params(): one tuple, whose members the runner reads by
@@ -130,4 +132,11 @@ export const REGISTRY_ABI = [
 export const APPROVALS_ABI = [
   'function registry() view returns (address)',
   'function verdictHeld(uint256 orderId) view returns (bool)'
+];
+
+// The state registry the PoX names: a key's state, and the log of each
+// commit of a key.
+export const STATE_REGISTRY_ABI = [
+  'function getState(address enclave, bytes32 key) view returns (uint8 kind, bytes32 digest, uint64 version, uint64 committedBlock)',
+  'event StateCommitted(address indexed enclave, bytes32 indexed key, uint8 kind, bytes32 digest, uint64 version, uint256 sequence, uint64 previousKeyBlock, uint64 previousCommitBlock)'
 ];

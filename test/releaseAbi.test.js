@@ -14,7 +14,7 @@ import { abiOrSkip, specOrSkip } from './helpers/litvmSpec.js';
 import {
   APPROVALS_ABI, MATCHING_ABI, MATCH_READER_ABI, PARAM_EPOCH_SECONDS, PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS,
   POX_ABI, PRICING_ABI, READER_ABI, REGISTRY_ABI, SET_ALLOWANCE_BLOCKS, SET_ALLOWANCE_SECONDS, SET_CLAIMS, SET_EFFECT_AT,
-  SET_FILE_MAX_BYTES, SET_INPUT_BLOCKS, SET_INPUT_SECONDS, SET_MESSAGE_MAX_BYTES
+  SET_FILE_MAX_BYTES, SET_INPUT_BLOCKS, SET_INPUT_SECONDS, SET_MESSAGE_MAX_BYTES, STATE_REGISTRY_ABI
 } from '../contract/abi/poxAbi.js';
 import { TOKEN_ABI } from '../contract/abi/tokenAbi.js';
 
@@ -28,6 +28,7 @@ const FILES = {
   'IPoxMatchReader.json': '03048ce966e3a903a01784987914cddd482925434559618cce1afe81ac133af8',
   'ECImageRegistryV4.json': 'f9113c982deab8a4f74027aba71f69aa93c428f5bb80516a40129eb08ffd0bb3',
   'IPoxApprovals.json': 'c5d636fdc30dcbe9086457da2e21c8cda1246b9897c35d098076e9be20de7315',
+  'EnclaveStateRegistry.json': 'a1f1e31d2e8c9c814cb02a91bd08cbdd17b7a61fef6da1ee8282156a25c2a630',
   'IEthernityCloudERC20.json': '85b84248ae9378cad7c7e3acf4da72cf052020f415dfd7b55dfad3edd778620a'
 };
 // The selector of the testnet token's faucet(), which no file of the
@@ -42,7 +43,8 @@ const GROUPS = [
   [MATCHING_ABI, () => 'IPoxMatching.json'],
   [MATCH_READER_ABI, () => 'IPoxMatchReader.json'],
   [REGISTRY_ABI, () => 'ECImageRegistryV4.json'],
-  [APPROVALS_ABI, () => 'IPoxApprovals.json']
+  [APPROVALS_ABI, () => 'IPoxApprovals.json'],
+  [STATE_REGISTRY_ABI, () => 'EnclaveStateRegistry.json']
 ];
 
 // A parameter's name, type and components, and for an event's whether it is
@@ -104,7 +106,28 @@ test('each fragment of the release is the entry of abi-selectors.json under its 
       held += 1;
     }
   }
-  assert.equal(held, POX_ABI.length + PRICING_ABI.length + READER_ABI.length + MATCHING_ABI.length + MATCH_READER_ABI.length + REGISTRY_ABI.length + APPROVALS_ABI.length);
+  assert.equal(held, GROUPS.reduce((n, [abi]) => n + abi.length, 0));
+});
+
+test('a state\'s read, a commit\'s log and a commit the PoX passed over are the release\'s getState, StateCommitted and CommitRefused', (t) => {
+  const sel = specOrSkip(t, 'abi-selectors.json');
+  if (!sel) return;
+  const registry = new ethers.Interface(STATE_REGISTRY_ABI);
+  const fragments = [];
+  registry.forEachFunction((f) => fragments.push(f.format('sighash')));
+  registry.forEachEvent((e) => fragments.push(e.format('sighash')));
+  assert.deepEqual(fragments, ['getState(address,bytes32)', 'StateCommitted(address,bytes32,uint8,bytes32,uint64,uint256,uint64,uint64)']);
+  assert.equal(registry.getFunction('getState').selector, '0x35c88b15');
+  assert.equal(registry.getEvent('StateCommitted').topicHash, '0xa0d35c449a30092e9ff89835c15a66bd0e867b22a80bfb5bf2970d264d812254');
+  assert.equal(new ethers.Interface(POX_ABI).getEvent('CommitRefused').topicHash, '0x82f8ee419420a635316a106428b06b5ccb31657a0b5887abcec9a5cad5ce2218');
+  for (const [file, signature, value] of [
+    ['EnclaveStateRegistry.json', 'getState(address,bytes32)', '0x35c88b15'],
+    ['EnclaveStateRegistry.json', 'StateCommitted(address,bytes32,uint8,bytes32,uint64,uint256,uint64,uint64)', '0xa0d35c449a30092e9ff89835c15a66bd0e867b22a80bfb5bf2970d264d812254'],
+    ['EthernityImplementationV2_2_0.json', 'CommitRefused(uint256,address,bytes32,uint32)', '0x82f8ee419420a635316a106428b06b5ccb31657a0b5887abcec9a5cad5ce2218']
+  ]) {
+    const entry = sel.entries.find((e) => e.abi === file && e.signature === signature);
+    assert.equal(entry.selector || entry.topic0, value, signature);
+  }
 });
 
 test('the session\'s events are session-rows.json\'s, and the add\'s selector is runner-terms.json\'s', (t) => {

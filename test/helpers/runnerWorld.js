@@ -1,11 +1,12 @@
 // A whole PoX 2.0 deployment on the stand-in chain (chainStandIn.js): the
 // token, the PoX, the pricing, the reader, the matching and its reader, the
-// image registry, the approvals contract, the validators' registry and key
-// store, with the images and key sets of key-set.json; and a runner of the
-// bloxberg testnet on it whose key the program holds, its clock the test's.
+// image registry, the approvals contract, the state registry, the
+// validators' registry and key store, with the images and key sets of
+// key-set.json; and a runner of the bloxberg testnet on it whose key the
+// program holds, its clock the test's.
 import { ethers } from 'ethers';
 import { Chain, Revert, TestClock } from './chainStandIn.js';
-import { poxModel, tokenModel } from './poxModels.js';
+import { poxModel, stateRegistryModel, tokenModel } from './poxModels.js';
 import { APPROVALS_ABI, MATCHING_ABI, MATCH_READER_ABI, PRICING_ABI, READER_ABI, REGISTRY_ABI } from '../../contract/abi/poxAbi.js';
 import { KEY_STORE_ABI, VALIDATOR_REGISTRY_KEY_STORE_ABI, keySetRecordName } from '../../keySet.js';
 import EthernityCloudRunner from '../../runner.js';
@@ -138,6 +139,7 @@ export const runnerWorld = ({ keySets, matching = true, version = '2.0', token =
     registry: () => VALIDATOR_REGISTRY,
     verdictHeld: (s, [id]) => Boolean(s.held[Number(id)])
   }));
+  world.stateRegistry = chain.deploy(NAMED.stateRegistry, stateRegistryModel(NAMED.stateRegistry));
   chain.deploy(VALIDATOR_REGISTRY, model(VALIDATOR_REGISTRY_KEY_STORE_ABI, {}, { keyStore: () => KEY_STORE }));
   const records = {};
   if (images) {

@@ -134,6 +134,39 @@ export const pointerCid = (kind, digest) => {
   return codec ? `b${base32Lower(concat([Uint8Array.of(0x01, codec, 0x12, 0x20), digest]))}` : null;
 };
 
+// The head of a sha2-256 multihash: its code and its length, 32 bytes.
+const SHA256_MULTIHASH = Uint8Array.of(0x12, 0x20);
+
+// The pointer the state registry holds for the state whose CID is `cid`, by
+// the three kinds of spec/session-rows.json pointerKinds, each a CID whose
+// multihash is sha2-256: { kind, digest }, kind 1 for a CIDv0, 46 characters
+// that begin Qm, the base58btc of 34 bytes that begin 0x12 0x20, those bytes
+// encoded again being the text; kinds 2 and 3, a CIDv1 of codec raw and of
+// codec dag-pb, as cidPointer reads them; null for any other text and for
+// what is no text.
+export const statePointer = (cid) => {
+  if (typeof cid !== 'string') return null;
+  if (cid.length !== 46 || !cid.startsWith('Qm')) return cidPointer(cid);
+  let bytes;
+  try {
+    bytes = ethers.getBytes(ethers.toBeHex(ethers.decodeBase58(cid)));
+  } catch (error) {
+    return null;
+  }
+  if (bytes.length !== 34 || bytes[0] !== 0x12 || bytes[1] !== 0x20 || ethers.encodeBase58(bytes) !== cid) return null;
+  return { kind: 1, digest: bytes.slice(2) };
+};
+
+// The CID of the state pointer of `kind` (1, 2 or 3) and `digest`, in its
+// canonical spelling; null for another kind and a digest that is not 32
+// bytes.
+export const stateCid = (kind, digest) => {
+  const bytes = ethers.getBytes(digest);
+  if (bytes.length !== 32) return null;
+  if (kind === 1) return ethers.encodeBase58(concat([SHA256_MULTIHASH, bytes]));
+  return pointerCid(kind, bytes);
+};
+
 const toBytes = (data) => (data instanceof Uint8Array ? data : ethers.toUtf8Bytes(String(data)));
 
 // A read request is abandoned, and the next endpoint asked, once this long

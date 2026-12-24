@@ -22,7 +22,8 @@ import { imageString, inputString, payloadString, readSuitePrefix, reservedPrefi
 import { fieldRefusal, readResult, runBlock } from './storedResult.js';
 import { ROWS_BY_NAME, rowOf, told } from './resultReport.js';
 import { resolveWalletContext } from './walletContext.js';
-import ESRContract from './contract/operation/esrContract.js';
+import { StateRegistry, registryAddress } from './stateRegistry.js';
+import { numberOf } from './jsonText.js';
 import { StateCache, parseResultEnvelope, textResult } from './stateCache.js';
 import { CLOSED_PAID, EthernityCloudSession } from './session.js';
 import {
@@ -119,6 +120,28 @@ const typeName = (value) => {
 
 // The { to, data } of the call of `contract`'s function `name` with `args`.
 const callOf = async (contract, name, ...args) => ({ to: await contract.getAddress(), data: contract.interface.encodeFunctionData(name, args) });
+
+// Refuses a key of the esr call `call` that is no string, or the empty
+// string, before anything is read.
+const refuseKey = (call, key) => {
+  if (typeof key !== 'string' || key === '') {
+    throw new TypeError(`${call} takes a key, a string of one character or more, not ${typeof key === 'string' ? 'the empty string' : typeName(key)}`);
+  }
+};
+
+// [the head's number, the PoX's stateRegistryAddress() at that block] of the
+// PoX `pox`, read through `reads` (a ChainReads), the head first.
+const headRegistry = async (reads, pox) => {
+  const head = (await reads.head()).number;
+  return [head, await reads.call(head, pox, 'stateRegistryAddress')];
+};
+
+// The answer of an esr call of the state `state` of `wallet` (a
+// stateRegistry.StateRegistry read): { wallet, version, cid, committedBlock },
+// each number by jsonText.numberOf's rule.
+const stateAnswer = (wallet, state) => ({
+  wallet, version: numberOf(String(state.version)), cid: state.cid, committedBlock: numberOf(String(state.committedBlock))
+});
 
 // How long, in chain time from the result's time (orderResultAt), its
 // result.txt is asked for; after it the result is given with its code alone.
@@ -2327,10 +2350,13 @@ class EthernityCloudRunner extends EventTarget {
   /**
    * Cache-gated ESR read.
    *
-   * Serves state from the cache while a FREE on-chain check (getState
-   * eth_call via `registryAddress`) confirms it is current; otherwise submits
-   * one state-fetch task (the SDK's built-in `esrFetch`, or `readCode`) and
-   * refreshes the cache from its result envelope.
+   * Serves state from the cache while a FREE on-chain check (getState in the
+   * state registry the PoX names, callRegistry) confirms it is current;
+   * otherwise submits one state-fetch task (the SDK's built-in `esrFetch`, or
+   * `readCode`) and refreshes the cache from its result envelope. Outside
+   * LOCAL mode the registry is learned first, before the cache is read and
+   * before any task: a PoX that names none ends the call with
+   * stateRegistry.NoStateRegistry.
    *
    * Returns { state, version, cid, wallet, fromCache, checkedOnChain }.
    */
@@ -2341,26 +2367,24 @@ class EthernityCloudRunner extends EventTarget {
     readCode = null,
     force = false,
     trustMinVersion = null,
-    walletContext = null,
     secureLockEnclave = null,
     nodeAddress = '',
     trustedZoneEnclave = null,
     resources = null,
     options = {},
   } = {}) {
-    if (!key) throw new Error('esrRead requires a key');
-    this._esrWalletMemo = this._esrWalletMemo || {};
+    refuseKey('esrRead', key);
     const enclave = secureLockEnclave || this.secureLockEnclave;
-    let wallet = enclaveWallet || this._esrWalletMemo[enclave || ''];
+    let wallet = enclaveWallet || this.esrWallet(enclave);
+    const found = this.localMode ? null : await this.callRegistry('esrRead', registryAddress);
 
     let checkedOnChain = false;
     const cache = this._getStateCache();
-    if (!force && cache && wallet && registryAddress) {
+    if (!force && cache && wallet && found) {
       const entry = cache.get(wallet, key);
       if (entry) {
         try {
-          const esr = new ESRContract(registryAddress, walletContext || this.walletContext);
-          const onchain = await esr.getState(wallet, key);
+          const onchain = await this.readBeforeRequest(() => found.registry.state(found.block, wallet, key));
           checkedOnChain = true;
           // Prefer cid equality (content-addressed); fall back to version.
           // trustMinVersion covers the caller's own still-relaying commit:
@@ -2417,111 +2441,127 @@ class EthernityCloudRunner extends EventTarget {
     };
   }
 
-  /**
-   * Current on-chain { wallet, version, cid } for an ESR key — free (a single
-   * eth_call), no task, no gas. version 0 means never committed.
-   *
-   * `enclaveAddress` is the enclave's own address (the namespace its state
-   * lives under); when omitted, the wallet learned from previous result
-   * envelopes for this enclave is used.
-   */
-  async esrVersion({
-    key,
-    registryAddress,
-    enclaveAddress = null,
-    enclaveWallet = null,
-    walletContext = null,
-  } = {}) {
-    if (!key) throw new Error('esrVersion requires a key');
-    if (!registryAddress) throw new Error('esrVersion requires registryAddress');
-    this._esrWalletMemo = this._esrWalletMemo || {};
-    const wallet =
-      enclaveAddress || enclaveWallet || this._esrWalletMemo[this.secureLockEnclave || ''];
-    if (!wallet) {
-      throw new Error(
-        'esrVersion requires enclaveAddress (no previous run to learn it from)'
-      );
+  // The ESR wallet the results of the securelock `enclave` named last
+  // (_applyEnvelope); undefined for none.
+  esrWallet(enclave) {
+    return (this._esrWalletMemo || {})[enclave || ''];
+  }
+
+  // The state registry at `address`, the one the PoX names, read through
+  // `reads` for the esr call `call`: stateRegistry.NoStateRegistry where it
+  // is the zero address; where the caller gave `given`, an address other than
+  // it (compared without case), an Error naming the call, `given` and the
+  // PoX's registry, before any state is read and before anything is sent.
+  namedRegistry(reads, call, address, given) {
+    const named = registryAddress({ stateRegistry: address }, this.pox.requireDeployment().pox);
+    if (given !== null && given !== undefined && String(given).toLowerCase() !== named.toLowerCase()) {
+      throw new Error(`${call} was given the state registry ${given}, not ${named}, the one the PoX names: no state is read, and nothing is sent.`);
     }
-    const esr = new ESRContract(registryAddress, walletContext || this.walletContext);
-    const onchain = await esr.getState(wallet, key);
-    return { wallet, version: Number(onchain.version || 0), cid: onchain.cid || null };
+    return new StateRegistry(reads, named);
+  }
+
+  // { block, registry } of the esr call `call` outside a run: the head's
+  // number and the registry the PoX names at it (its stateRegistryAddress(),
+  // through poxReads(), tried as the reads before a request are), held by
+  // namedRegistry with the caller's `given`.
+  async callRegistry(call, given) {
+    const [pox, reads] = await this.poxReads();
+    const [block, address] = await this.readBeforeRequest(() => headRegistry(reads, pox));
+    return { block, registry: this.namedRegistry(reads, call, address, given) };
+  }
+
+  // { wallet, state } of `key` for the esr call `call` outside a run, after
+  // its refusals (a key that is no string or the empty string, a TypeError;
+  // LOCAL mode, which reads no chain; no wallet): `wallet`, else the one the
+  // results of the last run's securelock named; the state of the key in the
+  // registry the PoX names, read at the block the registry is read at
+  // (callRegistry), tried as the reads before a request are.
+  async esrState(call, key, wallet, given) {
+    refuseKey(call, key);
+    if (this.localMode) throw new Error(`${call} is not available in LOCAL mode`);
+    const of = wallet || this.esrWallet(this.secureLockEnclave);
+    if (!of) throw new Error(`${call} requires enclaveAddress (no previous run to learn it from)`);
+    const { block, registry } = await this.callRegistry(call, given);
+    return { wallet: of, state: await this.readBeforeRequest(() => registry.state(block, of, key)) };
   }
 
   /**
-   * Last accepted idempotency nonce for an ESR key — { wallet, nonce }, free
-   * (a single eth_call), no task, no gas. nonce 0 means no guarded commit was
-   * ever made.
+   * The state of an ESR key in the state registry the PoX names, read at the
+   * head and nothing sent: { wallet, version, cid, committedBlock }, version
+   * 0, cid null and block 0 for a key never committed, cid the CID of the
+   * registry's pointer (ipfs.stateCid), each number by jsonText.numberOf's
+   * rule.
    *
-   * The nonce is PUBLIC on-chain data: the registry records it next to the
-   * version, so a web3 app reads the latest accepted value here and submits
-   * the state-writing task with EXACTLY nonce + 1 -- the contract enforces
-   * the sequence strictly (1, 2, 3, ... per key; no gaps, no reuse). A
-   * duplicate or out-of-sequence submission fails with task code 36
-   * (ESR_NONCE_VIOLATION) instead of applying twice.
+   * `enclaveAddress` (or `enclaveWallet`) is the securelock's ESR wallet, the
+   * namespace its states live under; when omitted, the wallet the results of
+   * the last run's securelock named. `registryAddress`, where given, is held
+   * to the PoX's registry (namedRegistry). A PoX that names no registry ends
+   * the call with stateRegistry.NoStateRegistry, not asked again.
    */
-  async esrNonce({
-    key,
-    registryAddress,
-    enclaveAddress = null,
-    enclaveWallet = null,
-    walletContext = null,
-  } = {}) {
-    if (!key) throw new Error('esrNonce requires a key');
-    if (!registryAddress) throw new Error('esrNonce requires registryAddress');
-    this._esrWalletMemo = this._esrWalletMemo || {};
-    const wallet =
-      enclaveAddress || enclaveWallet || this._esrWalletMemo[this.secureLockEnclave || ''];
-    if (!wallet) {
-      throw new Error(
-        'esrNonce requires enclaveAddress (no previous run to learn it from)'
-      );
-    }
-    const esr = new ESRContract(registryAddress, walletContext || this.walletContext);
-    return { wallet, nonce: await esr.getNonce(wallet, key) };
+  async esrVersion({ key, enclaveAddress = null, enclaveWallet = null, registryAddress: given = null } = {}) {
+    const { wallet, state } = await this.esrState('esrVersion', key, enclaveAddress || enclaveWallet, given);
+    return stateAnswer(wallet, state);
   }
 
   /**
-   * Wait (free polling eth_calls) until the key's on-chain version is GREATER
-   * than `sinceVersion`; resolves with the fresh { wallet, version, cid }.
+   * { wallet, nonce } of an ESR key: the nonce is the version getState gives
+   * at the head (session-commits.json idempotency.rule), read as esrVersion
+   * reads it, by jsonText.numberOf's rule. The idempotency number of the
+   * key's next save is that and 1: a save under any other number ends the
+   * step or the task under task code 36, whose text names the next number.
+   */
+  async esrNonce({ key, enclaveAddress = null, enclaveWallet = null, registryAddress: given = null } = {}) {
+    const { wallet, state } = await this.esrState('esrNonce', key, enclaveAddress || enclaveWallet, given);
+    return { wallet, nonce: numberOf(String(state.version)) };
+  }
+
+  /**
+   * Waits until the version of an ESR key in the state registry the PoX
+   * names is above `sinceVersion`, and answers its state as esrVersion does.
+   * Every `pollMs` the head is read, the PoX's registry at it and the state
+   * at it; the pauses and the time-out count on the runner's clock. A read
+   * the RPC does not serve, or that a replica answers for a block it does not
+   * hold, is made again at the next interval (told at DEBUG); close() ends
+   * the wait (ECError.CLOSED), and so does a PoX that names no registry
+   * (stateRegistry.NoStateRegistry). Past `timeoutMs` it throws.
    *
-   * The intended pattern — read the version, submit the state-writing task,
-   * then wait for the commit to actually land on-chain:
-   *
-   *   const { version } = await runner.esrVersion({ key, registryAddress, enclaveAddress });
-   *   await runner.run(...);                      // task that commits state
-   *   await runner.esrWaitForVersion({ key, sinceVersion: version, registryAddress, enclaveAddress });
+   *   const { version } = await runner.esrVersion({ key, enclaveAddress });
+   *   await runner.run(...);                      // a task that saves the key
+   *   await runner.esrWaitForVersion({ key, sinceVersion: version, enclaveAddress });
    */
   async esrWaitForVersion({
-    key,
-    sinceVersion,
-    registryAddress,
-    enclaveAddress = null,
-    enclaveWallet = null,
-    walletContext = null,
-    timeoutMs = 120000,
-    pollMs = 3000,
+    key, sinceVersion, enclaveAddress = null, enclaveWallet = null, registryAddress: given = null, timeoutMs = 120000, pollMs = 3000
   } = {}) {
-    if (!key) throw new Error('esrWaitForVersion requires a key');
-    if (sinceVersion == null) throw new Error('esrWaitForVersion requires sinceVersion');
-    if (!registryAddress) throw new Error('esrWaitForVersion requires registryAddress');
-    this._esrWalletMemo = this._esrWalletMemo || {};
-    const wallet =
-      enclaveAddress || enclaveWallet || this._esrWalletMemo[this.secureLockEnclave || ''];
-    if (!wallet) {
-      throw new Error(
-        'esrWaitForVersion requires enclaveAddress (no previous run to learn it from)'
-      );
+    const call = 'esrWaitForVersion';
+    refuseKey(call, key);
+    if (this.localMode) throw new Error(`${call} is not available in LOCAL mode`);
+    if (sinceVersion == null) throw new Error(`${call} requires sinceVersion`);
+    const wallet = enclaveAddress || enclaveWallet || this.esrWallet(this.secureLockEnclave);
+    if (!wallet) throw new Error(`${call} requires enclaveAddress (no previous run to learn it from)`);
+    const since = BigInt(sinceVersion);
+    const [pox, reads] = await this.poxReads();
+    const deadline = this.clock.now() + timeoutMs / 1000;
+    // The value of a read of the wait, null where it failed (told).
+    const tried = async (read) => {
+      try {
+        return await read();
+      } catch (error) {
+        if (error.code === ECError.CLOSED) throw error;
+        this.dispatchECEvent(`The state of ${JSON.stringify(key)} was not read (${providerMessage(error)})`, ECLog.DEBUG);
+        return null;
+      }
+    };
+    for (;;) {
+      if (this.closed) throw runEnded();
+      const found = await tried(() => headRegistry(reads, pox));
+      if (found !== null) {
+        const registry = this.namedRegistry(reads, call, found[1], given);
+        const state = await tried(() => registry.state(found[0], wallet, key));
+        if (state !== null && state.version > since) return stateAnswer(wallet, state);
+      }
+      if (this.clock.now() >= deadline) throw new Error(`The state of ${JSON.stringify(key)} did not pass version ${sinceVersion} within ${timeoutMs} ms`);
+      await this.clock.sleep(pollMs / 1000);
     }
-    const esr = new ESRContract(registryAddress, walletContext || this.walletContext);
-    const advanced = await esr.waitForVersion(wallet, key, Number(sinceVersion), timeoutMs, pollMs);
-    if (advanced == null) {
-      throw new Error(
-        `ESR state for '${key}' did not advance past version ${sinceVersion} ` +
-          `within ${timeoutMs}ms`
-      );
-    }
-    const onchain = await esr.getState(wallet, key);
-    return { wallet, version: Number(onchain.version || 0), cid: onchain.cid || null };
   }
 
   // The CID of the request's payload (kind 0x02) or input (0x03), sealed to
