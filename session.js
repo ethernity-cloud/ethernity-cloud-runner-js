@@ -110,7 +110,8 @@ const LOW_ACKS = 2n ** 32n;
 // `lastBlock`, the block of the last row the state names: all rows of a block
 // in one query of that block alone (ChainReads.logsAt), then the block the
 // lowest of them names as its previousBlock, until the row at `held` is read;
-// [{ position, row, block, signature }] in position order. NotHeld where the
+// [{ position, row, block, previousBlock, signature }] in position order, the
+// signature null for an input row. NotHeld where the
 // rows are not all read, or where the head they fold `head` (the one after
 // the rows held) to is not `stateHead`: a replica behind answers a block's
 // query with fewer logs, and the walk is made again.
@@ -209,9 +210,11 @@ export class EthernityCloudSession {
   // The handle of the session of `record`'s request (runner.newRecord),
   // copied here: the chain, the PoX and the account of the request, its
   // challenge, its trustedzone's certificate and key set, the storage its
-  // files went to and the PoX it went through. It reads the runner's clock
-  // and no other field of it; it calls the runner's chainReads, sender,
-  // polled, keysOf, setInForce, getResultFromOrder and dispatchECEvent.
+  // files went to and the PoX it went through. Of the runner it reads its
+  // clock, whether it is closed and its entry's inputLimit; it calls its
+  // chainReads, sender, polled, keysOf, verifyProtocol, setInForce,
+  // trustedZoneBuilds, keySetOf, terminateOrder, orderResult and
+  // dispatchECEvent.
   constructor(runner, record) {
     this.runner = runner;
     this.record = { ...record, secureLock: { ...record.secureLock }, trustedZone: { ...record.trustedZone } };
@@ -248,9 +251,9 @@ export class EthernityCloudSession {
     this.polled = 0;
     // The read in flight (read): one at a time.
     this.reading = null;
-    // The last of this handle's sends (sendInput, close): each waits for the
-    // one before; the bytes of the sealed inputs this handle sent; the bound
-    // of a message (messageMax), read once.
+    // The last of this handle's sends (sendInput, close, terminate): each
+    // waits for the one before; the bytes of the sealed inputs this handle
+    // sent; the bound of a message (_messageMax), read once.
     this.sending = Promise.resolve();
     this.sentBytes = 0;
     this.messageMax = null;
@@ -292,10 +295,6 @@ export class EthernityCloudSession {
   _order(taskWallet) {
     const { chainId, pox } = this.record;
     return { chainId, pox, orderId: this.orderId, taskWallet };
-  }
-
-  _provider() {
-    return this.record.poxContract.getProvider();
   }
 
   // The pause between two reads of a wait: CHAIN_POLL_SECONDS of the
