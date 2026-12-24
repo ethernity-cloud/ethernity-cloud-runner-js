@@ -13,8 +13,9 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { ethers } from 'ethers';
 import { ECError, ECLog, ECStatus } from '../enums.js';
-import { NO_STORAGE, RECOVER, RequestError } from '../runner.js';
-import { CLAIMS_ON, LARGE_FILE, T3, imageKey } from '../requestTerms.js';
+import { ADD_ATTEMPTS, NO_STORAGE, RECOVER, RequestError } from '../runner.js';
+import { CLAIMS_ON, LARGE_FILE, T3, TermsRefused, imageKey } from '../requestTerms.js';
+import { SendReverted } from '../sends.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 import { entrySealed } from '../entrySeal.js';
 import { pointerCid, unixfsCid } from '../ipfs.js';
@@ -266,6 +267,79 @@ test('an allowance another run used between the approval and the add is approved
   assert.equal(w.chain.receipts.get(used[0]).status, '0x0');
   assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2', 'approve', 'addDORequestV2', '_approveOrder']);
   assert.equal(w.pox.state.requests.length, 1);
+});
+
+test('a balance inside the PoX that pays the whole escrow is drawn on alone: nothing is approved or pulled, and the allowance stands', async (t) => {
+  const w = await worldOrSkip(t);
+  if (!w) return;
+  w.pox.state.ledger[WALLET.toLowerCase()] = ESCROW + ETHER;
+  w.chain.model(TOKEN).state.allowances[ALLOWANCE] = 7n;
+  w.chain.mine();
+  assert.equal(await runOf(w), null);
+  assert.deepEqual(w.chain.sentNames(), ['addDORequestV2', '_approveOrder']);
+  assert.equal(w.pox.state.requests[0].taken, ESCROW);
+  assert.equal(w.pox.state.ledger[WALLET.toLowerCase()], ETHER);
+  assert.equal(w.chain.model(TOKEN).state.balances[WALLET.toLowerCase()], 10n ** 24n);
+  assert.equal(w.chain.model(TOKEN).state.allowances[ALLOWANCE], 7n);
+  assert.ok(!w.events.some(([message]) => message.startsWith('Approving the PoX')));
+});
+
+test('an allowance at or above what the add pulls and below the escrow is not approved again, and what the add leaves of it stands', async (t) => {
+  const w = await worldOrSkip(t);
+  if (!w) return;
+  w.pox.state.ledger[WALLET.toLowerCase()] = 2n * ETHER;
+  const pulled = ESCROW - 2n * ETHER;
+  w.chain.model(TOKEN).state.allowances[ALLOWANCE] = pulled + 5n;
+  w.chain.mine();
+  assert.ok(pulled + 5n < ESCROW);
+  assert.equal(await runOf(w), null);
+  assert.deepEqual(w.chain.sentNames(), ['addDORequestV2', '_approveOrder']);
+  assert.equal(w.chain.model(TOKEN).state.allowances[ALLOWANCE], 5n);
+  assert.equal(w.chain.model(TOKEN).state.balances[WALLET.toLowerCase()], 10n ** 24n - pulled);
+});
+
+test('on an entry whose faucet gives only below a balance, a wallet below the pull that holds that balance draws no faucet and is refused, and one that holds less draws it', async (t) => {
+  // A bid of 200 tETNY a CU-hour: an escrow above 100 tETNY.
+  const options = { v2: { maxPricePerCuHourWei: 200n * ETHER } };
+  for (const [held, draws] of [[150n * ETHER, false], [50n * ETHER, true]]) {
+    const w = await worldOrSkip(t);
+    if (!w) return;
+    w.runner.entry = { ...w.runner.entry, faucetBelow: 100 };
+    w.chain.model(TOKEN).state.balances[WALLET.toLowerCase()] = held;
+    w.chain.mine();
+    const error = await runOf(w, { options });
+    if (draws) {
+      assert.equal(error, null);
+      assert.deepEqual(w.chain.sentNames().slice(0, 3), ['faucet', 'approve', 'addDORequestV2']);
+      continue;
+    }
+    assert.ok(error instanceof TermsRefused, error && error.message);
+    const escrow = BigInt(/the escrow is (\d+) wei/.exec(error.message)[1]);
+    assert.ok(escrow > held);
+    assert.ok(error.message.includes(`the escrow is ${escrow} wei, and the wallet ${WALLET} holds 0 wei inside the PoX and ${held} wei of tETNY: a transfer of ${escrow - held} wei of tETNY or more covers it`), error.message);
+    assert.deepEqual(w.chain.sentNames(), []);
+  }
+});
+
+test('an add reverted three times, the funds moved between the tries, ends the run with the third\'s error and is not tried a fourth time', async (t) => {
+  const w = await worldOrSkip(t);
+  if (!w) return;
+  const adds = [];
+  w.chain.sendHooks.push((hash, handed, tx) => {
+    // Each add, once handed over: another run of the wallet has used the allowance.
+    if (handed === 0 && w.pox.iface.parseTransaction({ data: tx.data }).name === 'addDORequestV2') {
+      adds.push(hash);
+      w.chain.model(TOKEN).state.allowances[ALLOWANCE] = 0n;
+    }
+    return null;
+  });
+  const error = await runOf(w);
+  assert.ok(error instanceof SendReverted, error && error.message);
+  assert.equal(error.transactionHash, adds[2]);
+  assert.equal(ADD_ATTEMPTS, 3);
+  assert.equal(adds.length, ADD_ATTEMPTS);
+  assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2', 'approve', 'addDORequestV2', 'approve', 'addDORequestV2']);
+  assert.deepEqual(w.pox.state.requests, []);
 });
 
 test('an escrow above options.v2.escrowWei is refused', async (t) => {
