@@ -8,19 +8,15 @@
 // chain time, the approval while the order's end lies far enough ahead and
 // the rejection otherwise. What follows the approval is a later step's: the
 // wait for the result and its reading stand in for themselves here.
-import { test, before, after, beforeEach } from 'node:test';
+import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { ECError, ECLog, ECStatus } from '../enums.js';
 import { NO_STORAGE, RECOVER, RequestError } from '../runner.js';
 import { CLAIMS_ON, LARGE_FILE, T3, imageKey } from '../requestTerms.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 import { entrySealed } from '../entrySeal.js';
-import { configureHeldCache, openHeldCache } from '../heldCache.js';
 import { pointerCid, unixfsCid } from '../ipfs.js';
 import { placeOrder } from './helpers/poxModels.js';
 import { COMPOSE_CID, IMAGE_CID, NAMED, POX, SECURELOCK, TOKEN, TRUSTEDZONE, WALLET, parameterSet, runnerWorld } from './helpers/runnerWorld.js';
@@ -34,16 +30,7 @@ import { specOrSkip } from './helpers/litvmSpec.js';
 const ESCROW = 5_850_000_000_000_000_000n + 10n ** 15n;
 const ALLOWANCE = `${WALLET.toLowerCase()}|${POX.toLowerCase()}`;
 
-let heldDirectory = '';
-before(async () => {
-  heldDirectory = await mkdtemp(join(tmpdir(), 'etny-flow-held-'));
-  configureHeldCache({ directory: heldDirectory });
-});
-after(async () => {
-  configureResultKeyStore();
-  configureHeldCache();
-  await rm(heldDirectory, { recursive: true, force: true });
-});
+after(() => configureResultKeyStore());
 beforeEach(() => configureResultKeyStore({ store: new MemoryResultKeyStore() }));
 
 // The block of the first transaction that called `name`.
@@ -485,16 +472,6 @@ test('an error after the add carries the request and its order and says how the 
   assert.deepEqual([error.doRequestId, error.orderId], [0, 0]);
   assert.equal(error.message, `The approval broke. Request 0 holds its escrow: ${RECOVER}`);
   assert.ok(RECOVER.includes('runner.cancelRequest(id)') && RECOVER.includes('attachSession(orderId)'));
-});
-
-test('the held cache is empty after a second run of the same code', async (t) => {
-  const w = await worldOrSkip(t);
-  if (!w) return;
-  assert.equal(await runOf(w, { options: { ...OPTIONS, inputData: 'the input' } }), null);
-  assert.equal(await runOf(w, { options: { ...OPTIONS, inputData: 'the input' } }), null);
-  assert.equal(w.pox.state.requests.length, 2);
-  assert.deepEqual(await openHeldCache().entries(), []);
-  assert.equal(w.kubo.added.length, 6);
 });
 
 test('a run whose wallet signs the text of the keys differently sends no request until the seal none is chosen', async (t) => {

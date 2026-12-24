@@ -7,19 +7,15 @@
 // typed and the string view of a json result: whole numbers, 1.0, a byte
 // order mark, NaN and an ecld that is no number; the runner's log of a
 // failed program and the state cache's default.
-import { test, before, after, beforeEach } from 'node:test';
+import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import { runOf, worldOrSkip } from './helpers/flowWorld.js';
 import { ENVELOPE_MAX_DEPTH, StateCache, envelopeBound, envelopeMembers, parseResultEnvelope } from '../stateCache.js';
 import { numberIs, readJsonText } from '../jsonText.js';
 import { ECLog } from '../enums.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
-import { configureHeldCache } from '../heldCache.js';
 import EthernityCloudRunner from '../runner.js';
 
 const ORDER = 4101;
@@ -29,15 +25,7 @@ const CHALLENGE = 'c'.repeat(20);
 const NO_ENVELOPE = ['plain text', '5', 'deep 900', 'deep 3000', 'ecld true', 'NaN data', 'BOM', 'ecld twice', 'array', 'esr, deep 3000'];
 const ESR = `"esr":{"wallet":"0x${'ab'.repeat(20)}","entries":[],"commits":[{"a":1}]}`;
 
-let directory = '';
-before(async () => {
-  directory = await mkdtemp(join(tmpdir(), 'etny-envelope-'));
-  configureHeldCache({ directory });
-});
-after(async () => {
-  configureResultKeyStore();
-  await rm(directory, { recursive: true, force: true });
-});
+after(() => configureResultKeyStore());
 beforeEach(() => configureResultKeyStore({ store: new MemoryResultKeyStore() }));
 
 // The text of a case the file gives by its length and SHA-256 alone.

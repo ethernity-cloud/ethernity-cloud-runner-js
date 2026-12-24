@@ -10,11 +10,8 @@
 // settlement, ledgerBalance, withdraw, reclaim; attachTask, which approves
 // nothing without the keys of its request or with a file nobody serves; and
 // a read of an id the PoX does not hold, which ends with the PoX's reason.
-import { test, before, after, beforeEach } from 'node:test';
+import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { CHAIN, NODE, at, newKeys, orderOf } from './helpers/orderWorld.js';
 import { KEY, POX, WALLET } from './helpers/runnerWorld.js';
@@ -26,7 +23,6 @@ import {
 } from '../runner.js';
 import { ReadReverted } from '../chainReads.js';
 import { MemoryResultKeyStore, configureResultKeyStore, openResultKeyStore } from '../resultKeyStore.js';
-import { configureHeldCache } from '../heldCache.js';
 import { plainEntry } from '../entrySeal.js';
 import { imageString } from '../suitePrefix.js';
 import { cidv1Raw } from '../ipfs.js';
@@ -35,15 +31,7 @@ import { utf8Bytes } from '../suite2Crypto.js';
 const OTHER = ethers.getAddress(`0x${'44'.repeat(20)}`);
 const CAP = 2000000n;
 
-let directory = '';
-before(async () => {
-  directory = await mkdtemp(join(tmpdir(), 'etny-end-'));
-  configureHeldCache({ directory });
-});
-after(async () => {
-  configureResultKeyStore();
-  await rm(directory, { recursive: true, force: true });
-});
+after(() => configureResultKeyStore());
 beforeEach(() => configureResultKeyStore({ store: new MemoryResultKeyStore() }));
 
 // The world of order 0, PROCESSING with no start, its start time-out

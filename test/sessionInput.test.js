@@ -1,139 +1,198 @@
-// The inputs and the close a suite-2 session writes: each input sealed to the
-// trustedzone's suite-2 key as an envelope of kind 0x04 naming the order,
-// delivered through the intake, and its input row of version 2 (114 bytes,
-// 0x03, the seq, the order, the input's SHA-256, the pointer of the sealed
-// object and the tag under the order's proof key and the start's task
-// wallet); an input of up to 260,432 bytes is one raw block (kind 2), a
-// larger one a UnixFS tree (kind 3) (MATCHING-DESIGN.md D311); a reattached
-// session resumes its seq from the input rows on chain; the close row is 0x02
-// and the order. The chain and the intake are stand-ins.
-import { test, before, after } from 'node:test';
+// The inputs a suite-2 session writes: each sealed to the trustedzone's
+// suite-2 key as an envelope of kind 0x04 naming the order, added to the
+// caller's own IPFS API under the CID the runner gives its bytes before its
+// row is sent, and its input row of version 2 (114 bytes, 0x03, the seq the
+// enclave expects, the order, the checksum of its plaintext, the pointer of
+// its sealed object and the tag under the order's proof key and the start's
+// task wallet) sent through the runner's sender; the handle the order and
+// the row's position; what refuses an input before anything is sent. The
+// chain is the stand-in (test/helpers/sessionWorld.js), its PoX's addInput
+// the contract's; the API is the Kubo stand-in (kubo.js).
+import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
-import { sessionChain } from './helpers/sessionChain.js';
+import { sessionWorld, texts } from './helpers/sessionWorld.js';
+import { KEY, TOKEN } from './helpers/runnerWorld.js';
 import EthernityCloudRunner from '../runner.js';
+import { TermsRefused } from '../requestTerms.js';
 import * as ipfs from '../ipfs.js';
-import { configureHeldCache } from '../heldCache.js';
-import { configureResultKeyStore } from '../resultKeyStore.js';
 import { bytesToHex, hexToBytes, readBe, sha256, utf8Bytes } from '../suite2Crypto.js';
-import { EthernityCloudSession } from '../session.js';
+import {
+  DEFAULT_MESSAGE_MAX_BYTES, EthernityCloudSession, MAX_SESSION_MESSAGES, NO_INPUT_STORAGE, SEND_CUTOFF_SECONDS, SESSION_BYTES, SessionError, sizeText
+} from '../session.js';
+import { inputRow, inputChecksum } from '../sessionRows.js';
 import { inputTagMessage, proofKey, tagVerifies } from '../proofTags.js';
-import { closeRow } from '../sessionRows.js';
 
-const INTAKE = 'https://intake.invalid';
-const delivered = {};
-const networkFetch = globalThis.fetch;
-let directory = '';
-
-before(async () => {
-  directory = await mkdtemp(join(tmpdir(), 'etny-held-'));
-  configureHeldCache({ directory });
-  globalThis.fetch = async (url, init = {}) => {
-    const cid = String(url).split('/').pop();
-    delivered[cid] = Uint8Array.from(init.body);
-    return new Response('{}', { status: 200 });
-  };
-});
-
-// The storage of the sessions under test: the intake, its deliveries
-// recorded in `delivered`.
-const storage = new ipfs.Storage();
-storage.initializeIntake('bloxberg_testnet', INTAKE);
-
-after(async () => {
-  globalThis.fetch = networkFetch;
-  configureResultKeyStore();
-  await rm(directory, { recursive: true, force: true });
-});
-
-// A started session of suite2Session's start on a runner whose trustedzone
-// key set is key-set.json's trustedzone image's.
-const inputSession = async (t) => {
+// A started session of suite2Session's start, its trustedzone's key set
+// key-set.json's trustedzone image's, admitting `admitted` rows.
+const inputSession = async (t, { admitted = 16, start = true } = {}) => {
   const sr = specOrSkip(t, 'session-rows.json');
   if (!sr) return null;
   const ks = specOrSkip(t, 'key-set.json');
   const keyPem = specOrSkip(t, 'capability-record.json').trustedzoneKey.publicKeyPem;
-  const chain = sessionChain({ orderId: sr.orderId, pox: sr.pox, taskWallet: sr.session.taskWallet, attestation: sr.suite2Session.start.attestation });
-  chain.start();
-  const runner = new EthernityCloudRunner('LOCAL');
-  runner.dispatchECEvent = () => {};
-  const record = {
-    ...runner.newRecord({ session: true }),
-    storage,
-    chainId: 31337n,
-    pox: sr.pox,
-    account: '0xF79648481c486406F0872401bDCfdA2d6152a6E1',
-    orderId: sr.orderId,
-    challenge: { line: null, cid: null, digest: new Uint8Array(32).fill(5) },
-    trustedZone: { name: null, imageHash: null, certificate: keyPem, keySet: { publicKey: hexToBytes(ks.vectors.images.trustedzone.publicKey), keyVersion: 1 } },
-    poxContract: { getProvider: () => chain.provider, getContract: () => ({ _getOrder: async () => ['0x', '0x', 1n, 1n, 1n] }) },
-    clientChallenge: sr.suite2Session.challenge,
-    seed: new Uint8Array(32)
-  };
-  const attach = async () => {
-    const session = new EthernityCloudSession(runner, record);
-    session.sessions = chain.contract;
-    session.proofKey = await proofKey(sr.suite2Session.challenge);
-    session.deadline = Date.now() + 3600 * 1000;
-    session.doReq = 3;
-    session.inputSeq = await session._countMyInputs();
-    return session;
-  };
-  const order = { chainId: sr.chainId, pox: sr.pox, orderId: sr.orderId, taskWallet: sr.session.taskWallet };
-  return { sr, chain, attach, order, key: await proofKey(sr.suite2Session.challenge) };
+  const keySet = { publicKey: hexToBytes(ks.vectors.images.trustedzone.publicKey), keyVersion: 1 };
+  const w = await sessionWorld(t, { sr, keyPem, keySet, admitted });
+  if (start) {
+    w.start();
+    w.mine();
+  }
+  w.sr = sr;
+  w.key = await proofKey(sr.suite2Session.challenge);
+  w.order = { chainId: sr.chainId, pox: sr.pox, orderId: sr.orderId, taskWallet: sr.session.taskWallet };
+  // The input rows of the order on the chain, as bytes.
+  w.rows = () => w.chain.blocks.flatMap((b) => b.logs)
+    .map((log) => { try { return w.pox.iface.parseLog(log); } catch (e) { return null; } })
+    .filter((parsed) => parsed && parsed.name === 'InputRow').map((parsed) => ethers.getBytes(parsed.args.row));
+  return w;
 };
 
-test('an input is sealed as kind 0x04 for its order and written as an input row of version 2 with its tag', async (t) => {
-  const s = await inputSession(t);
-  if (!s) return;
-  const { sr, chain, attach, order, key } = s;
-  const session = await attach();
-  assert.equal(await session.sendInput('hello'), 0);
-  assert.equal(await session.sendInput('again'), 1);
-  const rows = chain.logs.InputRow.map((l) => ethers.getBytes(l.args.row));
+test('the figures of a session\'s inputs are the specification\'s', (t) => {
+  const sr = specOrSkip(t, 'session-rows.json');
+  const vw = specOrSkip(t, 'verdict-word.json');
+  if (!sr || !vw) return;
+  const figure = (name) => sr.times.figures.find((f) => f.name === name);
+  assert.equal(MAX_SESSION_MESSAGES, figure('maxMessages').count);
+  assert.equal(SEND_CUTOFF_SECONDS, figure('inputCutoff').seconds);
+  const whole = (text) => Number(text.replace(/,/g, ''));
+  assert.equal(DEFAULT_MESSAGE_MAX_BYTES, whole(/\(([\d,]+) where there is none\)/.exec(vw.memberRecords.sessionFiles.rule)[1]));
+  assert.equal(SESSION_BYTES, whole(/beyond ([\d,]+) bytes of the order's inputs together/.exec(sr.suite2Inputs.served)[1]));
+});
+
+test('an input is sealed as kind 0x04 for its order, added to the caller\'s API under its row\'s CID, and written as an input row of version 2', async (t) => {
+  const w = await inputSession(t);
+  if (!w) return;
+  assert.deepEqual(await w.session.sendInput('hello'), { orderId: w.sr.orderId, position: 0 });
+  assert.deepEqual(await w.session.sendInput('again'), { orderId: w.sr.orderId, position: 1 });
+  const rows = w.rows();
   assert.equal(rows.length, 2);
+  const files = w.kubo.files();
   for (const [seq, text] of [[0, 'hello'], [1, 'again']]) {
     const row = rows[seq];
     assert.equal(row.length, 114);
     assert.equal(row[0], 0x03);
     assert.equal(readBe(row, 1, 8), BigInt(seq));
-    assert.equal(readBe(row, 9, 8), BigInt(sr.orderId));
-    assert.equal(bytesToHex(row.subarray(17, 49)), bytesToHex(await sha256(utf8Bytes(text))));
+    assert.equal(readBe(row, 9, 8), BigInt(w.sr.orderId));
+    assert.equal(bytesToHex(row.subarray(17, 49)), bytesToHex(await inputChecksum(utf8Bytes(text))));
     assert.equal(row[49], 2);
     const cid = ipfs.pointerCid(2, row.subarray(50, 82));
-    const envelope = delivered[cid];
-    assert.ok(envelope, 'the intake received the sealed input under the row\'s CID');
+    const envelope = files.get(cid);
+    assert.ok(envelope, 'the caller\'s API took the sealed input under the row\'s CID');
     assert.equal(bytesToHex(await sha256(envelope)), bytesToHex(row.subarray(50, 82)));
     assert.equal(envelope[12], 0x04);
-    assert.equal(readBe(envelope, 17, 8), BigInt(sr.orderId));
-    assert.ok(await tagVerifies(key, inputTagMessage(order, row), row.subarray(82)));
+    assert.equal(readBe(envelope, 17, 8), BigInt(w.sr.orderId));
+    assert.ok(await tagVerifies(w.key, inputTagMessage(w.order, row), row.subarray(82)));
   }
-  const reattached = await attach();
-  assert.equal(reattached.inputSeq, 2, 'a reattached session resumes its seq');
+  const another = await EthernityCloudSession.create(w.runner, w.record);
+  assert.deepEqual(await another.sendInput('third'), { orderId: w.sr.orderId, position: 2 });
+  assert.equal(readBe(w.rows()[2], 1, 8), 2n, 'a handle made later writes the seq after the order\'s rows');
 });
 
 test('an input of 260,432 bytes is one raw block (kind 2); one byte more is a UnixFS tree (kind 3)', async (t) => {
-  const s = await inputSession(t);
-  if (!s) return;
-  const { chain, attach } = s;
-  const session = await attach();
-  await session.sendInput('a'.repeat(260432));
-  await session.sendInput('a'.repeat(260433));
-  const kinds = chain.logs.InputRow.map((l) => ethers.getBytes(l.args.row)[49]);
-  assert.deepEqual(kinds, [2, 3]);
+  const w = await inputSession(t);
+  if (!w) return;
+  await w.session.sendInput('a'.repeat(260432));
+  await w.session.sendInput('a'.repeat(260433));
+  assert.deepEqual(w.rows().map((row) => row[49]), [2, 3]);
 });
 
-test('the close row is 0x02 and the order', async (t) => {
-  const s = await inputSession(t);
-  if (!s) return;
-  const { sr, chain, attach } = s;
-  const session = await attach();
-  assert.equal(await session.close(false), null);
-  const rows = chain.logs.InputRow.map((l) => ethers.hexlify(l.args.row));
-  assert.deepEqual(rows, [ethers.hexlify(closeRow(sr.orderId))]);
-  await assert.rejects(session.sendInput('late'), /session is closed/);
+test('an input sent before the start waits for it', async (t) => {
+  const w = await inputSession(t, { start: false });
+  if (!w) return;
+  const at = w.clock.now() + 20;
+  let started = false;
+  w.clock.waits.push((now) => {
+    if (now >= at && !started) {
+      started = true;
+      w.start();
+    }
+  });
+  assert.deepEqual(await w.session.sendInput('early'), { orderId: w.sr.orderId, position: 0 });
+  assert.ok(w.clock.now() >= at);
+});
+
+test('two rows bought and two inputs: the second input is refused, the close row\'s place kept', async (t) => {
+  const w = await inputSession(t, { admitted: 2 });
+  if (!w) return;
+  await w.session.sendInput('one');
+  await assert.rejects(w.session.sendInput('two'), (e) => e instanceof SessionError && e.reason === 'rows-used' && /the rows of this purchase are used/.test(e.message));
+  assert.equal(w.rows().length, 1);
+});
+
+test('a row outside the layouts (answered with code 50) takes no seq: the input after it carries the seq expected', async (t) => {
+  const w = await inputSession(t);
+  if (!w) return;
+  w.input(hexToBytes(w.sr.session.inputs[0].row));
+  w.mine();
+  assert.deepEqual(await w.session.sendInput('after'), { orderId: w.sr.orderId, position: 1 });
+  assert.equal(readBe(w.rows()[1], 1, 8), 0n);
+});
+
+test('an answer to an input\'s send that is lost leaves one row', async (t) => {
+  const w = await inputSession(t);
+  if (!w) return;
+  w.chain.lostAnswers = 1;
+  assert.deepEqual(await w.session.sendInput('once'), { orderId: w.sr.orderId, position: 0 });
+  assert.equal(w.rows().length, 1);
+});
+
+test('an API that answers another CID, and one that takes no add for ten minutes: no row', async (t) => {
+  const w = await inputSession(t);
+  if (!w) return;
+  w.kubo.answers = ['bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'];
+  await assert.rejects(w.session.sendInput('named otherwise'), (e) => e instanceof ipfs.StorageRefused && /the pointer rule gives them/.test(e.message));
+  w.kubo.answers = Array(200).fill(500);
+  await assert.rejects(w.session.sendInput('not taken'), (e) => e instanceof ipfs.StorageRefused && /took no add for 600 s/.test(e.message));
+  assert.equal(w.rows().length, 0);
+});
+
+test('an input inside the last SEND_CUTOFF_SECONDS of the order: nothing is sent', async (t) => {
+  const w = await inputSession(t);
+  if (!w) return;
+  w.mine(w.session.end - SEND_CUTOFF_SECONDS - w.clock.now());
+  await assert.rejects(w.session.sendInput('late'), (e) => e instanceof SessionError && /gets a late notice, and nothing was sent/.test(e.message));
+  assert.equal(w.rows().length, 0);
+});
+
+test('past MAX_SESSION_MESSAGES inputs of the order, counted over its rows, nothing is sent', async (t) => {
+  const w = await inputSession(t, { admitted: MAX_SESSION_MESSAGES + 4 });
+  if (!w) return;
+  for (let seq = 0; seq < MAX_SESSION_MESSAGES; seq += 1) {
+    w.input(await inputRow({ seq, checksum: await inputChecksum(utf8Bytes(`input ${seq}`)), kind: 2, digest: await sha256(utf8Bytes(`object ${seq}`)), key: w.key, order: w.order }));
+  }
+  w.mine();
+  await assert.rejects(w.session.sendInput('one more'), (e) => e instanceof SessionError && /holds its 256 messages/.test(e.message));
+  assert.equal(w.rows().length, MAX_SESSION_MESSAGES);
+});
+
+test('a message above messageMaxBytes of the set in force is told and sent; past SESSION_BYTES together is told', async (t) => {
+  const w = await inputSession(t);
+  if (!w) return;
+  w.chain.model(w.record.contracts.matching).state.sets[0][30] = 1000;
+  w.mine();
+  await w.session.sendInput('x'.repeat(2000));
+  assert.match(texts(w), /This message of \d+ bytes is above the 1000 bytes the validators check: if it does not reach the program, the session is paid for up to its end\./);
+  assert.equal(w.rows().length, 1);
+  assert.equal(sizeText(10, 100, 5), 'This message of 10 bytes is above the 5 bytes the validators check: if it does not reach the program, the session is paid for up to its end.');
+  assert.equal(sizeText(10, 100, 50), null);
+});
+
+test('without an IPFS API of the caller\'s own no input is sent', async (t) => {
+  const w = await inputSession(t);
+  if (!w) return;
+  const intake = new ipfs.Storage(w.clock);
+  intake.initializeIntake('bloxberg_testnet');
+  w.session.record.storage = intake;
+  await assert.rejects(w.session.sendInput('nowhere'), (e) => e instanceof SessionError && e.message === NO_INPUT_STORAGE);
+  assert.equal(w.rows().length, 0);
+});
+
+test('a session whose request buys fewer than two rows in each direction is refused before anything is sent', async () => {
+  const runner = new EthernityCloudRunner(TOKEN, { privateKey: KEY, provider: { getNetwork: async () => ({ chainId: 8995n }) } });
+  runner.dispatchECEvent = () => {};
+  await runner.initializeStorage('http://127.0.0.1:9');
+  await assert.rejects(
+    runner.runSession({ execution: { durationHours: 1 } }, 'demo', 'code', '', null, { v2: { relaysPerHour: 1 } }),
+    (e) => e instanceof TermsRefused && /1 x 1 = 1 here, and a session takes 2 at least/.test(e.message)
+  );
 });

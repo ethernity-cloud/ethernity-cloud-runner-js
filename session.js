@@ -1,15 +1,16 @@
 import { ethers } from 'ethers';
 import * as ipfsClient from './ipfs.js';
-import { delay, queryFilterChunked, waitForReceipt, withGasHeadroom } from './utils.js';
-import { KIND } from './suite2Envelope.js';
-import { sha256, utf8Bytes } from './suite2Crypto.js';
+import { delay, waitForReceipt, withGasHeadroom } from './utils.js';
+import { KIND, sealEnvelope } from './suite2Envelope.js';
+import { utf8Bytes } from './suite2Crypto.js';
 import { proofKey } from './proofTags.js';
 import { openResultKeyStore } from './resultKeyStore.js';
 import { OUTPUT_OBJECT_MAX_BYTES, readOutputObject } from './outputSeal.js';
 import {
-  INPUT_ROW_BYTES, INPUT_ROW_VERSION, closeRow, foldHead, inputRow, readOutputRow, startCheck, startHead
+  closeRow, foldHead, inputChecksum, inputRow, readInputRow, readOutputRow, startCheck, startHead
 } from './sessionRows.js';
 import { CHAIN_POLL_SECONDS, NotHeld } from './chainReads.js';
+import { SET_MESSAGE_MAX_BYTES } from './contract/abi/poxAbi.js';
 import { ECError, ECLog, taskStatusName } from './enums.js';
 
 /**
@@ -41,10 +42,34 @@ import { ECError, ECLog, taskStatusName } from './enums.js';
 // it wait with it. The figure is this runner's: the node pins the object in
 // the background, and the gateways may lag the row.
 export const OBJECT_WAIT_SECONDS = 600;
+// The most messages of a session: its own inputs in their sequence and its
+// replays (session-rows.json times.figures maxMessages); the trustedzone ends
+// a session past them as flooded.
 export const MAX_SESSION_MESSAGES = 256;
-// Mirror of the enclave's input-acceptance margin (M3): sending inside this
-// window would only earn a signed 'late' notice, so refuse client-side.
+// The seconds before the order's end from which an input row is answered
+// with a late notice (session-rows.json times.figures inputCutoff): from
+// then on no input is sent.
 export const SEND_CUTOFF_SECONDS = 600;
+// The bound of a message where no parameter set is in force at the order's
+// approval, and of a session's inputs together, which the validators check
+// (verdict-word.json memberRecords.sessionFiles, session-rows.json
+// suite2Inputs.served): above them an input is at its requester's risk.
+export const DEFAULT_MESSAGE_MAX_BYTES = 20971520;
+export const SESSION_BYTES = 1073741824;
+// What a session's input is refused with where no IPFS API of the caller's
+// own is set.
+export const NO_INPUT_STORAGE = "No IPFS API of the caller's own is set: a session's inputs are added to a Kubo RPC API the caller names " +
+  'with initializeStorage(url, undefined, undefined, token), and no payload intake serves a network of this release. Nothing was sent.';
+
+// What is told of a sealed input of `bytes` before it is sent, null where
+// the validators check it whole: above `messageMax`, the bound of a message,
+// or above `left`, what SESSION_BYTES leaves of the session's inputs.
+export const sizeText = (bytes, messageMax, left) => {
+  let bound = null;
+  if (bytes > messageMax) bound = messageMax;
+  else if (bytes > left) bound = Math.max(0, left);
+  return bound === null ? null : `This message of ${bytes} bytes is above the ${bound} bytes the validators check: if it does not reach the program, the session is paid for up to its end.`;
+};
 
 // A session's refusal, or the end of a wait for an answer that cannot come:
 // `reason` rows-used, terminated, closed or program-ended where the wait
@@ -170,9 +195,9 @@ export class EthernityCloudSession {
   // The handle of the session of `record`'s request (runner.newRecord),
   // copied here: the chain, the PoX and the account of the request, its
   // challenge, its trustedzone's certificate and key set, the storage its
-  // files went to and the PoX it went through. It reads no field of
-  // `runner`; it calls the runner's _sealArtefact, getResultFromOrder,
-  // chainReads, polled and dispatchECEvent with its record.
+  // files went to and the PoX it went through. It reads the runner's clock
+  // and no other field of it; it calls the runner's chainReads, sender,
+  // polled, keysOf, setInForce, getResultFromOrder and dispatchECEvent.
   constructor(runner, record) {
     this.runner = runner;
     this.record = { ...record, secureLock: { ...record.secureLock }, trustedZone: { ...record.trustedZone } };
@@ -189,8 +214,8 @@ export class EthernityCloudSession {
     // behind and is passed over.
     this.state = null;
     // The rows held of each direction, in position order, { position, row,
-    // block }, and the head they fold to; of an output row also its reading
-    // (sessionRows.readOutputRow).
+    // block, read }, read its reading (sessionRows.readOutputRow,
+    // readInputRow), and the head they fold to.
     this.outputRows = [];
     this.outputHead = null;
     this.inputRows = [];
@@ -206,10 +231,12 @@ export class EthernityCloudSession {
     this.polled = 0;
     // The read in flight (read): one at a time.
     this.reading = null;
-    // The owner's signature that lodges this session's inputs with the intake
-    // before their rows (_lodgeInput): undefined until asked for, null when
-    // the wallet refused to sign.
-    this.ownerSignature = undefined;
+    // The last of this handle's sends (sendInput, close): each waits for the
+    // one before; the bytes of the sealed inputs this handle sent; the bound
+    // of a message (messageMax), read once.
+    this.sending = Promise.resolve();
+    this.sentBytes = 0;
+    this.messageMax = null;
   }
 
   // The handle of the session of `record`'s order: the order's request, its
@@ -235,8 +262,8 @@ export class EthernityCloudSession {
     session.doReq = Number(order[2]);
     session.durationHours = Number(stamp[4]) / 3600;
     session.end = placedAt + Number(stamp[4]);
+    session.approvedAt = approvedAt;
     session.startDeadline = approvedAt + Number(declared[2]) + 1;
-    session.deadline = Date.now() + Number(stamp[4]) * 1000;
     session.sessions = contract;
     const secrets = await runner.keysOf(session.record);
     if (!secrets) {
@@ -244,7 +271,6 @@ export class EthernityCloudSession {
     }
     session.proofKey = await proofKey(secrets.clientChallenge);
     session.resultSeed = secrets.seed;
-    session.inputSeq = await session._countMyInputs();
     return session;
   }
 
@@ -314,6 +340,7 @@ export class EthernityCloudSession {
         count: state.inputs, lastBlock: state.lastInputBlock, stateHead: state.inputHead
       });
       for (const row of inputs) {
+        row.read = await readInputRow({ row: row.row, key: this.proofKey, order });
         this.inputRows.push(row);
         this.inputHead = foldHead(this.inputHead, row.row);
       }
@@ -427,161 +454,207 @@ export class EthernityCloudSession {
     return new SessionError(`The session of order ${this.orderId} is closed: this input gets no answer.`, 'closed');
   }
 
-  /** The session's verified start as sendInput reads it, { taskWallet }, or
-      null: not started yet, or a start that failed its test (startRefusal
-      names it), of which no row and no result is used. */
-  async _readStart() {
-    if (this.sendStart || this.startRefusal) return this.sendStart || null;
-    const state = await this.sessions.sessionOf(this.orderId);
-    if (state.taskWallet === ethers.ZeroAddress) return null;
-    this.startBlock = Number(state.startBlock);
-    const logs = await queryFilterChunked(this.sessions, this.sessions.filters.SessionStarted(this.orderId), this.startBlock, this.startBlock);
-    if (logs.length === 0) return null;
-    const { taskWallet, attestation } = logs[0].args;
-    const why = await startCheck({
-      attestation: ethers.getBytes(attestation),
-      keyPem: this.record.trustedZone.certificate,
-      key: this.proofKey,
-      order: this._order(taskWallet)
-    });
-    if (why) {
-      this.startRefusal = why;
-      this.runner.dispatchECEvent(`Session ${this.orderId}: the start fails its ${why} test; no row and no result of this session is used`, 1);
-      return null;
-    }
-    this.sendStart = { taskWallet };
-    return this.sendStart;
+  // The rows of the session all held at the last read: as many of each
+  // direction as its state names.
+  _held() {
+    const { state } = this;
+    return Boolean(state && this.start && this.inputRows.length === state.inputs && this.outputRows.length === state.outputs);
   }
 
-  /** The seq of the next input: the input rows of version 2 this order's
-      requester wrote since its start. */
-  async _countMyInputs() {
-    if (!await this._readStart()) return 0;
-    const head = await this._provider().getBlockNumber();
-    const logs = await queryFilterChunked(this.sessions, this.sessions.filters.InputRow(this.orderId), this.startBlock, head);
-    return logs.filter((log) => {
-      const row = ethers.getBytes(log.args.row);
-      return row.length === INPUT_ROW_BYTES && row[0] === INPUT_ROW_VERSION;
-    }).length;
+  // The seq the enclave expects of the next input: over the order's input
+  // rows in their order, one more for each that reads as an input
+  // (suite2Inputs.readingRule) and carries the seq expected then; a row
+  // outside the layouts and an input of another seq take none.
+  _nextSeq() {
+    let next = 0n;
+    for (const { read } of this.inputRows) {
+      if (read.kind === 'input' && read.seq === next) next += 1n;
+    }
+    return next;
+  }
+
+  // The positions of the order's input rows, the close's but, that no output
+  // row held answers.
+  _unanswered() {
+    const answered = new Set(this.outputRows.filter((row) => !row.read.why && row.read.status !== 'save' && row.read.ack < LOW_ACKS).map((row) => Number(row.read.ack)));
+    return this.inputRows.filter((row) => row.read.kind !== 'close' && !answered.has(row.position)).map((row) => row.position);
   }
 
   /* ------------------------------------------------------------------ status */
 
-  remainingSeconds() {
-    return Math.max(0, Math.floor((this.deadline - Date.now()) / 1000));
+  /** The chain seconds left to the order's end at the block of a read, 0 at
+      or past it. */
+  async remainingSeconds() {
+    await this.read();
+    return this.state ? Math.max(0, this.end - this.state.timestamp) : null;
   }
 
+  /** Whether the session runs at the block of a read: started, its status 1
+      or 2, its order not terminated, before its end. */
   async isRunning() {
-    if (this.closed) return false;
-    let status;
-    try {
-      status = Number((await this.record.poxContract.getContract()._getOrder(this.orderId))[4]);
-    } catch (e) { return false; }
-    return status === 1 && Date.now() < this.deadline;
+    await this.read();
+    const { state } = this;
+    return Boolean(state && this.start && (state.status === 1 || state.status === 2) && !state.terminatedAt && state.timestamp < this.end);
   }
 
+  /** The session as a read finds it at one block: { orderId, running,
+      sessionStatus, terminated, remainingSeconds, admitted, inputs, outputs,
+      unanswered (the positions of the input rows no output answers),
+      outputsGiven }. */
   async getStatus() {
-    let status = -1;
-    try {
-      status = Number((await this.record.poxContract.getContract()._getOrder(this.orderId))[4]);
-    } catch (e) { /* unreadable */ }
-    const acked = this.outputs.filter((o) => o.ack >= 0).map((o) => o.ack);
+    const running = await this.isRunning();
+    const { state } = this;
     return {
       orderId: this.orderId,
-      running: status === 1 && Date.now() < this.deadline,
-      orderStatus: status,
-      remainingSeconds: this.remainingSeconds(),
-      inputsSent: this.inputSeq,
-      lastAckedInput: acked.length ? Math.max(...acked) : -1,
-      outputsReceived: this.outputs.length,
+      running,
+      sessionStatus: state ? state.status : null,
+      terminated: Boolean(state && state.terminatedAt),
+      remainingSeconds: state ? Math.max(0, this.end - state.timestamp) : null,
+      admitted: state ? state.admitted : null,
+      inputs: state ? state.inputs : null,
+      outputs: state ? state.outputs : null,
+      unanswered: this._unanswered(),
+      outputsGiven: this.outputs.length
     };
   }
 
   /* ------------------------------------------------------------------- input */
 
-  /** Lodge input `cid`'s queued bytes with the intake before the row that
-      names them, under the request owner's signature, asked of the wallet
-      once per session (one prompt in a browser wallet). True when the intake
-      took them. False when the bytes are to go after the row instead: no
-      intake, no wallet, a wallet that did not sign, or an intake without the
-      signed path (its 403 INTAKE_UNSIGNED_PATH). Throws when the intake
-      refused the lodged bytes otherwise, or could not be reached: the row is
-      not committed without its bytes in place, and the input can be sent
-      again. */
-  async _lodgeInput(cid) {
-    const { storage, poxContract } = this.record;
-    const network = storage ? storage.intakeNetwork() : null;
-    if (network === null || !poxContract.walletContext) return false;
-    if (this.ownerSignature === undefined) {
-      try {
-        this.ownerSignature = await poxContract.walletContext.signMessage(ipfsClient.ownerSignatureMessage(network, this.doReq));
-      } catch (e) {
-        this.ownerSignature = null;
-        this.runner.dispatchECEvent(
-          `Session: the wallet did not sign for lodging inputs before their rows (${e.message}); inputs go out after their rows`, 2);
-      }
-    }
-    if (!this.ownerSignature) return false;
-    const { delivered, refused } = await storage.deliverSigned(this.doReq, [cid], this.ownerSignature);
-    if (delivered.includes(cid)) return true;
-    if (String(refused[cid]).includes(ipfsClient.INTAKE_UNSIGNED_PATH)) {
-      this.runner.dispatchECEvent(`Session input ${this.inputSeq}: the intake takes no lodged bytes; delivered after its row`, 2);
-      return false;
-    }
-    throw new SessionError(`input ${this.inputSeq} was not lodged with the intake (${refused[cid]}); not committed, send it again`);
+  /** Sends `data` (made a string) as the session's next input, and answers
+      its handle, { orderId, position }: the order and the position of its
+      input row. It waits for this handle's sends before it, for the
+      session's start (to its start deadline) and for a read that holds every
+      row of the session (_ready); then it refuses with a SessionError,
+      sending nothing: an order terminated (terminated) or a session that
+      takes no input (closed); from SEND_CUTOFF_SECONDS before the order's
+      end on, by the read's block time; past MAX_SESSION_MESSAGES messages
+      (the seq the enclave expects, _nextSeq, at it); where no output row is
+      left for an answer, or only the close row's place among the inputs
+      (rows-used). The input is sealed to the trustedzone's suite-2 key as an
+      envelope of kind 0x04 naming the order, and added to the caller's own
+      IPFS API, which answers the CID the runner gives its bytes
+      (ipfs.Storage.uploadToIPFS) before any row names it; without such an
+      API nothing is sent (NO_INPUT_STORAGE). A sealed input above the bound
+      of a message, or past SESSION_BYTES of this handle's inputs together,
+      is told (sizeText) and sent. Its row of version 2 (the seq, the order,
+      its checksum, the pointer of its object and its tag) goes through the
+      runner's sender, its effect an InputRow of the order with equal bytes,
+      found by the walk; the handle is the position of the InputRow in its
+      receipt, or of the row the effect found. */
+  sendInput(data) {
+    return this._queued(() => this._send(String(data)));
   }
 
-  /** Seal the input to the trustedzone's suite-2 key naming this order (kind
-      0x04), deliver it through the configured storage (the bootnode's intake
-      by default), and write its input row of version 2: the seq, the order,
-      the SHA-256 of the input, the pointer of its sealed object (one raw
-      block, kind 2, up to 260,432 bytes of input; a UnixFS tree, kind 3,
-      above) and the row's tag. Returns the input's seq, the position of its
-      row and the ack of the output that answers it. Refuses when the session
-      cannot answer any more, or has not started. */
-  async sendInput(data) {
-    if (this.closed) throw new SessionError('session is closed');
-    if (this.inputSeq >= MAX_SESSION_MESSAGES) {
-      throw new SessionError(`session input cap reached (${MAX_SESSION_MESSAGES})`);
+  // `send()` once this handle's sends before it have ended.
+  _queued(send) {
+    const run = this.sending.then(send);
+    this.sending = run.catch(() => {});
+    return run;
+  }
+
+  // The state of a read at which the session is started and every row of it
+  // is held, read every CHAIN_POLL_SECONDS of the runner's clock. A start
+  // that fails its test, an order terminated before its start and one with
+  // no start at its start deadline end the wait with a SessionError.
+  async _ready() {
+    for (let reads = 0; ; reads += 1) {
+      if (reads > 0) await this.runner.clock.sleep(CHAIN_POLL_SECONDS);
+      await this.read();
+      if (this.startRefusal) throw new SessionError(`The session's start fails its ${this.startRefusal} test: no input is sent.`);
+      const { state } = this;
+      if (this._held()) return state;
+      if (state && !this.start && state.terminatedAt) throw new SessionError(`Order ${this.orderId} is terminated: no input is sent.`, 'terminated');
+      if (state && !this.start && state.timestamp >= this.startDeadline) {
+        throw new SessionError(`Order ${this.orderId} has no start at its start deadline ${this.startDeadline}: no input is sent.`);
+      }
     }
-    if (this.remainingSeconds() <= SEND_CUTOFF_SECONDS) {
-      throw new SessionError(
-        'session is inside its shutdown window -- the enclave would only ' +
-        'answer with a timeout notice; not sending');
+  }
+
+  // The bound of a message of the session: messageMaxBytes of the parameter
+  // set in force at the order's approval, else DEFAULT_MESSAGE_MAX_BYTES;
+  // read once, at `block`.
+  async _messageMax(block) {
+    if (this.messageMax === null) {
+      const set = await this.runner.setInForce(block, this.record, this.approvedAt);
+      this.messageMax = set === null ? DEFAULT_MESSAGE_MAX_BYTES : Number(set[SET_MESSAGE_MAX_BYTES]);
     }
-    if (!await this.isRunning()) {
-      throw new SessionError('session order is no longer processing');
+    return this.messageMax;
+  }
+
+  async _send(text) {
+    const { storage } = this.record;
+    if (!storage || !storage.api) throw new SessionError(NO_INPUT_STORAGE);
+    const state = await this._ready();
+    const id = this.orderId;
+    if (state.terminatedAt) throw new SessionError(`Order ${id} is terminated: no input is sent.`, 'terminated');
+    if (state.status !== 1) throw new SessionError(`The session of order ${id} takes no input (its status is ${state.status}): nothing was sent.`, 'closed');
+    if (state.timestamp >= this.end - SEND_CUTOFF_SECONDS) {
+      throw new SessionError(`Order ${id} ends at ${this.end}: an input from ${this.end - SEND_CUTOFF_SECONDS} on gets a late notice, and nothing was sent.`);
     }
-    const start = await this._readStart();
-    if (!start) {
-      throw new SessionError(this.startRefusal ? `the session's start fails its ${this.startRefusal} test` : 'the session has not started yet');
+    const seq = this._nextSeq();
+    if (seq >= BigInt(MAX_SESSION_MESSAGES)) throw new SessionError(`The session of order ${id} holds its ${MAX_SESSION_MESSAGES} messages: nothing was sent.`);
+    if (state.admitted - state.outputs - this._unanswered().length <= 0 || state.admitted - state.inputs <= 1) {
+      throw new SessionError(`Session ${id}: the rows of this purchase are used; nothing was sent.`, 'rows-used');
     }
-    // The input sealed for the enclave and its CID through the configured
-    // storage; _sealArtefact throws when the storage does not take it, before
-    // any transaction.
-    const { cid } = await this.runner._sealArtefact(this.record, String(data), KIND.sessionInput, this.orderId);
+    const plaintext = utf8Bytes(text);
+    const { chainId, pox: poxAddress, trustedZone } = this.record;
+    const envelope = await sealEnvelope({
+      kind: KIND.sessionInput, publicKey: trustedZone.keySet.publicKey, keyVersion: trustedZone.keySet.keyVersion, orderId: id, chainId, pox: poxAddress, plaintext
+    });
+    const told = sizeText(envelope.length, await this._messageMax(state.block), SESSION_BYTES - this.sentBytes);
+    if (told) this.runner.dispatchECEvent(told, ECLog.WARNING);
+    const cid = await storage.uploadToIPFS(envelope);
     const pointer = ipfsClient.cidPointer(cid);
     const row = await inputRow({
-      seq: this.inputSeq,
-      checksum: await sha256(utf8Bytes(String(data))),
-      kind: pointer.kind,
-      digest: pointer.digest,
-      key: this.proofKey,
-      order: this._order(start.taskWallet)
+      seq, checksum: await inputChecksum(plaintext), kind: pointer.kind, digest: pointer.digest, key: this.proofKey, order: this._order(this.start.taskWallet)
     });
-    // The bytes reach the intake before the row that names them, under the
-    // owner's signature; an input is complete only once its row is on chain,
-    // so a client that stops before that leaves no row without bytes.
-    const lodged = await this._lodgeInput(cid);
-    const tx = await withGasHeadroom(this.sessions.addInput, [this.orderId, row]);
-    await waitForReceipt(this._provider(), tx.hash);
-    if (!lodged) await this.record.storage.flushPending(this.doReq, [cid]);
-    // An input the held cache carried is referenced on chain now.
-    await this.record.storage.releaseHeld([cid]);
-    const seq = this.inputSeq;
-    this.inputSeq += 1;
-    this.runner.dispatchECEvent(`Session input ${seq} committed (${cid})`);
-    return seq;
+    const pox = this.record.poxContract.getContract();
+    const before = { count: state.inputs, head: this.inputHead };
+    const landed = await this.runner.sender().send({
+      what: `The input row of session ${id}`,
+      build: async () => ({ to: await pox.getAddress(), data: pox.interface.encodeFunctionData('addInput', [id, row]) }),
+      effect: (block) => this._inputLanded(block, row, before)
+    });
+    const position = this._landedPosition(pox, landed, row);
+    this.sentBytes += envelope.length;
+    this.runner.dispatchECEvent(`Session input ${seq} of order ${id} is its input row ${position} (${cid}).`);
+    return { orderId: id, position };
+  }
+
+  // The effect of an input row `row` sent when the session held the input
+  // rows `before` ({ count, head }), at `block`: the position of an InputRow
+  // of the order with equal bytes at or past the count, false where the rows
+  // to the state's count at `block` hold none; NotHeld where they are not all
+  // read (walkRows).
+  async _inputLanded(block, row, before) {
+    const reads = this.runner.chainReads();
+    const pox = this.record.poxContract.getContract();
+    const s = await reads.call(block, pox, 'sessionOf', this.orderId);
+    const rows = await walkRows({
+      reads, pox, orderId: this.orderId, event: 'InputRow', held: before.count, head: before.head,
+      count: Number(s[5]), lastBlock: Number(s[7]), stateHead: s[11]
+    });
+    const mine = rows.find((r) => ethers.hexlify(r.row) === ethers.hexlify(row));
+    return mine ? mine.position : false;
+  }
+
+  // The position of the input row `row` the send `landed` stands for: the
+  // InputRow of the order with equal bytes in its receipt, else its effect.
+  _landedPosition(pox, landed, row) {
+    if (landed.receipt) {
+      for (const log of landed.receipt.logs || []) {
+        let parsed = null;
+        try {
+          parsed = pox.interface.parseLog(log);
+        } catch (error) {
+          parsed = null;
+        }
+        if (parsed && parsed.name === 'InputRow' && Number(parsed.args.orderId) === this.orderId && ethers.hexlify(parsed.args.row) === ethers.hexlify(row)) {
+          return Number(parsed.args.position);
+        }
+      }
+    }
+    return landed.effect;
   }
 
   /* ------------------------------------------------------------------ output */

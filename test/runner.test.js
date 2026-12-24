@@ -1,7 +1,7 @@
 // The runner's storage: initializeStorage names the IPFS API of the caller's
-// own, which a run's files are added to; initializePublicIntake reads
-// through the payload intake's public API, routed by the network's name in
-// the intake's route, and a network without one refuses it.
+// own, which a run's files are added to; initializePublicIntake names the
+// payload intake, routed by the network's name in the intake's route, and a
+// network without one refuses it.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import EthernityCloudRunner from '../runner.js';
@@ -15,7 +15,7 @@ test('initializeStorage gives the runner the API of the caller\'s own, with its 
   assert.equal(runner.storage, null);
   await runner.initializeStorage('http://127.0.0.1:9', undefined, undefined, 'writer-token');
   assert.deepEqual(runner.storage.api, { url: 'http://127.0.0.1:9/api/v0', headers: { authorization: 'writer-token' } });
-  assert.equal(runner.storage.intakeNetwork(), null);
+  assert.equal(runner.storage.intake, null);
 });
 
 test('the public intake is routed by the network\'s name in its route, and a network without one refuses it', async () => {
@@ -26,7 +26,7 @@ test('the public intake is routed by the network\'s name in its route, and a net
     const runner = new EthernityCloudRunner(address, { provider: providerOn(chainId) });
     await runner.resolveNetworkContext();
     runner.initializePublicIntake();
-    assert.equal(runner.storage.intakeNetwork(), agentNetwork);
+    assert.deepEqual(runner.storage.intake, { baseUrl: 'https://ipfs.ethernity.cloud', network: agentNetwork });
     assert.equal(runner.storage.api, null);
   }
   const runner = new EthernityCloudRunner(ECAddress.IOTEX.TESTNET_ADDRESS, { provider: providerOn(4690) }, 4690);

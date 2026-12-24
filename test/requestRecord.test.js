@@ -3,20 +3,16 @@
 // record of its own, empty at its start, the gate read again for it; a
 // session handle holds a copy of its request's record and reads no field of
 // the runner; each runner holds its own storage, which its requests name.
-import { test, before, after } from 'node:test';
+import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import EthernityCloudRunner from '../runner.js';
 import { ECAddress } from '../enums.js';
-import { Storage } from '../ipfs.js';
-import { KIND } from '../suite2Envelope.js';
-import { hexToBytes, readBe } from '../suite2Crypto.js';
+import { Storage, unixfsCid } from '../ipfs.js';
+import { hexToBytes } from '../suite2Crypto.js';
 import { EthernityCloudSession } from '../session.js';
 import { configureResultKeyStore } from '../resultKeyStore.js';
-import { configureHeldCache } from '../heldCache.js';
 import { specOrSkip } from './helpers/litvmSpec.js';
+import { bodyBytes, filePart } from './helpers/kubo.js';
 
 const KEY = '0x' + '11'.repeat(32);
 const providerOn = (chainId) => ({ getNetwork: async () => ({ chainId: BigInt(chainId) }) });
@@ -28,15 +24,7 @@ const REQUEST_FIELDS = [
   'enclaveDockerComposeIPFSHash', 'trustedZoneImageIPFSHash', 'enclaveKeySet', 'imageRegistryContract', 'v2Terms'
 ];
 
-let directory = '';
-before(async () => {
-  directory = await mkdtemp(join(tmpdir(), 'etny-record-'));
-  configureHeldCache({ directory });
-});
-after(async () => {
-  configureResultKeyStore();
-  await rm(directory, { recursive: true, force: true });
-});
+after(() => configureResultKeyStore());
 
 // A bloxberg testnet runner whose reads before a request answer at once and
 // whose wallet is connected; its events are recorded.
@@ -131,12 +119,13 @@ test('a session\'s input is sealed to its own request\'s key set after a run of 
   const session = new EthernityCloudSession(runner, record);
   session.sessions = { addInput: Object.assign(async () => ({ hash: `0x${'01'.repeat(32)}` }), { estimateGas: async () => 100000n }) };
   // A run of the same runner after the session's making seals to another
-  // key version; the session's record is its own.
+  // key version; the session's record is its own, and so is the key set its
+  // inputs are sealed to.
   const later = runner.newRecord({ trustedZone: 'etny-pynithy-testnet-pox20' });
   later.trustedZone.keySet = keySet(2);
   record.trustedZone.keySet = keySet(3);
-  const { cid } = await runner._sealArtefact(session.record, 'hello', KIND.sessionInput, session.orderId);
-  assert.equal(readBe(storage.pending.get(cid), 13, 4), 1n);
+  assert.equal(session.record.trustedZone.keySet.keyVersion, 1);
+  assert.equal(session.record.storage, storage);
   let readWith = null;
   runner.getResultFromOrder = async (r) => { readWith = r; return null; };
   session.pollOutputs = async () => [];
@@ -147,24 +136,28 @@ test('a session\'s input is sealed to its own request\'s key set after a run of 
   assert.equal('orderId' in runner, false);
 });
 
-test('two runners hold two storages: each request\'s files go to its own, and a storage chosen meanwhile leaves the other\'s queue', async () => {
+test('two runners hold two storages: each request\'s files go to its own, and a storage chosen meanwhile leaves the other\'s', async () => {
   const posted = [];
   const networkFetch = globalThis.fetch;
-  globalThis.fetch = async (url) => { posted.push(String(url)); return new Response('{}', { status: 200 }); };
+  globalThis.fetch = async (url, init) => {
+    posted.push(String(url).split('?')[0]);
+    const content = filePart(await bodyBytes(init.body), init.headers['Content-Type']);
+    return new Response(JSON.stringify({ Hash: unixfsCid(content) }), { status: 200 });
+  };
   try {
     const bloxberg = new EthernityCloudRunner(ECAddress.BLOXBERG.TESTNET_ADDRESS, { privateKey: KEY, provider: providerOn(8995) });
     const amoy = new EthernityCloudRunner(ECAddress.POLYGON.TESTNET_ADDRESS, { privateKey: KEY, provider: providerOn(80002) });
-    bloxberg.initializePublicIntake('https://intake.invalid');
-    const cid = await bloxberg.storage.uploadToIPFS('alpha');
+    await bloxberg.initializeStorage('http://one.invalid:5001');
     const record = bloxberg.newRecord();
-    amoy.initializePublicIntake('https://intake.invalid');
+    await amoy.initializeStorage('http://two.invalid:5001');
     assert.notEqual(amoy.storage, bloxberg.storage);
     assert.equal(record.storage, bloxberg.storage);
-    await record.storage.flushPending(901, [cid]);
-    assert.deepEqual(posted, [`https://intake.invalid/payload/bloxberg_testnet/901/${cid}`]);
-    const cidB = await amoy.storage.uploadToIPFS('beta');
-    await amoy.storage.flushPending(902, [cidB]);
-    assert.equal(posted[1], `https://intake.invalid/payload/polygon_amoy/902/${cidB}`);
+    await record.storage.uploadToIPFS('alpha');
+    await amoy.storage.uploadToIPFS('beta');
+    assert.deepEqual(posted, ['http://one.invalid:5001/api/v0/add', 'http://two.invalid:5001/api/v0/add']);
+    bloxberg.initializePublicIntake();
+    assert.equal(record.storage.api.url, 'http://one.invalid:5001/api/v0', 'the record keeps the storage it was made with');
+    assert.equal(bloxberg.storage.intake.network, 'bloxberg_testnet');
   } finally {
     globalThis.fetch = networkFetch;
   }

@@ -13,7 +13,7 @@ import { abiOrSkip, specOrSkip } from './helpers/litvmSpec.js';
 import {
   APPROVALS_ABI, MATCHING_ABI, MATCH_READER_ABI, PARAM_EPOCH_SECONDS, PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS,
   POX_ABI, PRICING_ABI, READER_ABI, REGISTRY_ABI, SET_ALLOWANCE_BLOCKS, SET_ALLOWANCE_SECONDS, SET_CLAIMS, SET_EFFECT_AT,
-  SET_FILE_MAX_BYTES
+  SET_FILE_MAX_BYTES, SET_MESSAGE_MAX_BYTES
 } from '../contract/abi/poxAbi.js';
 import { TOKEN_ABI } from '../contract/abi/tokenAbi.js';
 import { OLDER_CALLS_ABI } from '../contract/abi/olderCallsAbi.js';
@@ -142,6 +142,7 @@ test('the positions the runner reads of params() and parameterSet(index) name th
   assert.equal(set[SET_EFFECT_AT], 'effectAt');
   assert.equal(set[SET_CLAIMS], 'claims');
   assert.equal(set[SET_FILE_MAX_BYTES], 'fileMaxBytes');
+  assert.equal(set[SET_MESSAGE_MAX_BYTES], 'messageMaxBytes');
   assert.equal(set[SET_ALLOWANCE_SECONDS], 'allowanceSeconds');
   assert.equal(set[SET_ALLOWANCE_BLOCKS], 'allowanceBlocks');
 });

@@ -7,12 +7,9 @@
 // orderResultDigest; result.txt is asked of the caller's API, the network's
 // gateway and the public one in turn, its bytes held to the CID the stored
 // result names, until two hours of chain time after the result.
-import { test, before, after, beforeEach } from 'node:test';
+import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { ethers } from 'ethers';
 import { POX } from './helpers/runnerWorld.js';
 import { API, CAT, Kubo } from './helpers/kubo.js';
@@ -22,21 +19,12 @@ import { runOf, worldOrSkip } from './helpers/flowWorld.js';
 import { ECLog, ECStatus } from '../enums.js';
 import { ETHERNITY_GATEWAY, PUBLIC_GATEWAY, Storage, unixfsCid } from '../ipfs.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
-import { configureHeldCache } from '../heldCache.js';
 import { utf8Bytes } from '../suite2Crypto.js';
 import { NO_RESULT_KEY, NO_RESULT_KEY_TEXT, NO_RESULT_TEXT, NOT_SERVED, RESULT_READ_SECONDS, STARTED } from '../runner.js';
 
 const sha256Hex = (data) => createHash('sha256').update(data).digest('hex');
 
-let directory = '';
-before(async () => {
-  directory = await mkdtemp(join(tmpdir(), 'etny-result-'));
-  configureHeldCache({ directory });
-});
-after(async () => {
-  configureResultKeyStore();
-  await rm(directory, { recursive: true, force: true });
-});
+after(() => configureResultKeyStore());
 beforeEach(() => configureResultKeyStore({ store: new MemoryResultKeyStore() }));
 
 test('the result is read from its log and its text from the caller\'s API', async (t) => {

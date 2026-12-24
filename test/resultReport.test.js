@@ -8,12 +8,9 @@
 // only for an order its request serves no more and whose session holds no
 // row, and a run whose second request the wallet does not cover ends with
 // the first attempt's sentence.
-import { test, before, after, beforeEach } from 'node:test';
+import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import { orderOf, posts } from './helpers/orderWorld.js';
 import { CAT } from './helpers/kubo.js';
@@ -26,7 +23,6 @@ import { READ_TESTS } from '../storedResult.js';
 import { ECLog, ECStatus } from '../enums.js';
 import { LARGE_FILES_KEPT, RESENT_UNCOVERED, SAVES_STAND, STARTED_LATE, STARTED_NO_PROGRAM } from '../runner.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
-import { configureHeldCache } from '../heldCache.js';
 
 const RUN = 30001190n;
 const CODES = [...new Set(ROWS.flatMap((r) => r.codes))].sort((a, b) => a - b);
@@ -35,15 +31,7 @@ const BOUNDED = 0x40n;
 const sha = (text) => createHash('sha256').update(text).digest('hex');
 const row = (code, { slClass = 0, run = RUN, field2 = '', inputs = 0, reading = null, unsafe = false } = {}) => rowOf(reading, code, slClass, run, field2, inputs, unsafe);
 
-let directory = '';
-before(async () => {
-  directory = await mkdtemp(join(tmpdir(), 'etny-report-'));
-  configureHeldCache({ directory });
-});
-after(async () => {
-  configureResultKeyStore();
-  await rm(directory, { recursive: true, force: true });
-});
+after(() => configureResultKeyStore());
 beforeEach(() => configureResultKeyStore({ store: new MemoryResultKeyStore() }));
 
 test('each row rests on ends whose words say what it pays', (t) => {

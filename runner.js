@@ -10,7 +10,7 @@ import {
   READ_RETRY_MS
 } from './utils.js';
 import { sha256 } from './crypto.js';
-import { bytesToHex, utf8Bytes } from './suite2Crypto.js';
+import { utf8Bytes } from './suite2Crypto.js';
 import { KIND, challengeLine, challengeLineRefs, sealEnvelope } from './suite2Envelope.js';
 import { challengeBlob } from './challengeBlob.js';
 import { RESULT_TXT_MAX_BYTES, newResultKey, openResult } from './resultSeal.js';
@@ -211,6 +211,11 @@ export const RELEASE_POINTERS = [
 // The chain time back from the head in which the wallet's open requests are
 // told before an add (requestTerms.T3).
 export const OPEN_REQUESTS_SECONDS = 7200;
+// The rows in each direction a session's request buys at least: the PoX
+// admits relaysPerHour x the hours in each direction, the close row among
+// the inputs (session-rows.json bounds.admitted), so one input and the close
+// row.
+export const SESSION_ROWS_LEAST = 2;
 // The requests the runners of this process hold, as '<chain id>|<pox>|<id>'.
 const HELD_REQUESTS = new Set();
 
@@ -2119,12 +2124,21 @@ class EthernityCloudRunner extends EventTarget {
   async runAllowance(reads, head, record) {
     const pox = record.poxContract.getContract();
     const approved = Number(await this.polled(() => reads.call(head, pox, 'orderApprovedAt', record.orderId)));
+    const set = await this.setInForce(head, record, approved);
+    if (set === null) return [this.entry.runAllowance.seconds, this.entry.runAllowance.blocks];
+    return [Number(set[SET_ALLOWANCE_SECONDS]), Number(set[SET_ALLOWANCE_BLOCKS])];
+  }
+
+  // The parameter set an order approved at `approvedAt` is held to: of the
+  // PoxMatching the PoX names, read at `block`, the newest set whose
+  // effectAt is at or before `approvedAt`; null where it names none or no
+  // set is in force then.
+  async setInForce(block, record, approvedAt) {
     if (!record.contracts) await this.verifyProtocol(record);
-    const sets = await this.polled(() => this.termsReads(record).parameterSets(head));
-    const inForce = sets.filter((set) => Number(set[SET_EFFECT_AT]) <= approved);
-    if (inForce.length === 0) return [this.entry.runAllowance.seconds, this.entry.runAllowance.blocks];
-    const newest = inForce.reduce((a, b) => (Number(b[SET_EFFECT_AT]) > Number(a[SET_EFFECT_AT]) ? b : a));
-    return [Number(newest[SET_ALLOWANCE_SECONDS]), Number(newest[SET_ALLOWANCE_BLOCKS])];
+    const sets = await this.polled(() => this.termsReads(record).parameterSets(block));
+    const inForce = sets.filter((set) => Number(set[SET_EFFECT_AT]) <= approvedAt);
+    if (inForce.length === 0) return null;
+    return inForce.reduce((a, b) => (Number(b[SET_EFFECT_AT]) > Number(a[SET_EFFECT_AT]) ? b : a));
   }
 
   // The result's members of its end's row `endRow` (resultReport.rowOf; null
@@ -2517,20 +2531,6 @@ class EthernityCloudRunner extends EventTarget {
     return { wallet, version: Number(onchain.version || 0), cid: onchain.cid || null };
   }
 
-  // The held cache's key of an artefact (suite2-envelope.json binding.heldCache):
-  // the account, the chain id, the PoX and the challenge digest of the
-  // request it is sealed for, the kind of its envelope and, for a session
-  // input, its order, beside the SHA-256 of its plaintext and of the key it is
-  // sealed to.
-  // eslint-disable-next-line class-methods-use-this
-  heldKey(record, plaintext, kind, orderId) {
-    const { account, chainId, pox } = record;
-    return [
-      account.toLowerCase(), chainId, pox.toLowerCase(), bytesToHex(record.challenge.digest), kind,
-      kind === KIND.sessionInput ? orderId : '', sha256(String(plaintext)), sha256(bytesToHex(record.trustedZone.keySet.publicKey))
-    ].join('|');
-  }
-
   // The CID of the request's payload (kind 0x02) or input (0x03), sealed to
   // the trustedzone's suite-2 key bound to the request's account, chain, PoX
   // and challenge, through the storage of `record`'s request; nothing of it
@@ -2558,71 +2558,20 @@ class EthernityCloudRunner extends EventTarget {
     return record.storage.uploadToIPFS(envelope);
   }
 
-  // The CID and digest (SHA-256 of the stored bytes) of a session input
-  // sealed to the trustedzone's suite-2 key as an envelope of `kind` naming
-  // `orderId`, through the storage of `record`'s request. An artefact the
-  // intake does not take (ipfs.INTAKE_MAX_BYTES) is held in the runner's held
-  // cache under heldKey, reported as a warning event and thrown as
-  // ipfs.StorageLimitError before any transaction names it; once an IPFS
-  // endpoint of the application's own has uploaded it (initializeStorage, or
-  // here when one is set), the same plaintext for the same request resolves to
-  // the held envelope's CID without a new seal, which new randomness would
-  // give a new CID.
-  async _sealArtefact(record, plaintext, kind, orderId = 0) {
-    const { storage } = record;
-    const key = this.heldKey(record, plaintext, kind, orderId);
-    const held = await storage.heldEntry(key);
-    if (held) {
-      if (held.uploaded) return { cid: held.cid, digest: held.digest };
-      if (storage.intakeNetwork() === null && storage.isInitialized()) {
-        const { uploaded } = await storage.uploadHeld();
-        if (uploaded.includes(held.cid)) return { cid: held.cid, digest: held.digest };
-      }
-      const refused = new ipfsClient.StorageLimitError(held.cid, held.size, storage.intakeLimit(), storage.heldLocation());
-      this.dispatchECEvent(refused.message, 2);
-      throw refused;
-    }
-    const envelope = await sealEnvelope({
-      kind,
-      publicKey: record.trustedZone.keySet.publicKey,
-      keyVersion: record.trustedZone.keySet.keyVersion,
-      orderId,
-      chainId: record.chainId,
-      pox: record.pox,
-      plaintext: utf8Bytes(String(plaintext)),
-      account: record.account,
-      challengeDigest: record.challenge.digest
-    });
-    try {
-      return await storage.uploadArtefact(envelope, key);
-    } catch (e) {
-      if (e instanceof ipfsClient.StorageLimitError) this.dispatchECEvent(e.message, 2);
-      throw e;
-    }
-  }
-
   // Upload and read through a Kubo RPC API of the application's own (or the
   // public API with a writer token): the runner's storage from now on, which
-  // each request it makes names. The blobs the intake did not take and the
-  // runner holds in its local cache are uploaded through it at once; resolves
-  // to their outcome, { uploaded: [cid], failed: { cid: reason } }.
+  // each request it makes names, and to which a session's inputs are added.
   async initializeStorage(ipfsAddress, protocol, port, token) {
     const storage = new ipfsClient.Storage(this.clock);
     storage.initialize(ipfsAddress, protocol, port, token);
     this.storage = storage;
-    const outcome = await storage.uploadHeld();
-    for (const cid of outcome.uploaded) this.dispatchECEvent(`Held blob ${cid} uploaded to the IPFS endpoint`);
-    for (const [cid, reason] of Object.entries(outcome.failed)) {
-      this.dispatchECEvent(`Held blob ${cid} was not taken by the IPFS endpoint: ${reason}`, 2);
-    }
-    return outcome;
   }
 
-  // Read through the public API of the payload intake at `baseUrl` and queue
-  // a session handle's uploads for its delivery under the network's name in
-  // the intake's route (the entry's agentNetwork). No intake serves a network
-  // of this release: a run, a session and attachSession with a securelock
-  // are refused with it before anything is sent (NO_STORAGE).
+  // Names the payload intake at `baseUrl` under the network's name in the
+  // intake's route (the entry's agentNetwork) as the runner's storage, which
+  // reads through the gateways. No intake serves a network of this release:
+  // a run and a session are refused with it before anything is sent
+  // (NO_STORAGE), and a session's input is not sent (session.NO_INPUT_STORAGE).
   initializePublicIntake(baseUrl = ipfsClient.PUBLIC_INTAKE) {
     const network = this.networkConfig && this.networkConfig.agentNetwork;
     if (!network) {
@@ -2810,6 +2759,10 @@ class EthernityCloudRunner extends EventTarget {
   // the wallet's connection.
   async _submission(resources, secureLockEnclave, code, nodeAddress, trustedZoneEnclave, options, session) {
     const settings = settingsOf(resources, options, session);
+    const rows = settings.relaysPerHour * settings.hours;
+    if (session && rows < SESSION_ROWS_LEAST) {
+      throw new TermsRefused(`a session's request buys relaysPerHour x its hours rows in each direction, ${settings.relaysPerHour} x ${settings.hours} = ${rows} here, and a session takes ${SESSION_ROWS_LEAST} at least: an input and the close row`);
+    }
     const inputData = session || options.inputData == null ? null : options.inputData;
     this.refuseRequest(code, inputData);
     // Disambiguate the shared word of the IoTeX and the LitVM testnets from

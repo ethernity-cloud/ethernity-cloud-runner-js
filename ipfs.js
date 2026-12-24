@@ -1,36 +1,9 @@
 import { ethers } from 'ethers';
-import { delay } from './utils.js';
-import { openHeldCache } from './heldCache.js';
 import { Clock } from './chainReads.js';
 
 export const PUBLIC_INTAKE = 'https://ipfs.ethernity.cloud';
 
-// What the public intake takes per blob (mvp-pox-node ipfs_intake.py,
-// max_bytes); the limit of an intake of the application's own is given to
-// initializeIntake. A blob above it is not sent to the intake: it is held in
-// the runner's held cache (heldCache.js: IndexedDB in a browser, files under
-// ~/.ethernity-cloud/held in Node), uploadToIPFS and uploadArtefact throw
-// StorageLimitError before any transaction names it, uploadHeld() uploads the
-// held blobs once an IPFS endpoint of the application's own is set
-// (runner.initializeStorage calls it), and releaseHeld() forgets a blob once a
-// transaction on chain names it.
-export const INTAKE_MAX_BYTES = 100 * 1024 * 1024;
-
-export class StorageLimitError extends Error {
-  constructor(cid, size, limit, location) {
-    super(
-      `the intake takes a blob of up to ${limit} bytes and this one is ${size} bytes; it is held in ${location} ` +
-        `as ${cid} and is uploaded when an IPFS endpoint of the application's own is set (initializeStorage(url, token)); ` +
-        'then run or send again'
-    );
-    this.name = 'StorageLimitError';
-    this.cid = cid;
-    this.size = size;
-    this.limit = limit;
-  }
-}
-
-// Every blob the runner adds (challenge, code, input, session rows) is stored
+// Every blob the runner adds (challenge, code, input, session inputs) is stored
 // as Kubo's `add --cid-version=1 --raw-leaves` stores it with its default
 // chunker: in raw sha256 blocks of BLOCK_SIZE bytes (the last one shorter), a
 // single block as it is, several under a balanced UnixFS tree of at most
@@ -162,27 +135,6 @@ export const pointerCid = (kind, digest) => {
 };
 
 const toBytes = (data) => (data instanceof Uint8Array ? data : ethers.toUtf8Bytes(String(data)));
-
-export const sha256Hex = (bytes) => ethers.sha256(bytes).slice(2);
-
-// The intake answers 403 with this text while its own RPC replica has not yet
-// seen the row that names the cid; the row is on chain (its receipt came
-// back before the delivery), so the answer changes within seconds.
-export const INTAKE_NOT_NAMED = 'does not name this cid';
-export const INTAKE_NOT_NAMED_ATTEMPTS = 12;
-
-// A blob the DO request does not name yet is lodged with the intake under the
-// request owner's EIP-191 signature of ownerSignatureMessage(network, doRequest)
-// (header OWNER_SIGNATURE_HEADER; one signature serves every blob of the
-// request), so the bytes are at the bootnode before the row that names them is
-// committed: a runner that stops between the two leaves no row without bytes,
-// and the node reads the bytes the moment it reads the row (mvp-pox-node
-// ipfs_intake.py).
-export const OWNER_SIGNATURE_HEADER = 'X-Etny-Owner-Signature';
-export const ownerSignatureMessage = (network, doRequest) => `etny-intake|${network}|${doRequest}`;
-// The text of the 403 an intake without the signed path answers a lodged blob
-// with: its row path still delivers the blob, after the row.
-export const INTAKE_UNSIGNED_PATH = INTAKE_NOT_NAMED;
 
 // A read request is abandoned, and the next endpoint asked, once this long
 // passes without an answer or without a chunk of its body.
@@ -356,10 +308,11 @@ const postByXhr = async (url, headers, source, boundary) => {
 const randomHex = (bytes) => ethers.hexlify(ethers.randomBytes(bytes)).slice(2);
 
 // The storage of a runner: the Kubo RPC API of the application's own
-// (initialize), or the bootnode's payload intake (initializeIntake), with
-// the intake's queue of blobs awaiting their delivery. Each runner holds its
-// own (runner.initializeStorage, runner.initializePublicIntake), and each
-// request names the storage it was made with.
+// (initialize), or the bootnode's payload intake it names (initializeIntake),
+// which takes nothing of this release and under which an object is read
+// through the gateways (getFileContent). Each runner holds its own
+// (runner.initializeStorage, runner.initializePublicIntake), and each request
+// names the storage it was made with.
 export class Storage {
   // `clock` gives the waits between the tries of an add.
   constructor(clock = new Clock()) {
@@ -367,115 +320,8 @@ export class Storage {
     // The API of the application's own: { url, headers }, its add and its
     // cat at url.
     this.api = null;
-    // The bootnode's payload intake, when the application configured no IPFS
-    // API of its own: artefact CIDs are computed here and the bytes are
-    // delivered to POST {intake}/payload/<network>/<doRequestId>/<cid> once
-    // the DO request is on chain (mvp-pox-node ipfs_intake.py). An object is
-    // read through the gateways then (getFileContent).
+    // The payload intake named: { baseUrl, network }, null for none.
     this.intake = null;
-    // cid -> Uint8Array awaiting delivery to the intake; flushPending
-    // delivers only the CIDs its caller names, so one request's blobs never
-    // go out under another's id.
-    this.pending = new Map();
-  }
-
-  // The limit of the configured intake, INTAKE_MAX_BYTES without one.
-  intakeLimit() {
-    return this.intake ? this.intake.maxBytes : INTAKE_MAX_BYTES;
-  }
-
-  // Where the held cache keeps its blobs, for messages.
-  // eslint-disable-next-line class-methods-use-this
-  heldLocation() {
-    return openHeldCache().location();
-  }
-
-  // The held cache's entry under the artefact `key` (runner._sealArtefact):
-  // { cid, size, digest, uploaded } or null.
-  // eslint-disable-next-line class-methods-use-this
-  heldEntry(key) {
-    return openHeldCache().get(key);
-  }
-
-  // The blobs held, as [{ cid, size, uploaded }].
-  // eslint-disable-next-line class-methods-use-this
-  async heldBlobs() {
-    return (await openHeldCache().entries()).map(({ cid, size, uploaded }) => ({ cid, size, uploaded }));
-  }
-
-  // The held bytes of `cid`, as a Blob where the platform has one (a browser)
-  // and a Uint8Array otherwise, for an application that offers to save them.
-  // eslint-disable-next-line class-methods-use-this
-  async heldBlob(cid) {
-    const chunks = [];
-    for await (const chunk of openHeldCache().read(cid)) chunks.push(chunk);
-    if (typeof Blob !== 'undefined') return new Blob(chunks);
-    const out = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
-    let offset = 0;
-    for (const chunk of chunks) {
-      out.set(chunk, offset);
-      offset += chunk.length;
-    }
-    return out;
-  }
-
-  // Hold `bytes` under `key` (the artefact key, or the CID itself) and throw
-  // the StorageLimitError that names them.
-  async holdAndRefuse(key, cid, bytes) {
-    await openHeldCache().put(key, cid, bytes, sha256Hex(bytes));
-    throw new StorageLimitError(cid, bytes.length, this.intake.maxBytes, openHeldCache().location());
-  }
-
-  // Upload the held blobs through the IPFS API configured by initialize(),
-  // streamed in their chunks; each one the API takes is marked uploaded and
-  // stays held until releaseHeld, so the run that references it finds it.
-  // Returns { uploaded: [cid], failed: { cid: reason } }; nothing is uploaded
-  // while the storage is the intake, which does not take them.
-  async uploadHeld() {
-    const uploaded = [];
-    const failed = {};
-    if (!this.api) return { uploaded, failed };
-    for (const entry of await openHeldCache().entries()) {
-      if (entry.uploaded) continue;
-      try {
-        // eslint-disable-next-line no-await-in-loop
-        const added = await this.add(() => openHeldCache().read(entry.cid));
-        if (added !== entry.cid) {
-          failed[entry.cid] = `the API named the bytes ${added}`;
-          continue;
-        }
-        // eslint-disable-next-line no-await-in-loop
-        await openHeldCache().markUploaded(entry.cid);
-        uploaded.push(entry.cid);
-      } catch (e) {
-        failed[entry.cid] = e.message;
-      }
-    }
-    return { uploaded, failed };
-  }
-
-  // Forget the held blobs among `cids`: a transaction on chain names them now.
-  // eslint-disable-next-line class-methods-use-this
-  async releaseHeld(cids) {
-    for (const cid of cids) {
-      // eslint-disable-next-line no-await-in-loop
-      if (await openHeldCache().byCid(cid)) await openHeldCache().release(cid);
-    }
-  }
-
-  // The CID and the digest (sha256, hex) of the artefact `content` through the
-  // storage, held under the artefact `key` with StorageLimitError when the
-  // intake does not take it (runner._sealArtefact finds it there).
-  async uploadArtefact(content, key) {
-    const bytes = toBytes(content);
-    const digest = sha256Hex(bytes);
-    if (this.intake && bytes.length > this.intake.maxBytes) await this.holdAndRefuse(key, unixfsCid(bytes), bytes);
-    return { cid: await this.uploadToIPFS(bytes), digest };
-  }
-
-  // Whether an endpoint is configured (initialize or initializeIntake).
-  isInitialized() {
-    return this.api !== null || this.intake !== null;
   }
 
   // The application's own Kubo RPC API, as a URL (`http://127.0.0.1:5001`,
@@ -544,133 +390,22 @@ export class Storage {
     }
   }
 
-  // `network` is the name the node agent uses (`bloxberg_testnet`, ...);
-  // `maxBytes` is what this intake takes per blob (INTAKE_MAX_BYTES for the
-  // public one).
-  initializeIntake(network, baseUrl = PUBLIC_INTAKE, maxBytes = INTAKE_MAX_BYTES) {
+  // The payload intake at `baseUrl` under `network`, the name the node agent
+  // uses (`bloxberg_testnet`, ...), in the place of an API.
+  initializeIntake(network, baseUrl = PUBLIC_INTAKE) {
     this.api = null;
-    this.intake = { baseUrl: baseUrl.replace(/\/+$/, ''), network, maxBytes };
-    this.pending.clear();
+    this.intake = { baseUrl: baseUrl.replace(/\/+$/, ''), network };
   }
 
-  // The network the intake is configured for, null without an intake.
-  intakeNetwork() {
-    return this.intake ? this.intake.network : null;
-  }
-
-  // The CID of `code` through the storage. Through the API (add) the CID the
-  // API answers is held to unixfsCid of the bytes before anything names it:
-  // another CID is StorageRefused, since no bytes give a node that CID by
-  // the pointer rule. Through the intake the CID is computed here and the
-  // bytes are queued, for flushPending or deliverSigned to deliver once the
-  // request names the CID; a blob above the intake's bound is held in the
-  // held cache and thrown as StorageLimitError.
+  // The CID of `code` through the API (add): the CID the API answers is held
+  // to unixfsCid of the bytes before anything names it, and another CID is
+  // StorageRefused, since no bytes give a node that CID by the pointer rule.
   async uploadToIPFS(code) {
     const bytes = toBytes(code);
     const own = unixfsCid(bytes);
-    if (this.intake) {
-      if (bytes.length > this.intake.maxBytes) await this.holdAndRefuse(own, own, bytes);
-      this.pending.set(own, bytes);
-      return own;
-    }
     const answered = await this.add(bytes);
     if (answered !== own) throw new StorageRefused(`the API named the bytes ${answered}, and the pointer rule gives them ${own}`);
     return own;
-  }
-
-  // Deliver the queued blobs `cids` names to the intake for `doRequest` under
-  // the owner's `signature`, before the request names them, each tried
-  // `attempts` times `delayMs` apart through connection failures and 5xx.
-  // Returns the CIDs the intake took (`delivered`), which leave the queue, and
-  // the answer for each it did not take (`refused`, cid -> text), which stays
-  // queued for flushPending after the row. Never throws for an intake answer.
-  // Nothing without an intake.
-  async deliverSigned(doRequest, cids, signature, attempts = 3, delayMs = 5000) {
-    const delivered = [];
-    const refused = {};
-    if (!this.intake) return { delivered, refused };
-    for (const cid of cids) {
-      const bytes = this.pending.get(cid);
-      if (!bytes) continue;
-      const url = `${this.intake.baseUrl}/payload/${this.intake.network}/${doRequest}/${cid}`;
-      for (let attempt = 1; attempt <= attempts; attempt += 1) {
-        try {
-          // eslint-disable-next-line no-await-in-loop
-          const response = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/octet-stream', [OWNER_SIGNATURE_HEADER]: signature },
-            body: bytes
-          });
-          if (response.status === 200) {
-            this.pending.delete(cid);
-            delivered.push(cid);
-            delete refused[cid];
-            break;
-          }
-          // eslint-disable-next-line no-await-in-loop
-          refused[cid] = `${response.status} ${(await response.text()).slice(0, 200)}`;
-          if (response.status < 500) break;
-        } catch (e) {
-          refused[cid] = e.message;
-        }
-        // eslint-disable-next-line no-await-in-loop
-        if (attempt < attempts) await delay(delayMs);
-      }
-    }
-    return { delivered, refused };
-  }
-
-  // Deliver the queued blobs `cids` names to the intake for `doRequest`: the
-  // artefacts that request carries, which its caller uploaded. A blob the
-  // intake confirms (200) leaves the queue; one it refuses (4xx other than
-  // 409) throws at once, since retrying the same bytes cannot change the
-  // answer, but for the 403 INTAKE_NOT_NAMED, tried up to
-  // INTAKE_NOT_NAMED_ATTEMPTS times; a network failure or 5xx is retried. A
-  // CID with no queued blob throws: nothing was uploaded through the intake
-  // under it. Nothing without an intake.
-  async flushPending(doRequest, cids, attempts = 3, delayMs = 5000) {
-    if (!this.intake) return;
-    for (const cid of cids) {
-      const bytes = this.pending.get(cid);
-      if (!bytes) {
-        throw new Error(`flushPending: ${cid} was not uploaded through the intake`);
-      }
-      const url = `${this.intake.baseUrl}/payload/${this.intake.network}/${doRequest}/${cid}`;
-      let last = '';
-      let delivered = false;
-      let allowed = attempts;
-      for (let attempt = 0; attempt < allowed && !delivered; attempt += 1) {
-        try {
-          // eslint-disable-next-line no-await-in-loop
-          const response = await fetch(url, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/octet-stream' },
-            body: bytes
-          });
-          if (response.status === 200) {
-            this.pending.delete(cid);
-            delivered = true;
-            break;
-          }
-          // eslint-disable-next-line no-await-in-loop
-          const text = (await response.text()).slice(0, 200);
-          const notNamedYet = response.status === 403 && text.includes(INTAKE_NOT_NAMED);
-          if (notNamedYet) allowed = Math.max(allowed, INTAKE_NOT_NAMED_ATTEMPTS);
-          if (response.status >= 400 && response.status < 500 && response.status !== 409 && !notNamedYet) {
-            throw new Error(`intake refused ${cid} for request ${doRequest}: ${response.status} ${text}`);
-          }
-          last = `${response.status} ${text}`;
-        } catch (e) {
-          if (String(e.message).startsWith('intake refused')) throw e;
-          last = e.message;
-        }
-        // eslint-disable-next-line no-await-in-loop
-        if (attempt + 1 < allowed) await delay(delayMs);
-      }
-      if (!delivered) {
-        throw new Error(`intake did not accept ${cid} for request ${doRequest} after ${allowed} attempts: ${last}`);
-      }
-    }
   }
 
   // The requests of the object `cid`, in getFileContent's order: the API of

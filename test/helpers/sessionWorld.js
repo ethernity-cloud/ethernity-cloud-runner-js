@@ -18,7 +18,9 @@ import { utf8Bytes } from '../../suite2Crypto.js';
 export const NODE = ethers.getAddress(`0x${'22'.repeat(20)}`);
 const OTHER = `0x${'44'.repeat(20)}`;
 
-export const sessionWorld = async (t, { sr, keyPem, seed = new Uint8Array(32), hours = 1, admitted = 16, create = true } = {}) => {
+// `keySet`, { publicKey, keyVersion }, the trustedzone's key set its inputs
+// are sealed to.
+export const sessionWorld = async (t, { sr, keyPem, seed = new Uint8Array(32), hours = 1, admitted = 16, keySet = null, create = true } = {}) => {
   const orderId = sr.orderId;
   const w = runnerWorld({ chainId: sr.chainId, pox: ethers.getAddress(sr.pox) });
   w.kubo = new Kubo().install(t);
@@ -61,7 +63,7 @@ export const sessionWorld = async (t, { sr, keyPem, seed = new Uint8Array(32), h
     ...w.runner.newRecord({ session: true }), chainId: BigInt(sr.chainId), pox: ethers.getAddress(sr.pox), account: WALLET, contracts: NAMED,
     orderId, doRequestId: 0, node: NODE, clientChallenge: sr.suite2Session.challenge, seed,
     challenge: { line: null, cid: cidv1Raw(utf8Bytes('the challenge line')), digest: null },
-    trustedZone: { name: TRUSTEDZONE, imageHash: ZONE_CID, keySet: null, certificate: keyPem }
+    trustedZone: { name: TRUSTEDZONE, imageHash: ZONE_CID, keySet, certificate: keyPem }
   };
   if (create) w.session = await EthernityCloudSession.create(w.runner, w.record);
   return w;
