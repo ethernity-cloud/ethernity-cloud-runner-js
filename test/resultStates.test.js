@@ -287,6 +287,19 @@ test('a result read after the key\'s next save gives its save as replaced', asyn
   assert.deepEqual([item.standing, item.registryVersion, item.registryCid], [REPLACED, 2, next]);
 });
 
+test('a wallet of either case is read in lower case, and a key that holds a lone surrogate is read and given its standing', async (t) => {
+  const odd = `0x${'5E5e'.repeat(10)}`;
+  assert.throws(() => ethers.getAddress(odd), /bad address checksum/);
+  const held = cidOf('v1');
+  const { w, answer } = await resultOf(t, envelope(`[{"key":"counter","version":1,"cid":"${held}","state":{"n":1}},{"key":"\\ud800","version":1,"cid":"${cidOf('s')}"}]`, { wallet: odd }), {
+    before: (world) => commits(world, 'counter', [held]),
+    during: (world) => world.chain.actions.push((ctx) => commitRefused(world.pox, 0, ESR, 'other', 1, ctx))
+  });
+  assert.deepEqual(answer.resultStates.map((item) => [item.key, item.standing, item.registryVersion]), [['counter', SAVED, 1], ['\ud800', UNSAVED, 0]]);
+  assert.equal(cached(w).cid, held);
+  assert.equal(told(w, STATE_UNSAVED(0, '\ud800', '1', '0')), 1);
+});
+
 test('the result\'s object and the typed view with their states are JSON\'s, and a key is shown as JSON.stringify writes it', async (t) => {
   const entries = `[{"key":"o\\"neil","version":1,"cid":"${cidOf('q')}","state":{"n":1}},{"key":"x","version":"5","cid":null},{"key":"big","version":9007199254740993,"cid":"${cidOf('b')}"}]`;
   const { w, answer } = await resultOf(t, envelope(entries), { before: (world) => commits(world, 'counter', [cidOf('v1')]) });

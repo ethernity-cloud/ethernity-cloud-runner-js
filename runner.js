@@ -2420,7 +2420,8 @@ class EthernityCloudRunner extends EventTarget {
   }
 
   // (key) -> the output rows, in their order, of the order of `record` whose
-  // CommitRefused names `wallet` and the key (a promise): the PoX's
+  // CommitRefused names `wallet` (0x and 40 hex digits of either case, read
+  // in lower case) and the key (a promise): the PoX's
   // CommitRefused logs of the order and the wallet (the event's first two
   // indexed topics) from block `start` to `resultBlock`, in queries of at
   // most LOG_RANGE_BLOCKS blocks, read when the first key is asked for and
@@ -2433,7 +2434,7 @@ class EthernityCloudRunner extends EventTarget {
       if (found === null) {
         const rows = new Map();
         for (let from = start; start !== 0 && from <= resultBlock; from += LOG_RANGE_BLOCKS) {
-          const logs = await pox.queryFilter(pox.filters.CommitRefused(record.orderId, wallet), from, Math.min(from + LOG_RANGE_BLOCKS - 1, resultBlock));
+          const logs = await pox.queryFilter(pox.filters.CommitRefused(record.orderId, wallet.toLowerCase()), from, Math.min(from + LOG_RANGE_BLOCKS - 1, resultBlock));
           for (const log of logs) {
             const hash = String(log.args.key).toLowerCase();
             rows.set(hash, [...(rows.get(hash) || []), Number(log.args.position)]);

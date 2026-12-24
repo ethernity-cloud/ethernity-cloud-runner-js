@@ -22,8 +22,9 @@ const REGISTRY = new ethers.Interface(STATE_REGISTRY_ABI);
 const STATE_COMMITTED = REGISTRY.getEvent('StateCommitted').topicHash;
 
 // The bytes32 the registry keys a state of `key` under: keccak256 of its
-// UTF-8 text.
-export const keyHash = (key) => ethers.id(key);
+// UTF-8 text, as TextEncoder writes it (a lone surrogate, which no UTF-8 text
+// holds, as U+FFFD), so that no key ends a read.
+export const keyHash = (key) => ethers.keccak256(new TextEncoder().encode(key));
 
 // Why a PoX whose stateRegistryAddress() is the zero address is not read for
 // a state.
@@ -58,9 +59,10 @@ export class StateRegistry {
 
   // The state of (`wallet`, `key`) at `block`: { kind, digest, version,
   // committedBlock, cid }, the version and the block bigints, the digest
-  // 0x and 64 hex digits, the CID of the pointer null for kind 0.
+  // 0x and 64 hex digits, the CID of the pointer null for kind 0. The wallet
+  // is 0x and 40 hex digits of either case, read in lower case.
   async state(block, wallet, key) {
-    const [kind, digest, version, committed] = await this.reads.call(block, this.contract, 'getState', wallet, keyHash(key));
+    const [kind, digest, version, committed] = await this.reads.call(block, this.contract, 'getState', wallet.toLowerCase(), keyHash(key));
     const k = Number(kind);
     return { kind: k, digest, version: BigInt(version), committedBlock: BigInt(committed), cid: k === 0 ? null : stateCid(k, digest) };
   }
