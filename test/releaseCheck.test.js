@@ -11,7 +11,7 @@ import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import { IMAGE_CID, NAMED, POX, SECURELOCK, TOKEN, TRUSTEDZONE, ZONE_CID, parameterSet, runnerWorld } from './helpers/runnerWorld.js';
 import { KeySetRefusedError } from '../keySet.js';
-import { CLAIMS_ON, NO_COMMITS, T3, TermsRefused, imageKey, settingsOf } from '../requestTerms.js';
+import { CLAIMS_ON, NO_COMMITS, STILL_OPEN, TermsRefused, imageKey, settingsOf } from '../requestTerms.js';
 import { RELEASE_POINTERS } from '../runner.js';
 import { ECAddress, ECLog } from '../enums.js';
 import { noPox } from '../contract/operation/poxContract.js';
@@ -184,9 +184,9 @@ test('the open requests of the wallet of the last two hours are told, available 
   const log = (id) => ({ address: POX, ...iface.encodeEventLog(iface.getEvent('_addDORequestEV'), [ethers.getAddress(owner), id]), blockNumber: '0x2', transactionHash: ethers.ZeroHash, logIndex: '0x0', transactionIndex: '0x0', blockHash: ethers.toBeHex(2, 32), removed: false });
   world.chain.blocks[2].logs.push(log(0), log(1));
   await recordOf(world);
-  const t3 = told(world).filter((m) => m.startsWith('Request '));
-  assert.deepEqual(t3, [T3(0, 7n)]);
-  assert.equal(T3(0, 7n), 'Request 0 of this wallet is still open with an escrow of 7 wei: attachTask or cancelRequest. This run adds another one.');
+  const open = told(world).filter((m) => m.startsWith('Request '));
+  assert.deepEqual(open, [STILL_OPEN(0, 7n)]);
+  assert.equal(STILL_OPEN(0, 7n), 'Request 0 of this wallet is still open with an escrow of 7 wei: attachTask or cancelRequest. This run adds another one.');
 });
 
 test('quoteTask reads the price, the bid, the lowest bid, the escrow and its parts and the serving gas, and sends nothing', async (t) => {

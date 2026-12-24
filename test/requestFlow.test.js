@@ -14,7 +14,7 @@ import { createHash } from 'node:crypto';
 import { ethers } from 'ethers';
 import { ECError, ECLog, ECStatus } from '../enums.js';
 import { ADD_ATTEMPTS, NO_STORAGE, RECOVER, RequestError } from '../runner.js';
-import { CLAIMS_ON, LARGE_FILE, T3, TermsRefused, imageKey } from '../requestTerms.js';
+import { CLAIMS_ON, LARGE_FILE, STILL_OPEN, TermsRefused, imageKey } from '../requestTerms.js';
 import { SendReverted } from '../sends.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 import { entrySealed } from '../entrySeal.js';
@@ -368,7 +368,7 @@ test('the open requests of the wallet are told before another add', async (t) =>
   assert.equal(w.pox.state.requests[0].status, 0);
   w.events.length = 0;
   await runOf(w, { options: { ...OPTIONS, orderWaitSeconds: 60 } });
-  assert.ok(w.events.some(([message, level]) => message === T3(0, ESCROW) && level === ECLog.WARNING));
+  assert.ok(w.events.some(([message, level]) => message === STILL_OPEN(0, ESCROW) && level === ECLog.WARNING));
 });
 
 // ---- the wait and the approval ----

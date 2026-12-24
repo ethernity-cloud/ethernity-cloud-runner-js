@@ -14,7 +14,7 @@ import { poxModel, tokenModel } from './helpers/poxModels.js';
 import { POX_ABI } from '../contract/abi/poxAbi.js';
 import { TOKEN_ABI } from '../contract/abi/tokenAbi.js';
 import { ChainReads, Highest, NotHeld, requestOf } from '../chainReads.js';
-import { HANDOVER_REFUSED, SendRefused, SendReverted, Sender, T1, T2, FeeCeilingError } from '../sends.js';
+import { CHAIN_STILL, HANDOVER_REFUSED, NO_RECEIPT, SendRefused, SendReverted, Sender, FeeCeilingError } from '../sends.js';
 import { ECError, networkEntry } from '../enums.js';
 import { cidv1Raw } from '../ipfs.js';
 import EthernityCloudRunner from '../runner.js';
@@ -99,7 +99,7 @@ test('a hand-over answered by a time-out and then by nonce too low while the add
   assert.equal(requests(w), 1);
 });
 
-test('a chain that makes no block for an hour tells T1 and T2 and sends once: one request', async () => {
+test('a chain that makes no block for an hour tells CHAIN_STILL and NO_RECEIPT and sends once: one request', async () => {
   const w = world();
   w.chain.every = null;
   const start = w.clock.now();
@@ -115,8 +115,8 @@ test('a chain that makes no block for an hour tells T1 and T2 and sends once: on
   assert.equal(requests(w), 1);
   const waiting = w.told.filter((t) => t.startsWith('The request: transaction'));
   const still = w.told.filter((t) => t.startsWith('The chain has made no block'));
-  assert.equal(waiting[0], T2('The request', ours(w)[0], 60));
-  assert.equal(still[0], T1(180, 1));
+  assert.equal(waiting[0], NO_RECEIPT('The request', ours(w)[0], 60));
+  assert.equal(still[0], CHAIN_STILL(180, 1));
   assert.ok(waiting.length >= 55 && waiting.length <= 61, `${waiting.length}`);
   assert.ok(still.length >= 50 && still.length <= 58, `${still.length}`);
 });

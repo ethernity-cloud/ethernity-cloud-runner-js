@@ -135,7 +135,7 @@ test('without a bid the bid is the quote\'s price and the headroom of it, rounde
   assert.equal(bidOfQuote(7n, 0), 7n);
 });
 
-test('the escrow at the cut\'s figures: W floored once over the whole product, each fee by itself, the chain fee', () => {
+test('the escrow at a bid of 5 tokens a CU-hour, the default ceiling of 400 GFLOPS, an hour and the fees of 5, 2 and 10 per cent: W floored once over the whole product, each fee by itself, the chain fee', () => {
   const [escrow, parts] = escrowOf(5n * 10n ** 18n, 0, 400, 1, 5, 2, [10, 0], 10n ** 15n);
   assert.equal(parts.work, 20n * 10n ** 18n);
   assert.deepEqual([parts.network, parts.validators, parts.trustedzone, parts.securelock], [10n ** 18n, 4n * 10n ** 17n, 2n * 10n ** 18n, 0n]);

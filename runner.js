@@ -52,7 +52,7 @@ import { CHAIN_POLL_SECONDS, ChainReads, Clock, Highest, NodeError, NotHeld, cha
 import { FeeCeilingError, SendRefused, SendReverted, Sender, runEnded } from './sends.js';
 import {
   CLAIMS_ON, LARGE_FILE, NO_COMMITS, ORDER_CANCELED, ORDER_CLOSED, ORDER_OPEN, ORDER_PROCESSING, QUOTE_PAGE, QUOTE_PAGE_DEFAULT, REQUEST_AVAILABLE,
-  REQUEST_CANCELED, T3, TermsReads, TermsRefused, addArguments, addTerms, addedBy, bidOfQuote, blockAtTime, epcUnits, escrowOf,
+  REQUEST_CANCELED, STILL_OPEN, TermsReads, TermsRefused, addArguments, addTerms, addedBy, bidOfQuote, blockAtTime, epcUnits, escrowOf,
   fileMaxBytes, ledgerCharge, offerAsk, recordsText, settingsOf
 } from './requestTerms.js';
 import { readKeySets, resolveKeyStore } from './keySet.js';
@@ -301,7 +301,7 @@ export const RELEASE_POINTERS = [
   ['reservationBroker', 'reservationBrokerAddress']
 ];
 // The chain time back from the head in which the wallet's open requests are
-// told before an add (requestTerms.T3).
+// told before an add (requestTerms.STILL_OPEN).
 export const OPEN_REQUESTS_SECONDS = 7200;
 // The rows in each direction a session's request buys at least: the PoX
 // admits relaysPerHour x the hours in each direction, the close row among
@@ -693,7 +693,7 @@ class EthernityCloudRunner extends EventTarget {
   // quote() and the parameter sets. What is read is told: the image's
   // records, the bid where none was given, the run that declares no commits,
   // and each request of this wallet of the last two hours that is still
-  // open (requestTerms.T3). Refused before anything is sent
+  // open (requestTerms.STILL_OPEN). Refused before anything is sent
   // (requestTerms.TermsRefused, or an Error where the network serves
   // requests by claims): settings the add would revert on, an EPC above its
   // bound, a marked image without options.allowMarkedImage, a pinned node
@@ -738,7 +738,7 @@ class EthernityCloudRunner extends EventTarget {
     await this.tellOpenRequests(reads, head);
   }
 
-  // requestTerms.T3 for each request of this wallet added in the last
+  // requestTerms.STILL_OPEN for each request of this wallet added in the last
   // OPEN_REQUESTS_SECONDS of chain time that is AVAILABLE or whose order is
   // OPEN and that no runner of this process holds; a read that fails tells
   // nothing.
@@ -748,7 +748,7 @@ class EthernityCloudRunner extends EventTarget {
       const start = await blockAtTime(reads.reads, head.timestamp - OPEN_REQUESTS_SECONDS, head);
       const ids = await addedBy(this.pox.getContract(), wallet, start, head.number, LOG_RANGE_BLOCKS);
       const held = new Set([...HELD_REQUESTS].filter((key) => key.startsWith(`${this.requestsKey()}|`)).map((key) => Number(key.split('|').pop())));
-      for (const [id, escrow] of await reads.openRequests(head.number, ids, held)) this.dispatchECEvent(T3(id, escrow), ECLog.WARNING);
+      for (const [id, escrow] of await reads.openRequests(head.number, ids, held)) this.dispatchECEvent(STILL_OPEN(id, escrow), ECLog.WARNING);
     } catch (error) {
       this.dispatchECEvent(`The open requests of this wallet were not read (${providerMessage(error)})`, ECLog.DEBUG);
     }

@@ -57,14 +57,14 @@
 //    send's depth. A read that fails, or that a replica answers for a block
 //    it does not hold, decides nothing.
 // 5. The wait has no end of its own: after RECEIPT_NOTICE_SECONDS without a
-//    receipt T2 is told, and while the newest block's number has not moved
-//    for STILL_SECONDS of the steady clock T1, each once a minute. Where the
-//    program holds the key, the fees follow EIP-1559 and the newest base fee
-//    is above the open send's maxFeePerGas, the call is signed again at the
-//    same nonce at that base fee's fee, at least 12.5 % above the last,
-//    within the ceiling; a receipt of any of its hashes lands the send. The
-//    wait ends where the run ends (`ended()`): an Error whose code is
-//    ECError.CLOSED, naming the hash handed over.
+//    receipt NO_RECEIPT is told, and while the newest block's number has not
+//    moved for STILL_SECONDS of the steady clock CHAIN_STILL, each once a
+//    minute. Where the program holds the key, the fees follow EIP-1559 and
+//    the newest base fee is above the open send's maxFeePerGas, the call is
+//    signed again at the same nonce at that base fee's fee, at least 12.5 %
+//    above the last, within the ceiling; a receipt of any of its hashes lands
+//    the send. The wait ends where the run ends (`ended()`): an Error whose
+//    code is ECError.CLOSED, naming the hash handed over.
 import { ethers } from 'ethers';
 import { ChainReads, Clock, nodeErrorMessage } from './chainReads.js';
 import { ECError } from './enums.js';
@@ -93,8 +93,10 @@ const GAS_MARGIN = [5n, 4n];
 // number of gwei, where setMaxFeePerGas gave none.
 export const MAX_FEE_PER_GAS_ENV = 'ECLD_MAX_FEE_PER_GAS';
 
-export const T1 = (s, n) => `The chain has made no block for ${s} s (the newest is ${n}). Nothing is sent again; the run goes on with the next block.`;
-export const T2 = (what, hash, s) => `${what}: transaction ${hash} has no receipt after ${s} s; it is waited for and not sent a second time.`;
+// What is told while the chain makes no block, and of a send with no
+// receipt.
+export const CHAIN_STILL = (s, n) => `The chain has made no block for ${s} s (the newest is ${n}). Nothing is sent again; the run goes on with the next block.`;
+export const NO_RECEIPT = (what, hash, s) => `${what}: transaction ${hash} has no receipt after ${s} s; it is waited for and not sent a second time.`;
 // What is told of a node's error answer to a send's estimate and to its
 // first hand-over.
 export const ESTIMATE_ANSWERED = (what, message) => `${what}: the node answered its gas estimate with an error (${message}); nothing was sent.`;
@@ -515,11 +517,11 @@ export class Sender {
         movedAt = now;
       }
       if (opened.signed.length && now - opened.handedAt >= RECEIPT_NOTICE_SECONDS && (toldWaiting === null || now - toldWaiting >= NOTICE_EVERY_SECONDS)) {
-        this.told(T2(send.what, this.lastHash(opened), Math.floor(now - opened.handedAt)));
+        this.told(NO_RECEIPT(send.what, this.lastHash(opened), Math.floor(now - opened.handedAt)));
         toldWaiting = now;
       }
       if (newest !== null && now - movedAt >= STILL_SECONDS && (toldStill === null || now - toldStill >= NOTICE_EVERY_SECONDS)) {
-        this.told(T1(Math.floor(now - movedAt), newest));
+        this.told(CHAIN_STILL(Math.floor(now - movedAt), newest));
         toldStill = now;
       }
       if (head) {

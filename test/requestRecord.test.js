@@ -26,10 +26,13 @@ const REQUEST_FIELDS = [
 
 after(() => configureResultKeyStore());
 
+// The account of the runner's wallet: Hardhat's account 0.
+const ACCOUNT = '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266';
+
 // A bloxberg testnet runner whose reads before a request answer at once and
 // whose wallet is connected; its events are recorded.
 const runnerOn = async () => {
-  const runner = new EthernityCloudRunner(ECAddress.BLOXBERG.TESTNET_ADDRESS, { provider: providerOn(8995), signer: { getAddress: async () => '0xF79648481c486406F0872401bDCfdA2d6152a6E1' } });
+  const runner = new EthernityCloudRunner(ECAddress.BLOXBERG.TESTNET_ADDRESS, { provider: providerOn(8995), signer: { getAddress: async () => ACCOUNT } });
   runner.events = [];
   runner.dispatchECEvent = (message) => runner.events.push(message);
   runner.connect = async () => {};
@@ -107,7 +110,7 @@ test('a session\'s input is sealed to its own request\'s key set after a run of 
     storage,
     chainId: 8995n,
     pox: ECAddress.BLOXBERG.TESTNET_PROTOCOL_ADDRESS,
-    account: '0xF79648481c486406F0872401bDCfdA2d6152a6E1',
+    account: ACCOUNT,
     orderId: 31,
     challenge: { line: null, cid: null, digest: new Uint8Array(32).fill(3) },
     trustedZone: { name: 'etny-pynithy-testnet-pox20', imageHash: 'bafkreisessionzone', certificate: null, keySet: keySet(1) }

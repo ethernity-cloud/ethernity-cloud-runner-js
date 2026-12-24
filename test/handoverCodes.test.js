@@ -1,4 +1,5 @@
-// Phase D task codes and the result string v5: the handover and termination
+// The task codes of a session handed over, a terminated task and a delivery
+// fault, and the result string v5: the handover and termination
 // outcomes 41-43 are named and their rows send nothing again, the delivery
 // faults 45 and 46 are the node's, the replay notice 54 is named, and every
 // example result of pox-smart-contract-litvm spec/result-v5.json at

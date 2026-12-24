@@ -122,7 +122,8 @@ test('an input dataset is stored sealed as an input of suite 2 and named with it
     terms: { fileMaxBytes: 104857600, settings: { allowLargeFiles: false } },
     chainId: 31337n,
     pox: '0x5fc8d32690cc91d4c39d9d3abcbd16989f875707',
-    account: '0xF79648481c486406F0872401bDCfdA2d6152a6E1',
+    // Hardhat's account 0.
+    account: '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266',
     challenge: { line: null, cid: null, digest: new Uint8Array(32).fill(7) },
     trustedZone: { name: null, imageHash: null, certificate: null, keySet: { publicKey: hexToBytes(ks.vectors.images.trustedzone.publicKey), keyVersion: 1 } }
   };

@@ -44,7 +44,7 @@ test('the networks are the PoX 2.0 testnets, each but IoTeX\'s with its -unsafe 
   ]);
 });
 
-test('the bloxberg testnet alone holds a deployment, the cut\'s PoX and token on chain 8995', () => {
+test('the bloxberg testnet alone holds a deployment, its PoX and token of 2026-12-22 on chain 8995', () => {
   const held = ENTRIES.filter(([name, type]) => networkEntry(name, type).pox !== null);
   assert.deepEqual(held, [['BLOXBERG', 'TESTNET']]);
   const entry = networkEntry('BLOXBERG', 'TESTNET');
@@ -180,7 +180,7 @@ test('contracts of another form are refused by the constructor and by setNetwork
 test('a private key is bound to its network\'s RPC, the shared word\'s only with a chain id or an RPC of the caller\'s', () => {
   for (const [word, chainId, url] of [
     [ECAddress.BLOXBERG.TESTNET_ADDRESS, undefined, 'https://bloxberg.ethernity.cloud'],
-    [ECAddress.SEPOLIA.TESTNET_ADDRESS, undefined, 'https://ethereum-sepolia-rpc.publicnode.com'],
+    [ECAddress.SEPOLIA.TESTNET_ADDRESS, undefined, 'https://sepolia.gateway.tenderly.co'],
     [ECAddress.LITVM.TESTNET_ADDRESS, 4441, 'https://rpc.testnet.liteforge.zeeve.net/']
   ]) {
     const runner = new EthernityCloudRunner(word, { privateKey: KEY }, chainId);

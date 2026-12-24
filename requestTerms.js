@@ -82,7 +82,9 @@ const KIND_CUSTOM = 3;
 export const CLAIMS_ON = 'This network serves requests by claims, which this release does not read; nothing was sent.';
 export const LARGE_FILE = 'This file is larger than 100 MB (104,857,600 bytes). Its checksum is not checked against the file the operator delivers. If a checksum error shows, the task is paid as run and the operator is not charged.';
 export const PAID_ENDS = 'A task of this dApp whose program began and that ends under code 20 or 62 is paid.';
-export const T3 = (id, escrow) => `Request ${id} of this wallet is still open with an escrow of ${escrow} wei: attachTask or cancelRequest. This run adds another one.`;
+// Told before an add of each request of the wallet that is still open
+// (runner.tellOpenRequests).
+export const STILL_OPEN = (id, escrow) => `Request ${id} of this wallet is still open with an escrow of ${escrow} wei: attachTask or cancelRequest. This run adds another one.`;
 // Told before the add of a run that declares no commits.
 export const NO_COMMITS = 'This run declares no commits (execution.esr.expectedCommits 0): a dApp that commits state ends under code 34.';
 

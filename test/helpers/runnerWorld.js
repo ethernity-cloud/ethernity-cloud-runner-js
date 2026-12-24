@@ -30,15 +30,17 @@ export const IMAGE_CID = 'bafkreisecurelockimageofthetestworldxxxxxxxxxxxxxxxxxx
 export const ZONE_CID = 'bafkreitrustedzoneimageofthetestworldxxxxxxxxxxxxxxxxxxxxxx';
 export const COMPOSE_CID = 'QmComposeOfTheTestWorld';
 
-// The pricing's params(): the cut's gflopsMax 6,400, maxOrderHours 168 and
-// gflopsMaxDefault 400.
+// The pricing's params(): gflopsMax 6,400, maxOrderHours 168 and
+// gflopsMaxDefault 400, the figures of the bloxberg testnet's deployment of
+// 2026-12-22.
 export const PARAMS = [10n ** 15n, 10n ** 16n, 5000n, 1n, 1n, 1n, 1, 1, 100, 6400, 3600, 168, 24, 0n, 3600, 10, 24, 400];
 
 const model = (abi, state, views, sends = {}) => ({ iface: new ethers.Interface(abi), state, views, sends });
 
 // A parameter set of the matching: claims `claims`, fileMaxBytes `fileMax`,
-// the run's allowance `allowance` ([seconds, blocks]: the cut's first set's
-// by default), in force from `effectAt`.
+// the run's allowance `allowance` ([seconds, blocks]: by default those of the
+// first set of the bloxberg testnet's deployment of 2026-12-22), in force
+// from `effectAt`.
 export const parameterSet = ({ effectAt = 0, claims = false, fileMax = 104857600, startTimeout = 900, allowance = [600, 10] } = {}) => {
   const set = Array(40).fill(0);
   set[0] = effectAt;

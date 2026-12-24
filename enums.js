@@ -256,7 +256,7 @@ const IOTEX_TESTNET = {
 const SEPOLIA_TESTNET = {
   name: 'SEPOLIA TESTNET',
   chainId: 11155111,
-  rpcUrl: 'https://ethereum-sepolia-rpc.publicnode.com',
+  rpcUrl: 'https://sepolia.gateway.tenderly.co',
   tokenName: 'tECLD',
   pox: ECAddress.SEPOLIA.TESTNET_PROTOCOL_ADDRESS,
   token: null,

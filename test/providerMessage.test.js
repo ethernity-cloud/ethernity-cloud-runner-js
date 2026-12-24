@@ -10,7 +10,8 @@ import { TOKEN_ABI } from '../contract/abi/tokenAbi.js';
 import { ProviderAccountSigner } from '../walletContext.js';
 import { providerMessage } from '../utils.js';
 
-const WALLET = '0x4d0bb63ae867d04dd627fceb4519c9b93d2717b4';
+// Hardhat's account 0.
+const WALLET = '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266';
 const TOKEN = '0x02882F03097fE8cD31afbdFbB5D72a498B41112c';
 // The browser's network error as fetch throws it, and as a browser wallet
 // relays it under its own JSON-RPC error.

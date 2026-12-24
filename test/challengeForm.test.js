@@ -31,7 +31,8 @@ import { readSuitePrefix } from '../suitePrefix.js';
 
 const POX = '0x5fc8d32690cc91d4c39d9d3abcbd16989f875707';
 const CHAIN_ID = 31337n;
-const ACCOUNT = '0xF79648481c486406F0872401bDCfdA2d6152a6E1';
+// Hardhat's account 0.
+const ACCOUNT = '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266';
 // The challenges the road is checked over.
 const ATTEMPTS = 16;
 
