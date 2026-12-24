@@ -25,8 +25,9 @@ import { ECError, ECLog, taskStatusName } from './enums.js';
  * The session is read at one block, its rows walked back from the blocks
  * sessionOf names (read). The session's start (SessionStarted) names the
  * task wallet; its attestation is the trustedzone's DER signature of the
- * start's statement, verified against the trustedzone's certificate,
- * followed by the start's tag under the order's proof key. No row and no
+ * start's statement, verified against the certificate of a build of the
+ * trustedzone's name, followed by the start's tag under the order's proof
+ * key. No row and no
  * result of a session whose start fails is used. Each output row (OutputRow)
  * is used only once it is 119 bytes of version 2 and its tag verifies at its
  * position; no reader tests its signature. Each input the runner writes is a
@@ -365,10 +366,13 @@ export class EthernityCloudSession {
 
   // The start of the session `state` names: its one SessionStarted log in
   // the state's startBlock, of the state's task wallet, verified by its DER
-  // signature under the trustedzone's certificate, its length and its tag
-  // (sessionRows.startCheck); a start that fails a test is refused, and no
-  // row and no result of the session is used. NotHeld where the block holds
-  // no such log, or more than one.
+  // signature, its length and its tag (sessionRows.startCheck) under the
+  // certificate of the build of the trustedzone's name under which its DER
+  // signature verifies (_builds, at the state's block); that build is the
+  // record's trustedzone from then on, and a key set of another build is
+  // read again for the next input. A start that fails a test is refused,
+  // and no row and no result of the session is used. NotHeld where the block
+  // holds no such log, or more than one.
   async _takeStart(reads, pox, state) {
     const topics = [pox.interface.getEvent('SessionStarted').topicHash, ethers.toBeHex(this.orderId, 32)];
     const logs = await reads.logsAt(state.startBlock, await pox.getAddress(), topics);
@@ -377,15 +381,38 @@ export class EthernityCloudSession {
     if (taskWallet.toLowerCase() !== String(state.taskWallet).toLowerCase()) throw new NotHeld(`the SessionStarted log of order ${this.orderId} names another task wallet`);
     const bytes = ethers.getBytes(attestation);
     const order = this._order(taskWallet);
-    const why = await startCheck({ attestation: bytes, keyPem: this.record.trustedZone.certificate, key: this.proofKey, order });
+    let why = 'der';
+    let build = null;
+    for await (const candidate of this._builds(state.block)) {
+      why = await startCheck({ attestation: bytes, keyPem: candidate.certificate, key: this.proofKey, order });
+      if (why !== 'der') {
+        build = candidate;
+        break;
+      }
+    }
     if (why) {
       this.startRefusal = why;
       this.runner.dispatchECEvent(`Session ${this.orderId}: the start fails its ${why} test; no row and no result of this session is used`, ECLog.ERROR);
       return;
     }
+    const { trustedZone } = this.record;
+    if (build.hash !== trustedZone.imageHash) Object.assign(trustedZone, { imageHash: build.hash, certificate: build.certificate, keySet: null });
     this.start = { taskWallet, attestation: bytes, startHead: startHead({ ...order, attestation: bytes }) };
     this.outputHead = this.start.startHead;
-    this.runner.dispatchECEvent(`Session: task wallet attested by the trustedzone: ${taskWallet}`);
+    this.runner.dispatchECEvent(`Session: task wallet attested by the trustedzone ${trustedZone.name} build ${build.hash}: ${taskWallet}`);
+  }
+
+  // The builds a start is verified under, each { hash, certificate } once:
+  // the record's trustedzone where it holds a certificate, then the builds
+  // of its name at `block` (runner.trustedZoneBuilds).
+  async *_builds(block) {
+    const { trustedZone } = this.record;
+    const seen = new Set();
+    if (trustedZone.certificate) {
+      seen.add(trustedZone.imageHash);
+      yield { hash: trustedZone.imageHash, certificate: trustedZone.certificate };
+    }
+    if (trustedZone.name) yield* this.runner.trustedZoneBuilds(this.record, block, seen);
   }
 
   // The outputs of the output rows held past those given, in their order,
@@ -509,6 +536,19 @@ export class EthernityCloudSession {
     return Boolean(state && this.start && (state.status === 1 || state.status === 2) && !state.terminatedAt && state.timestamp < this.end);
   }
 
+  /** The handles of the order's input rows but its close row,
+      { orderId, position }, in their order, once a read holds every row of
+      the session (none before its start, nor of a start that fails its
+      test), read every CHAIN_POLL_SECONDS of the runner's clock. */
+  async handles() {
+    for (let reads = 0; ; reads += 1) {
+      if (reads > 0) await this.runner.clock.sleep(CHAIN_POLL_SECONDS);
+      await this.read();
+      if (this.startRefusal || (this.state && this.state.status === 0)) return [];
+      if (this._held()) return this.inputRows.filter((row) => row.read.kind !== 'close').map((row) => ({ orderId: this.orderId, position: row.position }));
+    }
+  }
+
   /** The session as a read finds it at one block: { orderId, running,
       sessionStatus, terminated, remainingSeconds, admitted, inputs, outputs,
       unanswered (the positions of the input rows no output answers),
@@ -542,8 +582,10 @@ export class EthernityCloudSession {
       end on, by the read's block time; past MAX_SESSION_MESSAGES messages
       (the seq the enclave expects, _nextSeq, at it); where no output row is
       left for an answer, or only the close row's place among the inputs
-      (rows-used). The input is sealed to the trustedzone's suite-2 key as an
-      envelope of kind 0x04 naming the order, and added to the caller's own
+      (rows-used). The input is sealed to the suite-2 key of the trustedzone
+      build the start verifies under (its key set read through the gate,
+      runner.keySetOf, where the record holds none) as an envelope of kind
+      0x04 naming the order, and added to the caller's own
       IPFS API, which answers the CID the runner gives its bytes
       (ipfs.Storage.uploadToIPFS) before any row names it; without such an
       API nothing is sent (NO_INPUT_STORAGE). A sealed input above the bound
@@ -610,6 +652,10 @@ export class EthernityCloudSession {
     }
     const plaintext = utf8Bytes(text);
     const { chainId, pox: poxAddress, trustedZone } = this.record;
+    if (!trustedZone.keySet) {
+      if (!this.record.contracts) await this.runner.verifyProtocol(this.record);
+      trustedZone.keySet = await this.runner.keySetOf(this.record.contracts, state.block, this.record.secureLock.imageHash, trustedZone.imageHash);
+    }
     const envelope = await sealEnvelope({
       kind: KIND.sessionInput, publicKey: trustedZone.keySet.publicKey, keyVersion: trustedZone.keySet.keyVersion, orderId: id, chainId, pox: poxAddress, plaintext
     });

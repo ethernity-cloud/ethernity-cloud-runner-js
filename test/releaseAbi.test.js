@@ -5,7 +5,8 @@
 // its mutability to that ABI file, which is held to its SHA-256; the token's
 // three to abi/IEthernityCloudERC20.json, faucet() by its selector; the
 // positions the runner reads of params() and parameterSet(index) name their
-// members; the older road's calls stand in no ABI file of the release.
+// members; the call the trustedzone signs stands in no ABI file of the
+// release.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
@@ -16,7 +17,6 @@ import {
   SET_FILE_MAX_BYTES, SET_INPUT_BLOCKS, SET_INPUT_SECONDS, SET_MESSAGE_MAX_BYTES
 } from '../contract/abi/poxAbi.js';
 import { TOKEN_ABI } from '../contract/abi/tokenAbi.js';
-import { OLDER_CALLS_ABI } from '../contract/abi/olderCallsAbi.js';
 
 // The ABI files the fragments are held to, with their SHA-256 at SPEC_COMMIT.
 const FILES = {
@@ -157,14 +157,18 @@ test('the verdict of an order, its expiry, its reclaim and a sealed verdict the 
   assert.ok(new ethers.Interface(APPROVALS_ABI).getFunction('verdictHeld(uint256)'));
 });
 
-test('the calls of the older road and the call the trustedzone signs for a result stand in no ABI file of the release', (t) => {
+test('the call the trustedzone signs for a result stands in no ABI file of the release', (t) => {
   const sel = specOrSkip(t, 'abi-selectors.json');
   const files = filesOrSkip(t, ['EthernityImplementationV2_2_0.json']);
   if (!sel || !files) return;
-  const signatures = [];
-  new ethers.Interface(OLDER_CALLS_ABI).forEachFunction((f) => signatures.push(f.format('sighash')));
-  for (const signature of [...signatures, '_addResultToOrder(uint256,string)']) {
-    assert.equal(files['EthernityImplementationV2_2_0.json'].getFunction(signature), null, signature);
-    assert.equal(sel.entries.find((e) => e.signature === signature), undefined, signature);
-  }
+  const signature = '_addResultToOrder(uint256,string)';
+  assert.equal(files['EthernityImplementationV2_2_0.json'].getFunction(signature), null, signature);
+  assert.equal(sel.entries.find((e) => e.signature === signature), undefined, signature);
+});
+
+test('the builds of a trustedzone\'s name are the image registry\'s list and the certificate of each build', () => {
+  const registry = new ethers.Interface(REGISTRY_ABI);
+  assert.equal(registry.getFunction('trustedZoneVersionsHash(string,string,uint256)').selector, '0xb4ef11d7');
+  assert.ok(registry.getFunction('getTrustedZoneImageCertPublicKey(string)'));
+  assert.ok(new ethers.Interface(POX_ABI).getFunction('getDORequestImages(uint256)'));
 });

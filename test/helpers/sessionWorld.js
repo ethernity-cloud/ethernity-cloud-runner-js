@@ -8,11 +8,13 @@
 // and whose trustedzone's certificate is `keyPem`, on a runner of a Kubo API
 // of the caller's own (kubo.js) that serves the rows' objects.
 import { ethers } from 'ethers';
-import { NAMED, TRUSTEDZONE, WALLET, ZONE_CID, runnerWorld } from './runnerWorld.js';
+import { COMPOSE_CID, IMAGE_CID, NAMED, TRUSTEDZONE, WALLET, ZONE_CID, runnerWorld } from './runnerWorld.js';
 import { outputRow, resultOrder, startSession } from './poxModels.js';
 import { API, CAT, Kubo } from './kubo.js';
 import { EthernityCloudSession } from '../../session.js';
 import { cidv1Raw } from '../../ipfs.js';
+import { imageString, inputString } from '../../suitePrefix.js';
+import { ZERO_CHECKSUM } from '../../enums.js';
 import { beBytes, concatBytes, utf8Bytes } from '../../suite2Crypto.js';
 import { outputTagMessage, proofKey, tag } from '../../proofTags.js';
 import { OUTPUT_STATUS } from '../../sessionRows.js';
@@ -21,21 +23,34 @@ export const NODE = ethers.getAddress(`0x${'22'.repeat(20)}`);
 const OTHER = `0x${'44'.repeat(20)}`;
 const STATUS = Object.fromEntries(Object.entries(OUTPUT_STATUS).map(([n, name]) => [name, Number(n)]));
 
+// The CID of the challenge line the session's request names.
+export const CHALLENGE_CID = cidv1Raw(utf8Bytes('the challenge line'));
+
 // `keySet`, { publicKey, keyVersion }, the trustedzone's key set its inputs
-// are sealed to; `matching`, whether the PoX names a PoxMatching.
-export const sessionWorld = async (t, { sr, keyPem, seed = new Uint8Array(32), hours = 1, admitted = 16, keySet = null, matching = true, create = true } = {}) => {
+// are sealed to; `keySets`, key-set.json, the registry's key sets
+// (runnerWorld); `matching`, whether the PoX names a PoxMatching; `status`,
+// the order's (1 PROCESSING, 0 OPEN). The request's strings are logged in
+// its createdBlock (DORequestData), and its add (_addDORequestEV).
+export const sessionWorld = async (t, {
+  sr, keyPem, seed = new Uint8Array(32), hours = 1, admitted = 16, keySet = null, keySets = null, matching = true, status = 1, create = true
+} = {}) => {
   const orderId = sr.orderId;
-  const w = runnerWorld({ chainId: sr.chainId, pox: ethers.getAddress(sr.pox), matching });
+  const w = runnerWorld({ chainId: sr.chainId, pox: ethers.getAddress(sr.pox), matching, keySets });
   w.kubo = new Kubo().install(t);
   await w.runner.initializeStorage(API);
   const now = w.chain.blocks[w.chain.head].timestamp;
   const { state } = w.pox;
-  state.requests.push({
-    owner: WALLET.toLowerCase(), hours, status: 1, escrow: 10n ** 18n, taken: 0n, createdAt: now, createdBlock: 1, session: true,
-    pinned: null, order: orderId, strings: ['', '', '', ''], arguments: []
+  const strings = [imageString(IMAGE_CID, TRUSTEDZONE, COMPOSE_CID, CHALLENGE_CID), `v4:${CHALLENGE_CID}:${'0'.repeat(64)}`, inputString({ checksum: ZERO_CHECKSUM, session: true }), ''];
+  w.chain.actions.push((ctx) => {
+    state.requests.push({
+      owner: WALLET.toLowerCase(), hours, status: 1, escrow: 10n ** 18n, taken: 0n, createdAt: ctx.timestamp, createdBlock: ctx.block, session: true,
+      pinned: null, order: orderId, strings, arguments: []
+    });
+    ctx.emit(w.pox.address, 'DORequestData', [0, ...strings]);
+    ctx.emit(w.pox.address, '_addDORequestEV', [WALLET, 0]);
   });
   for (let id = 0; id < orderId; id += 1) state.orders.push({ owner: OTHER, node: NODE, request: 0, status: 2, placedAt: now, approvedAt: now, startTimeout: 900, outcome: 0 });
-  state.orders.push({ owner: WALLET.toLowerCase(), node: NODE, request: 0, status: 1, placedAt: now, approvedAt: now, startTimeout: 900, outcome: 0 });
+  state.orders.push({ owner: WALLET.toLowerCase(), node: NODE, request: 0, status, placedAt: now, approvedAt: status === 1 ? now : 0, startTimeout: 900, outcome: 0 });
   w.chain.mine();
   w.orderId = orderId;
   w.placedAt = now;
@@ -75,7 +90,7 @@ export const sessionWorld = async (t, { sr, keyPem, seed = new Uint8Array(32), h
     ...w.runner.newRecord({ session: true }), chainId: BigInt(sr.chainId), pox: ethers.getAddress(sr.pox), account: WALLET,
     contracts: { ...NAMED, matching: matching ? NAMED.matching : ethers.ZeroAddress },
     orderId, doRequestId: 0, node: NODE, clientChallenge: sr.suite2Session.challenge, seed,
-    challenge: { line: null, cid: cidv1Raw(utf8Bytes('the challenge line')), digest: null },
+    challenge: { line: null, cid: CHALLENGE_CID, digest: null },
     trustedZone: { name: TRUSTEDZONE, imageHash: ZONE_CID, keySet, certificate: keyPem }
   };
   if (create) w.session = await EthernityCloudSession.create(w.runner, w.record);

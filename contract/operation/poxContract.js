@@ -1,10 +1,9 @@
 // The one road to a network's PoX 2.0 deployment: the PoX through the
-// release's fragments (poxAbi.POX_ABI) and the calls of the older road
-// (olderCallsAbi.OLDER_CALLS_ABI), its token (tokenAbi.TOKEN_ABI), and any
-// contract the PoX names, each on the wallet context's provider and signer.
+// release's fragments (poxAbi.POX_ABI), its token (tokenAbi.TOKEN_ABI), and
+// any contract the PoX names, each on the wallet context's provider and
+// signer.
 import { ethers } from 'ethers';
 import { POX_ABI } from '../abi/poxAbi.js';
-import { OLDER_CALLS_ABI } from '../abi/olderCallsAbi.js';
 import { TOKEN_ABI } from '../abi/tokenAbi.js';
 import { contractRunners } from '../../walletContext.js';
 
@@ -41,7 +40,7 @@ export default class PoxContract {
     this.walletContext = walletContext;
     ({ provider: this.provider, signer: this.signer } = contractRunners(walletContext));
     this.deployment = deployment;
-    this.poxContract = deployment ? new ethers.Contract(deployment.pox, [...POX_ABI, ...OLDER_CALLS_ABI], this.signer || this.provider) : null;
+    this.poxContract = deployment ? new ethers.Contract(deployment.pox, POX_ABI, this.signer || this.provider) : null;
     this.tokenContract = deployment ? new ethers.Contract(deployment.token, TOKEN_ABI, this.signer || this.provider) : null;
   }
 

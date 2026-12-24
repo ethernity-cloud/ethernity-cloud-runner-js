@@ -98,18 +98,31 @@ export const runnerWorld = ({ keySets, matching = true, version = '2.0', token =
     }));
   }
   const images = keySets ? keySets.vectors.images : null;
+  // The registry's images: the securelock's and the trustedzone's newest;
+  // the key set of each image by its CID (keySetOf); the builds of a
+  // trustedzone's name in their list's order, [CID, certificate] each.
   chain.deploy(NAMED.imageRegistry, model(REGISTRY_ABI, {
     records: { [IMAGE_CID]: [1, 7, true, 2, false, 0, ethers.ZeroHash, ethers.ZeroHash] },
     epc: { [IMAGE_CID]: 2 },
     image: [IMAGE_CID, 'image certificate', COMPOSE_CID],
     zone: [ZONE_CID, images ? 'zone certificate' : '', ''],
-    keySets: images ? { securelock: images.securelock.value, trustedzone: images.trustedzone.value } : { securelock: '0x', trustedzone: '0x' },
+    keySetOf: images ? { [IMAGE_CID]: images.securelock.value, [ZONE_CID]: images.trustedzone.value } : {},
+    builds: {},
     sessions: images ? { securelock: images.securelock.session, trustedzone: images.trustedzone.session } : { securelock: '', trustedzone: '' }
   }, {
     imageRecords: (s, [cid]) => [s.records[cid] || [0, 0, false, 0, false, 0, ethers.ZeroHash, ethers.ZeroHash]],
     imageEpcUnits: (s, [cid]) => s.epc[cid] || 0,
-    imageKeySet: (s, [cid]) => (cid === s.image[0] ? s.keySets.securelock : '0x'),
-    trustedZoneImageKeySet: (s, [cid]) => (cid === s.zone[0] ? s.keySets.trustedzone : '0x'),
+    imageKeySet: (s, [cid]) => (cid === s.image[0] && s.keySetOf[cid] ? s.keySetOf[cid] : '0x'),
+    trustedZoneImageKeySet: (s, [cid]) => (cid !== s.image[0] && s.keySetOf[cid] ? s.keySetOf[cid] : '0x'),
+    trustedZoneVersionsHash: (s, [name, , index]) => {
+      const build = (s.builds[name] || [])[Number(index)];
+      if (!build) throw new Revert('');
+      return build[0];
+    },
+    getTrustedZoneImageCertPublicKey: (s, [cid]) => {
+      const build = Object.values(s.builds).flat().find(([hash]) => hash === cid);
+      return build ? build[1] : '';
+    },
     getImageSession: (s) => s.sessions.securelock,
     getTrustedZoneImageSession: (s) => s.sessions.trustedzone,
     getLatestImageVersionPublicKey: (s, [name]) => {

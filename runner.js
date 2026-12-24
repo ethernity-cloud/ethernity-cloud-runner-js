@@ -556,15 +556,7 @@ class EthernityCloudRunner extends EventTarget {
     this.dispatchECEvent(`TRUSTEDZONE_IMAGE_IPFS_HASH:${zone[0]}`, ECLog.DEBUG);
     this.dispatchECEvent(`ENCLAVE_DOCKER_COMPOSE_IPFS_HASH:${image[2]}`, ECLog.DEBUG);
     this.dispatchECEvent('Checking the suite-2 key sets of the images...');
-    const provider = this.pox.getProvider();
-    const keySet = await readKeySets({
-      registry,
-      keyStore: () => resolveKeyStore(record.contracts.approvals, provider, block),
-      securelockHash: image[0],
-      trustedzoneHash: zone[0],
-      unsafe: this.isUnsafe(),
-      blockTag: block
-    });
+    const keySet = await this.keySetOf(record.contracts, block, image[0], zone[0]);
     record.secureLock.imageHash = image[0];
     record.secureLock.compose = image[2];
     record.trustedZone.imageHash = zone[0];
@@ -2683,76 +2675,120 @@ class EthernityCloudRunner extends EventTarget {
   }
 
   /**
-   * Reattach to a running session order: seq resumes from the on-chain rows;
-   * the request's challenge and result key come from the result key store,
-   * found by the challenge CID of the order's image string (field 4). Pass
-   * secureLockEnclave to also read the images' key sets so sendInput works
-   * from this fresh process, through the IPFS API of the caller's own
-   * (NO_STORAGE without one); without it the handle is receive/close-only,
-   * and reads through the payload intake's public API where no storage is
-   * set (initializePublicIntake).
+   * The handle of a session order of this wallet, made in this process or
+   * another: the order and its request read at one block, the head read
+   * first (an id the PoX does not hold ends with chainReads.ReadReverted);
+   * the account the signer's own (an Error for an order of another wallet);
+   * the request's strings in its createdBlock, a session's by
+   * getDORequestImages (an Error for a request of no session); its keys the
+   * key ring gives under field 4 of its image string (else RequestError,
+   * KEYS_NOT_HELD). The trustedzone is field 2's name; the certificate and
+   * the key set its inputs are sealed to are those of the build of that
+   * name under which the session's start verifies (trustedZoneBuilds). An
+   * OPEN order is approved, or, where its end lies too near to run, rejected
+   * and its request cancelled (NoNodeError), as attachTask does. The handle
+   * reads through the runner's storage; without an IPFS API of the caller's
+   * own it sends no input (session.NO_INPUT_STORAGE). Its handles() are the
+   * order's input rows.
    */
-  async attachSession(orderId, secureLockEnclave = null) {
-    if (secureLockEnclave && !(this.storage && this.storage.api)) throw new Error(NO_STORAGE);
-    await this.resolveNetworkContext();
-    if (!this.storage) this.initializePublicIntake();
-    const contract = this.pox.getContract();
-    const order = await contract._getOrder(orderId);
+  async attachSession(orderId) {
+    if (this.localMode) throw new Error('Sessions are not available in LOCAL mode');
+    const [pox, reads] = await this.poxReads();
     const wallet = await this.pox.getSigner().getAddress();
-    if (String(order[0]).toLowerCase() !== String(wallet).toLowerCase()) {
-      throw new Error('Order does not belong to this wallet');
-    }
-    const meta = await contract._getDORequestMetadata(Number(order[2]));
-    const { suite, session } = readSuitePrefix(meta[3] || '');
-    if (suite !== 2 || !session) {
-      throw new Error('Order is not an interactive session of suite 2');
-    }
-    const challengeCid = String(meta[1] || '').split(':')[4];
-    const pointer = ipfsClient.cidPointer(challengeCid);
-    if (!pointer || pointer.kind !== 2) {
-      throw new Error('The order\'s image string names no challenge line');
-    }
-    // The trustedzone the order was placed with: field 2 of its image
-    // metadata (v3:image:trustedzone:compose:challenge:key).
-    const record = this.newRecord({ secureLock: secureLockEnclave, trustedZone: String(meta[1] || '').split(':')[2] || null, session: true });
+    const head = await this.polled(() => reads.head());
+    const order = await this.polled(() => reads.call(head.number, pox, '_getOrder', orderId), reads);
+    const id = Number(order[2]);
+    if (String(order[0]).toLowerCase() !== wallet.toLowerCase()) throw new Error(`Order ${orderId} is not of this wallet (${wallet}).`);
+    const [strings, images] = await this.polled(async () => [
+      await requestStrings(reads, pox, id, head.number),
+      await reads.call(head.number, pox, 'getDORequestImages', id)
+    ], reads);
+    if (!images[3]) throw new Error(`Order ${orderId} is not a session's: its request ${id} names no session.`);
+    const fields = String(strings[0]).split(':');
+    const record = this.newRecord({ secureLock: null, trustedZone: fields[2] || null, session: true });
     await this.requestBinding(record);
-    record.challenge = { line: null, cid: challengeCid, digest: pointer.digest };
+    await this.verifyProtocol(record);
+    const cid = challengeOf(strings[0]);
+    const pointer = ipfsClient.cidPointer(cid);
+    record.secureLock.imageHash = fields[1] || null;
+    record.challenge = { line: null, cid, digest: pointer ? pointer.digest : null };
+    record.doRequestId = id;
     record.orderId = Number(orderId);
-    record.doRequestId = Number(order[2]);
-    if (secureLockEnclave) {
-      this.selectTrustedZone(record.trustedZone.name);
-      await this.verifyProtocol(record);
-      await this.readImages(record);
+    record.node = order[1];
+    const keys = cid ? await this.foundKeys(record) : null;
+    if (!keys) throw new RequestError(KEYS_NOT_HELD(id, openResultKeyStore().location()), id, Number(orderId));
+    [record.clientChallenge, record.seed] = [keys.clientChallenge, keys.seed];
+    const status = Number(await this.polled(() => reads.call(head.number, pox, 'getOrderStatus', orderId), reads));
+    if (status === ORDER_OPEN) {
+      if (await this.tooLate(reads, record)) {
+        await this.reject(record.orderId);
+        await this.cancelAvailable(id);
+        throw new NoNodeError(`Order ${record.orderId} ends too near to run: it is rejected, and request ${id} was cancelled; its escrow is in your balance inside the PoX.`, id, record.orderId);
+      }
+      await this.approveTask(record);
     }
     return EthernityCloudSession.create(this, record);
   }
 
   /**
-   * Order ids of THIS wallet's session requests still PROCESSING -- running
-   * enclaves this wallet can reattach to.
+   * The entries of listRequests({ hours }) that are session requests whose
+   * order is PROCESSING: the sessions attachSession(orderId) takes up.
    */
-  async listSessions() {
-    await this.resolveNetworkContext();
-    const contract = this.pox.getContract();
-    const wallet = await this.pox.getSigner().getAddress();
-    const sessions = [];
-    let myOrders;
+  async listSessions({ hours } = {}) {
+    return (await this.listRequests({ hours })).filter((entry) => entry.session && entry.orderStatus === ORDER_PROCESSING);
+  }
+
+  // The builds of the trustedzone `record` names, read at `block` through the
+  // image registry the PoX names, each { hash, certificate } once, those of
+  // `seen` passed over: the newest certified build first
+  // (getLatestTrustedZoneImageCertPublicKey; none where the name has none),
+  // then the name's list from index 0 (trustedZoneVersionsHash and
+  // getTrustedZoneImageCertPublicKey) until the list's getter reverts past
+  // its end. The list grows at its end and names no length.
+  async *trustedZoneBuilds(record, block, seen = new Set()) {
+    if (!record.contracts) await this.verifyProtocol(record);
+    const registry = this.pox.at(record.contracts.imageRegistry, REGISTRY_ABI);
+    const reads = this.chainReads();
+    const { name } = record.trustedZone;
+    const past = (error) => error && error.code === 'CALL_EXCEPTION';
+    let newest = null;
     try {
-      myOrders = await contract._getMyDOOrders({ from: wallet });
-    } catch (e) {
-      this.dispatchECEvent(`Could not enumerate orders: ${e.message}`, ECLog.WARNING);
-      return sessions;
+      newest = await reads.call(block, registry, 'getLatestTrustedZoneImageCertPublicKey', name, VERSION);
+    } catch (error) {
+      if (!past(error)) throw error;
     }
-    for (const oid of myOrders) {
+    if (newest && !seen.has(newest[0])) {
+      seen.add(newest[0]);
+      yield { hash: newest[0], certificate: newest[1] };
+    }
+    for (let index = 0; ; index += 1) {
+      let hash;
       try {
-        const order = await contract._getOrder(Number(oid));
-        if (Number(order[4]) !== 1) continue;
-        const meta = await contract._getDORequestMetadata(Number(order[2]));
-        const { suite, session } = readSuitePrefix(meta[3] || '');
-        if (suite === 2 && session) sessions.push(Number(oid));
-      } catch (e) { /* skip unreadable orders */ }
+        hash = await reads.call(block, registry, 'trustedZoneVersionsHash', name, VERSION, index);
+      } catch (error) {
+        if (past(error)) return;
+        throw error;
+      }
+      if (seen.has(hash)) continue;
+      seen.add(hash);
+      yield { hash, certificate: await reads.call(block, registry, 'getTrustedZoneImageCertPublicKey', hash) };
     }
-    return sessions;
+  }
+
+  // The trustedzone's suite-2 key set a request is sealed to: the gate of the
+  // key sets of the securelock image `securelockHash` and the trustedzone
+  // image `trustedzoneHash` (keySet.readKeySets) at `block`, through the image
+  // registry and the key store `contracts` names (the PoX's,
+  // verifyProtocol); keySet.KeySetRefusedError where either fails.
+  async keySetOf(contracts, block, securelockHash, trustedzoneHash) {
+    return readKeySets({
+      registry: this.pox.at(contracts.imageRegistry, REGISTRY_ABI),
+      keyStore: () => resolveKeyStore(contracts.approvals, this.pox.getProvider(), block),
+      securelockHash,
+      trustedzoneHash,
+      unsafe: this.isUnsafe(),
+      blockTag: block
+    });
   }
 
   // What a run and a session's submission check before their request, and

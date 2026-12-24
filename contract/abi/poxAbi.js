@@ -122,7 +122,9 @@ export const REGISTRY_ABI = [
   'function getImageSession(string ipfsHash) view returns (string)',
   'function getTrustedZoneImageSession(string ipfsHash) view returns (string)',
   'function getLatestImageVersionPublicKey(string imageName, string version) view returns (string, string, string)',
-  'function getLatestTrustedZoneImageCertPublicKey(string imageName, string version) view returns (string, string, string)'
+  'function getLatestTrustedZoneImageCertPublicKey(string imageName, string version) view returns (string, string, string)',
+  'function trustedZoneVersionsHash(string, string, uint256) view returns (string)',
+  'function getTrustedZoneImageCertPublicKey(string ipfsHash) view returns (string)'
 ];
 
 export const APPROVALS_ABI = [
