@@ -17,9 +17,9 @@ import { OLDER_CALLS_ABI } from '../contract/abi/olderCallsAbi.js';
 import * as ipfs from '../ipfs.js';
 import { configureHeldCache } from '../heldCache.js';
 import { KeyRing, MemoryResultKeyStore } from '../resultKeyStore.js';
-import { bytesToHex, hexToBytes } from '../suite2Crypto.js';
+import { bytesToHex, hexToBytes, utf8Bytes } from '../suite2Crypto.js';
 import { KIND } from '../suite2Envelope.js';
-import { proofKey, resultTagMessage, tag } from '../proofTags.js';
+import { NO_POINTER, proofKey, resultTagMessage, tag } from '../proofTags.js';
 
 const POX = '0x5fc8d32690cc91d4c39d9d3abcbd16989f875707';
 const ACCOUNT = '0xF79648481c486406F0872401bDCfdA2d6152a6E1';
@@ -102,13 +102,14 @@ test('a CID\'s pointer: kind 2 and the SHA-256 of a raw block, kind 3 of a UnixF
 // The stored result of order 7 whose signer is the task wallet of `challenge`
 // and `enclaveChallenge`, its result string of task code `code` with field 2
 // `field2`, field 0 `version` and the tag under the challenge's proof key
-// (`tagOf` replaces it).
+// over no pointer, the rest after its transaction being no CID (`tagOf`
+// replaces the tag).
 const storedResult = async ({ challenge, enclaveChallenge, code, field2, version = 'v6t', tagOf = (tagHex) => tagHex }) => {
   const key = createHash('sha256').update(createHash('sha256').update(challenge + enclaveChallenge).digest('hex')).digest('hex');
   const wallet = new ethers.Wallet(`0x${key}`);
   const body = [version, String(code), field2, enclaveChallenge, ...Array(16).fill('0')].join(':');
   const order = { chainId: 31337n, pox: POX, orderId: 7, taskWallet: wallet.address };
-  const tagHex = bytesToHex(await tag(await proofKey(challenge), await resultTagMessage(order, body)));
+  const tagHex = bytesToHex(await tag(await proofKey(challenge), await resultTagMessage(order, utf8Bytes(body), NO_POINTER)));
   const result = `${body}:${tagOf(tagHex)}`;
   const iface = new ethers.Interface(OLDER_CALLS_ABI);
   const tx = await wallet.signTransaction({

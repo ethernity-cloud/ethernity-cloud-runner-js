@@ -42,6 +42,7 @@ export const POX_ABI = [
   'function orderTerminatedAt(uint256 orderId) view returns (uint64)',
   'function orderTerms(uint256 orderId) view returns (uint256 pricePerCuHourWei, uint32 gflops, uint256 chainFeeWei, uint256 gasPriceCapWei, uint256 gasAllocated, uint256 tokenPerPol)',
   'function settlementOutcome(uint256 orderId) view returns (uint8)',
+  'function verdictOf(uint256 orderId) view returns (uint24 word, uint40 judgedAt)',
   'function sessionOf(uint256 orderId) view returns (address taskWallet, uint64 startedAt, uint64 startBlock, uint8 status, uint32 outputs, uint32 inputs, uint64 lastOutputBlock, uint64 lastInputBlock, uint64 lastOutputAt, uint32 admitted, bytes32 outputHead, bytes32 inputHead, address node, address requester)',
   'function recordOf(address node) view returns (uint128 word, uint64 expiresAt, uint64 eventBlock, uint16 version, bool admitted, uint8 reason, bytes32 digest, uint256[] offerIds)',
   'function nodeTermsOf(address node) view returns (bool recordInForce, bool bonded_, uint64 since, uint8 live, bool found, uint256 lastOrderId, uint64 freedAt, bool paused)',
@@ -64,6 +65,8 @@ export const POX_ABI = [
   'event OrderRejected(uint256 indexed orderId, uint256 indexed doRequestId)',
   'event OrderResult(uint256 indexed orderId, string result)',
   'event OrderNoticed(uint256 indexed orderId, address indexed sender)',
+  'event OrderExpired(uint256 indexed orderId, uint256 refundWei)',
+  'event OrderReclaimed(uint256 indexed orderId, uint256 refundWei)',
   'event SessionStarted(uint256 indexed orderId, address taskWallet, bytes attestation)',
   'event OutputRow(uint256 indexed orderId, uint32 position, uint64 previousBlock, bytes32 previousHead, bytes row, bytes signature)',
   'event InputRow(uint256 indexed orderId, uint32 position, uint64 previousBlock, bytes32 previousHead, bytes row)'
@@ -73,6 +76,7 @@ export const POX_ABI = [
 // position.
 const PRICING_PARAMS = '(uint256 baseMinWei, uint256 baseRefWei, uint256 uRef, uint256 alpha, uint256 growth, uint256 decay, uint8 k, uint8 beta, uint32 cRef, uint32 gflopsMax, uint32 epochSeconds, uint16 maxOrderHours, uint32 gasEmaWindowEpochs, uint64 priorityFeeWei, uint32 oracleStaleSeconds, uint8 divergenceBoundPercent, uint32 emaWindowEpochs, uint32 gflopsMaxDefault)';
 export const PARAM_GFLOPS_MAX = 9;
+export const PARAM_EPOCH_SECONDS = 10;
 export const PARAM_MAX_ORDER_HOURS = 11;
 export const PARAM_GFLOPS_MAX_DEFAULT = 17;
 
@@ -92,6 +96,8 @@ export const READER_ABI = [
 export const SET_EFFECT_AT = 0;
 export const SET_CLAIMS = 1;
 export const SET_FILE_MAX_BYTES = 31;
+export const SET_ALLOWANCE_SECONDS = 36;
+export const SET_ALLOWANCE_BLOCKS = 37;
 
 export const MATCHING_ABI = [
   'function claimsOn() view returns (bool)',
@@ -117,4 +123,7 @@ export const REGISTRY_ABI = [
   'function getLatestTrustedZoneImageCertPublicKey(string imageName, string version) view returns (string, string, string)'
 ];
 
-export const APPROVALS_ABI = ['function registry() view returns (address)'];
+export const APPROVALS_ABI = [
+  'function registry() view returns (address)',
+  'function verdictHeld(uint256 orderId) view returns (bool)'
+];

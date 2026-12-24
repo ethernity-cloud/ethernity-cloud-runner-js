@@ -5,9 +5,11 @@
 // the PoX (20), the order (8) and the task wallet its start names (20). The
 // runner checks the start's tag, each output row's tag and the result's tag,
 // and tags the input rows it writes.
-import { beBytes, addressBytes, concatBytes, equalBytes, hmac, sha256, suite2Label, utf8Bytes } from './suite2Crypto.js';
+import { beBytes, addressBytes, concatBytes, equalBytes, hexToBytes, hmac, sha256, suite2Label, utf8Bytes } from './suite2Crypto.js';
 
 const HASH_BYTES = 32;
+// The pointer of a result that stores no object: 33 zero bytes.
+export const NO_POINTER = new Uint8Array(33);
 
 // HKDF of RFC 5869 with SHA-256: `length` bytes from `ikm` under `salt` and
 // `info`.
@@ -46,22 +48,25 @@ export const outputTagMessage = (order, position, row) =>
 // 176 bytes.
 export const inputTagMessage = (order, row) => concatBytes(orderHead('ecld-s2-input', order), row.subarray(0, 82));
 
-// The result's message: the head of ecld-s2-result and the SHA-256 of the
-// result's body, 127 bytes.
-export const resultTagMessage = async (order, body) => concatBytes(orderHead('ecld-s2-result', order), await sha256(utf8Bytes(body)));
+// The result's message: the head of ecld-s2-result, the SHA-256 of the
+// body's bytes `body` (the result string up to and without its last colon)
+// and the 33 bytes of the pointer of the result's stored object (its kind,
+// 1 byte, and its digest, 32 bytes; NO_POINTER where none is stored), 160
+// bytes (spec/result-fields.json v6t.tagRule).
+export const resultTagMessage = async (order, body, pointer) =>
+  concatBytes(orderHead('ecld-s2-result', order), await sha256(body), pointer);
 
 // Whether `given` is the tag of `message` under `key`, compared in full.
 export const tagVerifies = async (key, message, given) => equalBytes(await tag(key, message), given);
 
-// The reading of a suite-2 result string (spec/result-fields.json v6t): the
-// first test that fails, 'form' (field 0 does not end in t, or the last field
-// is not 64 lower-case hex digits) or 'tag' (the last field is not the tag of
-// the body, the string up to its last colon), or null.
-export const v6tCheck = async (result, key, order) => {
-  const at = result.lastIndexOf(':');
-  const field0 = result.split(':')[0];
-  const last = at < 0 ? '' : result.slice(at + 1);
-  if (!field0.endsWith('t') || !/^[0-9a-f]{64}$/.test(last)) return 'form';
-  const given = Uint8Array.from(last.match(/../g), (h) => parseInt(h, 16));
-  return (await tagVerifies(key, await resultTagMessage(order, result.slice(0, at)), given)) ? null : 'tag';
+// The reading of a suite-2 result string (spec/result-fields.json v6t
+// readers): the first test that fails, 'form' (field 0 does not end in t, or
+// the last field is not 64 lower-case hex digits) or 'tag' (the last field is
+// not the tag of the body's UTF-8 bytes and `pointer` under `key`), or null.
+export const v6tCheck = async (result, key, order, pointer) => {
+  const fields = result.split(':');
+  const last = fields[fields.length - 1];
+  if (fields.length < 2 || !fields[0].endsWith('t') || !/^[0-9a-f]{64}$/.test(last)) return 'form';
+  const body = utf8Bytes(result.slice(0, result.lastIndexOf(':')));
+  return (await tagVerifies(key, await resultTagMessage(order, body, pointer), hexToBytes(last))) ? null : 'tag';
 };

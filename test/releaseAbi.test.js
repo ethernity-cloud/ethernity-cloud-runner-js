@@ -11,8 +11,9 @@ import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { abiOrSkip, specOrSkip } from './helpers/litvmSpec.js';
 import {
-  APPROVALS_ABI, MATCHING_ABI, MATCH_READER_ABI, PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS,
-  POX_ABI, PRICING_ABI, READER_ABI, REGISTRY_ABI, SET_CLAIMS, SET_EFFECT_AT, SET_FILE_MAX_BYTES
+  APPROVALS_ABI, MATCHING_ABI, MATCH_READER_ABI, PARAM_EPOCH_SECONDS, PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS,
+  POX_ABI, PRICING_ABI, READER_ABI, REGISTRY_ABI, SET_ALLOWANCE_BLOCKS, SET_ALLOWANCE_SECONDS, SET_CLAIMS, SET_EFFECT_AT,
+  SET_FILE_MAX_BYTES
 } from '../contract/abi/poxAbi.js';
 import { TOKEN_ABI } from '../contract/abi/tokenAbi.js';
 import { OLDER_CALLS_ABI } from '../contract/abi/olderCallsAbi.js';
@@ -138,11 +139,22 @@ test('the positions the runner reads of params() and parameterSet(index) name th
   assert.equal(params[PARAM_GFLOPS_MAX], 'gflopsMax');
   assert.equal(params[PARAM_MAX_ORDER_HOURS], 'maxOrderHours');
   assert.equal(params[PARAM_GFLOPS_MAX_DEFAULT], 'gflopsMaxDefault');
+  assert.equal(params[PARAM_EPOCH_SECONDS], 'epochSeconds');
   const set = files['IPoxMatching.json'].getFunction('parameterSet(uint256)').outputs[0].components.map((c) => c.name);
   assert.equal(set.length, 40);
   assert.equal(set[SET_EFFECT_AT], 'effectAt');
   assert.equal(set[SET_CLAIMS], 'claims');
   assert.equal(set[SET_FILE_MAX_BYTES], 'fileMaxBytes');
+  assert.equal(set[SET_ALLOWANCE_SECONDS], 'allowanceSeconds');
+  assert.equal(set[SET_ALLOWANCE_BLOCKS], 'allowanceBlocks');
+});
+
+test('the verdict of an order, its expiry, its reclaim and a sealed verdict the approvals contract holds are fragments of the release', () => {
+  const pox = new ethers.Interface(POX_ABI);
+  assert.ok(pox.getFunction('verdictOf(uint256)'));
+  assert.ok(pox.getEvent('OrderExpired(uint256,uint256)'));
+  assert.ok(pox.getEvent('OrderReclaimed(uint256,uint256)'));
+  assert.ok(new ethers.Interface(APPROVALS_ABI).getFunction('verdictHeld(uint256)'));
 });
 
 test('the calls of the older road stand in no ABI file of the release, and _addResultToOrder is the trustedzone\'s call', (t) => {

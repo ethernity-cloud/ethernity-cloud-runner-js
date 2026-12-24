@@ -24,6 +24,7 @@ export { configureResultKeyStore, openResultKeyStore } from './resultKeyStore.js
 export { KeySetRefusedError } from './keySet.js';
 import { imageString, inputString, payloadString, readSuitePrefix, reservedPrefix } from './suitePrefix.js';
 import { proofKey, v6tCheck } from './proofTags.js';
+import { pointerOf, storedCid } from './storedResult.js';
 import { resolveWalletContext } from './walletContext.js';
 import ESRContract from './contract/operation/esrContract.js';
 import { StateCache, parseResultEnvelope } from './stateCache.js';
@@ -1774,15 +1775,15 @@ class EthernityCloudRunner extends EventTarget {
 
       // The result string of suite 2 (result-fields.json v6t): field 0 ends
       // in t and the last field is the tag under the order's proof key, over
-      // the order's head with the transaction's target and signer and the
-      // body's SHA-256. A result that fails is refused as a failed signer
-      // check is.
+      // the order's head with the transaction's target and signer, the
+      // body's SHA-256 and the pointer of the CID after the transaction. A
+      // result that fails is refused as a failed signer check is.
       const tagWhy = await v6tCheck(transactionResult.result, await proofKey(secrets.challenge), {
         chainId: record.chainId,
         pox: transactionResult.to,
         orderId: record.orderId,
         taskWallet: transactionResult.from
-      });
+      }, pointerOf(storedCid(utf8Bytes(parsedOrderResult.resultIPFSHash))));
       if (tagWhy) {
         return { success: false, operatorFault: true, message: `Integrity check failed, the result's ${tagWhy === 'form' ? 'form is not that of suite 2' : 'tag does not verify under this request\'s proof key'}.` };
       }
