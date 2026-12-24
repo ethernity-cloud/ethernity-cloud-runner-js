@@ -97,11 +97,15 @@ test('a run on the chain ends telling where the unused escrow goes, whatever its
     const w = await chainResult(t, code, 'the text');
     if (!w) return;
     assert.equal(await runOf(w), null);
-    const end = code === 0 ? 'Task completed successfully.' : w.runner.getLastError();
-    const finished = w.events.findIndex(([message]) => message === end);
-    const told = w.events.findIndex(([message, level]) => message === MONEY_BACK && level === ECLog.WARNING);
-    assert.ok(finished >= 0);
-    assert.equal(told, finished + 1);
+    const [end, level] = code === 0 ? ['Task completed successfully.', ECLog.INFO] : [w.runner.getLastError(), ECLog.ERROR];
+    // One event, the last: the end's sentence and MONEY_BACK.
+    assert.deepEqual(w.events[w.events.length - 1], [`${end} ${MONEY_BACK}`, level]);
+    assert.equal(w.events.filter(([message]) => message.includes(MONEY_BACK)).length, 1);
+    // The log holds the two as two lines at their levels.
+    const log = w.runner.getLog();
+    const at = log.findIndex((line) => line.startsWith(code === 0 ? '[INFO] ' : '[ERROR] ') && line.endsWith(` ${end}`));
+    assert.ok(at >= 0);
+    assert.ok(log[at + 1].startsWith('[WARNING] ') && log[at + 1].endsWith(` ${MONEY_BACK}`));
   }
 });
 

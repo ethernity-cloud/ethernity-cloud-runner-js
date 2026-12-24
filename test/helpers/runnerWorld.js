@@ -175,8 +175,14 @@ export const runnerWorld = ({ keySets, matching = true, version = '2.0', token =
   const contracts = poxAddress === POX ? {} : { contracts: { pox: poxAddress, token: TOKEN } };
   world.runner = new EthernityCloudRunner(TOKEN, { privateKey: KEY, provider: world.provider, ...contracts });
   world.runner.clock = clock;
+  // Each event the runner dispatches is recorded as [message, level] and
+  // goes on to its log and its listeners.
   world.events = [];
-  world.runner.dispatchECEvent = (message, level) => world.events.push([message, level]);
+  const dispatch = world.runner.dispatchECEvent;
+  world.runner.dispatchECEvent = (message, level, lines) => {
+    world.events.push([message, level]);
+    dispatch(message, level, lines);
+  };
   world.pox = pox;
   return world;
 };

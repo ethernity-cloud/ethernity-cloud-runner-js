@@ -503,6 +503,22 @@ class EthernityCloudRunner extends EventTarget {
     this.storage = null;
   }
 
+  // The start of a run on the runner (run(), runSession(), attachTask()),
+  // once the run before it has ended: the status ECStatus.DEFAULT and the
+  // progress ECEvent.INIT, as a first run's, and no result, task code, typed
+  // view or last error of the run before: getResult(), getResultTaskCode()
+  // and getStructuredResult() answer null until the run keeps its own. The
+  // log, its level, the storage and the securelock's name stand.
+  beginRun() {
+    this.status = ECStatus.DEFAULT;
+    this.progress = ECEvent.INIT;
+    this.result = null;
+    this.resultTaskCode = null;
+    this.resultTaskCodeName = null;
+    this.structuredResult = null;
+    this.lastError = null;
+  }
+
   // The record of one request: an attempt of run() or a session's
   // submission, empty at its start. The gate fills the PoX's contracts, the
   // images and their key sets; the request fills its binding (chain id, PoX,
@@ -889,28 +905,27 @@ class EthernityCloudRunner extends EventTarget {
     return this.status;
   }
 
-  // Why the last run ended in ERROR when the enclave reported a non-zero task
-  // code; null otherwise.
+  // Why the last run that kept a result ended in ERROR: the sentence of its
+  // end (finish), in LOCAL mode the task code the local test API gave; null
+  // otherwise, and from a run's start (beginRun) until it ends.
   getLastError = () => {
     return this.lastError;
   }
 
-  // The enclave's task code of the last result ({ code, name }), or null.
+  // The enclave's task code of the last result ({ code, name }); null before
+  // a result, and from a run's start (beginRun) until it keeps its own.
   getResultTaskCode = () => {
     return this.resultTaskCode == null ? null : { code: this.resultTaskCode, name: this.resultTaskCodeName };
   }
 
 
-  dispatchECEvent = (message, log_level) => {
-    this.logAppend(message, log_level);
-
-    const status=this.status;
-    const progress=this.progress;
-    // Create a new custom event with a custom event name, and pass any data as the event detail
-    const customEvent = new CustomEvent(status, { detail: { message, status, progress } });
-
-    // Dispatch the custom event on the current instance of the class (or any DOM element)
-    this.dispatchEvent(customEvent);
+  // Appends `message` to the log at `log_level`, or the lines `lines`
+  // ([text, level] each) where given, and dispatches one event named by the
+  // runner's status, its detail { message, status, progress }.
+  dispatchECEvent = (message, log_level, lines = [[message, log_level]]) => {
+    for (const [line, level] of lines) this.logAppend(line, level);
+    const { status, progress } = this;
+    this.dispatchEvent(new CustomEvent(status, { detail: { message, status, progress } }));
   };
 
   // Whether the runner's network is an -unsafe network (setNetwork()).
@@ -1609,6 +1624,7 @@ class EthernityCloudRunner extends EventTarget {
     await previous.catch(() => {});
     this._runInFlight = true;
     try {
+      this.beginRun();
       return await this.attached(byRequest ? null : id, byRequest ? id : null);
     } finally {
       this._runInFlight = false;
@@ -1790,7 +1806,10 @@ class EthernityCloudRunner extends EventTarget {
   // thrown: processTask sends the task again as a new request. Where the
   // session holds a row SAVES_STAND is told, and where the end is a fault of
   // the delivery of files above the validators' bound LARGE_FILES_KEPT: the
-  // result stands. The run then ends (finish) with MONEY_BACK.
+  // result stands. The run then ends (finish) with one event, the last of
+  // the run, named by the end's status: its message the end's sentence, a
+  // space and MONEY_BACK; the log holds the two as two lines, the sentence
+  // at its level and MONEY_BACK at WARNING.
   async getOrderResult(record) {
     this.progress = ECEvent.IN_PROGRESS;
     this.dispatchECEvent(`Order ${record.orderId} of node ${record.node} is processing.`);
@@ -1811,28 +1830,30 @@ class EthernityCloudRunner extends EventTarget {
     this.structuredResult = { ...this.structuredResult, ...resultMembers(answer) };
     this.resultTaskCode = answer.resultTaskCodeInt;
     this.resultTaskCodeName = answer.resultTaskCode;
-    await this.finish(answer, record);
-    this.dispatchECEvent(MONEY_BACK, ECLog.WARNING);
+    const [sentence, level] = await this.finish(answer, record);
+    this.dispatchECEvent(`${sentence} ${MONEY_BACK}`, level, [[sentence, level], [MONEY_BACK, ECLog.WARNING]]);
   }
 
-  // The end of a run of the result `answer` of the order of `record`:
-  // SUCCESS where every test of its stored result stands and its code is 0;
-  // else ERROR, the result kept, with getLastError() the sentence of its end:
-  // an order that ended without a result, a stored result that fails a test,
-  // a task its data owner terminated (the row terminated, task code 43:
-  // terminatedEnd), or the task's own failure (an exception in the dApp, a
-  // checksum mismatch, ...), whose result holds the enclave's error report.
+  // The end of a run of the result `answer` of the order of `record`, as
+  // [its sentence, its log level]: SUCCESS where every test of its stored
+  // result stands and its code is 0; else ERROR, the result kept, with
+  // getLastError() the sentence of its end: an order that ended without a
+  // result, a stored result that fails a test, a task its data owner
+  // terminated (the row terminated, task code 43: terminatedEnd), or the
+  // task's own failure (an exception in the dApp, a checksum mismatch, ...),
+  // whose result holds the enclave's error report. The status is set once
+  // the sentence is made: an event the reads of the sentence tell is named by
+  // the status of the run in progress.
   async finish(answer, record) {
     const sentence = answer.success ? null : await this.failedEnd(answer, record);
     this.progress = ECEvent.FINISHED;
     if (sentence === null) {
       this.status = ECStatus.SUCCESS;
-      this.dispatchECEvent('Task completed successfully.');
-      return;
+      return ['Task completed successfully.', ECLog.INFO];
     }
     this.status = ECStatus.ERROR;
     this.lastError = sentence;
-    this.dispatchECEvent(this.lastError, ECLog.ERROR);
+    return [sentence, ECLog.ERROR];
   }
 
   // The sentence of the end of a run of the result `answer` of the order of
@@ -2573,6 +2594,8 @@ class EthernityCloudRunner extends EventTarget {
     return read === null ? null : read.answer;
   }
 
+  // The string view of the last result; null before a result, and from a
+  // run's start (beginRun) until it keeps its own.
   async getResult() {
     return this.result;
   }
@@ -2584,7 +2607,8 @@ class EthernityCloudRunner extends EventTarget {
    * resultStates, outputsCounted, outputHead, landedAt; on an order canceled
    * with no result ended and outcome), of
    * a result of the local test API resultStates beside them; null before a
-   * result. Every member is JSON's: JSON.stringify gives it whole.
+   * result, and from a run's start (beginRun) until it keeps its own. Every
+   * member is JSON's: JSON.stringify gives it whole.
    */
   getStructuredResult() {
     return this.structuredResult || null;
@@ -2934,8 +2958,8 @@ class EthernityCloudRunner extends EventTarget {
       throw new TypeError('options.inputData must be a string');
     }
     if (this.localMode) {
+      this.beginRun();
       this.inputData = inputData;
-      this.lastError = null;
       return this.runLocal(code);
     }
     // SERIALIZE concurrent run() calls on this instance: the status, the log
@@ -2952,7 +2976,7 @@ class EthernityCloudRunner extends EventTarget {
     await previous.catch(() => {});
     this._runInFlight = true;
     try {
-      this.lastError = null;
+      this.beginRun();
       return await this._runExclusive(resources, secureLockEnclave, code, nodeAddress, trustedZoneEnclave, { ...options, inputData });
     } finally {
       this._runInFlight = false;
@@ -2977,6 +3001,7 @@ class EthernityCloudRunner extends EventTarget {
     await previous.catch(() => {});
     this._runInFlight = true;
     try {
+      this.beginRun();
       const record = await this._submission(resources, secureLockEnclave, code, nodeAddress, trustedZoneEnclave, options, true);
       await this.beforeRequest(record);
       await this.createRequest(record, code);
