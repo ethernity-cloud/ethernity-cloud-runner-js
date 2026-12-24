@@ -42,14 +42,16 @@ export class TestClock {
 
 // A replica: `lag` blocks behind the head, or holding no block past
 // `frozen`; `emptyLogs`, a log query answered empty; `emptyRanges`, a log
-// query over more than one block answered empty; `hidesPool`, a pending
-// count that leaves the pool out.
+// query over more than one block answered empty; `logsOf`, where set, the
+// answer of a log query of the logs it found; `hidesPool`, a pending count
+// that leaves the pool out.
 export class Replica {
   constructor() {
     this.lag = 0;
     this.frozen = null;
     this.emptyLogs = false;
     this.emptyRanges = false;
+    this.logsOf = null;
     this.hidesPool = false;
   }
 }
@@ -299,7 +301,7 @@ export class Chain {
             if (topics.every((t, i) => t === null || t === undefined || (Array.isArray(t) ? t.includes(log.topics[i]) : t === log.topics[i]))) logs.push(log);
           }
         }
-        return logs;
+        return replica.logsOf ? replica.logsOf(logs) : logs;
       }
       default:
         throw rpcError(-32601, `the method ${method} does not exist`);

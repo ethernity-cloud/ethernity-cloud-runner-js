@@ -1,7 +1,8 @@
 // A task the enclave reports with a non-zero task code ends in ERROR with its
 // error report kept as the result; the run's input dataset is sent with the
-// request. LOCAL-mode runs talk to a stand-in for the ecld-test API; the
-// chain-side result handling and the input metadata run on stand-in state.
+// request. LOCAL-mode runs talk to a stand-in for the ecld-test API; a run on
+// the chain runs over the stand-in chain (flowWorld.js), whose node posts its
+// result; the input metadata runs on stand-in state.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import EthernityCloudRunner from '../runner.js';
@@ -10,8 +11,10 @@ import { sha256 } from '../crypto.js';
 import * as ipfsClient from '../ipfs.js';
 import { hexToBytes } from '../suite2Crypto.js';
 import { readSuitePrefix } from '../suitePrefix.js';
+import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import { API, Kubo } from './helpers/kubo.js';
+import { runOf, worldOrSkip } from './helpers/flowWorld.js';
 
 const localApi = (taskCode, taskCodeName, result) => {
   const bodies = [];
@@ -60,30 +63,33 @@ test('inputData must be a string', async () => {
     /inputData must be a string/);
 });
 
-// A runner whose result reader answers with `taskCode`; the rest of
-// getOrderResult runs as written.
-const chainResult = (taskCode, taskCodeName, value) => {
-  const runner = new EthernityCloudRunner('LOCAL');
-  runner.getResultFromOrder = async () => ({
-    success: true, resultTaskCode: taskCodeName, resultTaskCodeInt: taskCode, result: value
-  });
-  return runner;
+// The flow world of a run (flowWorld.js) whose node posts a result of
+// `code` over `text`, its keys kept in memory; null where key-set.json is
+// not at hand (the test skips).
+const chainResult = async (t, code, text) => {
+  configureResultKeyStore({ store: new MemoryResultKeyStore() });
+  t.after(() => configureResultKeyStore());
+  const w = await worldOrSkip(t);
+  if (w) w.result = { code, text };
+  return w;
 };
 
-test('an order result with task code 0 succeeds', async () => {
-  const runner = chainResult(0, 'SUCCESS', 'ok');
-  await runner.getOrderResult({ ...runner.newRecord(), orderId: 12 });
-  assert.equal(runner.getStatus(), ECStatus.SUCCESS);
-  assert.equal(await runner.getResult(), 'ok');
+test('an order result with task code 0 succeeds', async (t) => {
+  const w = await chainResult(t, 0, 'ok');
+  if (!w) return;
+  assert.equal(await runOf(w), null);
+  assert.equal(w.runner.getStatus(), ECStatus.SUCCESS);
+  assert.equal(await w.runner.getResult(), 'ok');
 });
 
-test('an order result with a non-zero task code is an error that keeps the report', async () => {
+test('an order result with a non-zero task code is an error that keeps the report', async (t) => {
   const report = "BASE_EXCEPTION: RuntimeError('ESR is not enabled')\nTraceback ...";
-  const runner = chainResult(4, 'BASE_EXCEPTION', report);
-  await runner.getOrderResult({ ...runner.newRecord(), orderId: 12 });
-  assert.equal(runner.getStatus(), ECStatus.ERROR);
-  assert.match(runner.getLastError(), /BASE_EXCEPTION \(4\)/);
-  assert.equal(await runner.getResult(), report);
+  const w = await chainResult(t, 4, report);
+  if (!w) return;
+  assert.equal(await runOf(w), null);
+  assert.equal(w.runner.getStatus(), ECStatus.ERROR);
+  assert.match(w.runner.getLastError(), /BASE_EXCEPTION \(4\)/);
+  assert.equal(await w.runner.getResult(), report);
 });
 
 test('an input dataset is stored sealed as an input of suite 2 and named with its sha256', async (t) => {

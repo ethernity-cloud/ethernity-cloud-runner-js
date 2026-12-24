@@ -148,7 +148,8 @@ test('an output\'s object read as result.txt fails its form (vectors.readings.as
   if (!f) return;
   const { os, seed } = f;
   const o0 = os.vectors.rows.find((r) => r.name === 'output-0');
-  const got = await openResult(o0.storedObject, { orderId: 7, seed, chainId: 31337, pox: os.vectors.pox, field2: o0.sha256.slice(2) });
+  const object = new TextEncoder().encode(o0.storedObject);
+  const got = await openResult(object, { cid: unixfsCid(object), orderId: 7, seed, chainId: 31337, pox: os.vectors.pox, field2: o0.sha256.slice(2) });
   assert.deepEqual(got, os.vectors.readings.asResult.expected);
 });
 

@@ -34,12 +34,9 @@ const resubmitting = async (t, ks) => {
     }
   });
   let attempts = 0;
-  w.runner.waitforTaskToBeProcessed = async () => {
+  w.runner.getOrderResult = async () => {
     attempts += 1;
     if (attempts === 1) throw Object.assign(new Error('the order was not started by its node'), { operatorFault: true });
-    return true;
-  };
-  w.runner.getOrderResult = async () => {
     w.runner.result = 'ok';
     w.runner.status = ECStatus.SUCCESS;
   };

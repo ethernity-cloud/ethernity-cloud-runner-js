@@ -210,7 +210,8 @@ test('a task is added on its terms and its order approved', async (t) => {
   assert.ok(w.kubo.headers.every((headers) => headers.authorization === 'writer-token'));
   assert.ok(w.kubo.urls.every((url) => url === `${API}/api/v0/add?cid-version=1&raw-leaves=true&chunker=size-262144`));
   assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2', '_approveOrder']);
-  assert.equal(w.pox.state.orders[0].status, 1);
+  // The approved order ran to the result its node posted: CLOSED.
+  assert.equal(w.pox.state.orders[0].status, 2);
   assert.deepEqual([record.doRequestId, record.orderId, record.node], [0, 0, NODE]);
   assert.ok(w.events.some(([message]) => message === `Request 0 is on chain; escrow ${ESCROW} wei, 0 of it from the balance inside the PoX.`));
 });
@@ -383,7 +384,7 @@ test('an id a reorganization gave to another request is looked for again and its
   assert.equal(await runOf(w), null);
   const [record] = w.records;
   assert.deepEqual([record.doRequestId, record.orderId], [1, 1]);
-  assert.deepEqual(w.pox.state.orders.map((o) => o.status), [0, 1]);
+  assert.deepEqual(w.pox.state.orders.map((o) => o.status), [0, 2]);
   assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2', '_approveOrder']);
 });
 
@@ -411,7 +412,7 @@ test("a cancel a node's placement overtakes takes the order", async (t) => {
     mine(count);
   };
   assert.equal(await runOf(w, { options: { ...OPTIONS, orderWaitSeconds: 60 } }), null);
-  assert.equal(w.pox.state.orders[0].status, 1);
+  assert.equal(w.pox.state.orders[0].status, 2);
   assert.equal(w.pox.state.requests[0].status, 1);
 });
 
@@ -431,7 +432,7 @@ test('an order whose end is too near is rejected and the request waits for anoth
   });
   assert.equal(await runOf(w), null);
   assert.equal(w.pox.state.orders[0].outcome, 4);
-  assert.equal(w.pox.state.orders[1].status, 1);
+  assert.equal(w.pox.state.orders[1].status, 2);
   assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2', 'rejectOrder', '_approveOrder']);
 });
 
@@ -455,7 +456,7 @@ test('an order its node rejected sends the run back to the wait', async (t) => {
   });
   assert.equal(await runOf(w), null);
   assert.equal(w.pox.state.orders[1].node, OTHER_NODE);
-  assert.equal(w.pox.state.orders[1].status, 1);
+  assert.equal(w.pox.state.orders[1].status, 2);
   // The task is not sent again: the rejection left its request open.
   assert.equal(w.chain.sentNames().filter((name) => name === 'addDORequestV2').length, 1);
   assert.equal(w.pox.state.requests.length, 1);
@@ -529,11 +530,18 @@ test('each run and each session seals a challenge of its own, of 64 lower-case h
 
 // ---- cancelRequest ----
 
+// A run of `w` that ends at its order's placement, the order OPEN: it is not
+// approved, and its end is not waited for.
+const placedOnly = async (w) => {
+  w.runner.approveTask = async () => {};
+  w.runner.getOrderResult = async () => {};
+  return runOf(w);
+};
+
 test('cancelRequest rejects an open order and cancels its request', async (t) => {
   const w = await worldOrSkip(t);
   if (!w) return;
-  w.runner.approveTask = async () => {};
-  assert.equal(await runOf(w), null);
+  assert.equal(await placedOnly(w), null);
   assert.equal(await w.runner.cancelRequest(0), true);
   assert.equal(w.pox.state.orders[0].outcome, 4);
   assert.equal(w.pox.state.requests[0].status, 2);
@@ -543,8 +551,7 @@ test('cancelRequest rejects an open order and cancels its request', async (t) =>
 test('cancelRequest of a request a node books between the rejection and the cancel', async (t) => {
   const w = await worldOrSkip(t);
   if (!w) return;
-  w.runner.approveTask = async () => {};
-  assert.equal(await runOf(w), null);
+  assert.equal(await placedOnly(w), null);
   // A node places in the block of the first rejection, after it: armed when
   // the rejection is handed over, the placement follows its execution.
   const placed = [];
@@ -569,8 +576,10 @@ test('cancelRequest of a request a node books between the rejection and the canc
 });
 
 test('cancelRequest refuses a request whose order runs', async (t) => {
-  const w = await worldOrSkip(t);
+  const w = await worldOrSkip(t, { post: false });
   if (!w) return;
+  // The run ends at its order's approval, the order PROCESSING.
+  w.runner.getOrderResult = async () => {};
   assert.equal(await runOf(w), null);
   const sent = w.chain.sent.length;
   const error = await w.runner.cancelRequest(0).catch((e) => e);

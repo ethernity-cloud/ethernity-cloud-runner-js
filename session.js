@@ -80,7 +80,7 @@ export class EthernityCloudSession {
   // challenge, its trustedzone's certificate and key set, the storage its
   // files went to and the PoX it went through. It reads no field of
   // `runner`; it calls the runner's _sealArtefact, getResultFromOrder,
-  // readOrder and dispatchECEvent with its record.
+  // chainReads, polled and dispatchECEvent with its record.
   constructor(runner, record) {
     this.runner = runner;
     this.record = { ...record, secureLock: { ...record.secureLock }, trustedZone: { ...record.trustedZone } };
@@ -108,10 +108,15 @@ export class EthernityCloudSession {
   static async create(runner, record) {
     const session = new EthernityCloudSession(runner, record);
     const contract = session.record.poxContract.getContract();
-    // Retried: the order was placed moments ago (runner.readOrder).
-    const order = await runner.readOrder(session.record, session.orderId);
+    // The order and its request's hours, read at one block, the head read
+    // first, and made again while a read fails (runner.polled).
+    const reads = runner.chainReads();
+    const [order, doreq] = await runner.polled(async () => {
+      const block = (await reads.head()).number;
+      const placed = await reads.call(block, contract, '_getOrder', session.orderId);
+      return [placed, await reads.call(block, contract, '_getDORequest', placed[2])];
+    });
     session.doReq = Number(order[2]);
-    const doreq = await contract._getDORequest(session.doReq);
     session.durationHours = Number(doreq[5]);
     session.startedAt = Date.now();
     session.deadline = session.startedAt + session.durationHours * 3600 * 1000;
@@ -297,14 +302,13 @@ export class EthernityCloudSession {
 
   /* ------------------------------------------------------------------ output */
 
-  /** The bytes served under `cid` in one round over the endpoints, or null
-      when none served them. */
+  /** The bytes served under `cid` in one round over the endpoints
+      (ipfs.Storage.getFileContent: the caller's own API, the network's
+      gateway, the public one), held to the CID, or null when none served
+      them. */
   async _fetchObject(cid) {
-    try {
-      return utf8Bytes(await this.record.storage.getFromIPFS(cid, Date.now()));
-    } catch (e) {
-      return null;
-    }
+    const storage = this.record.storage || new ipfsClient.Storage();
+    return storage.getFileContent(cid, ipfsClient.ETHERNITY_GATEWAY);
   }
 
   /** Read new output rows: once the start is verified, each OutputRow from

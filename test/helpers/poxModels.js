@@ -97,7 +97,19 @@ export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = 
     orderPlacedAt: (s, [id]) => (s.orders[Number(id)] ? s.orders[Number(id)].placedAt : 0),
     orderApprovedAt: (s, [id]) => (s.orders[Number(id)] ? s.orders[Number(id)].approvedAt : 0),
     orderDeclared: (s, [id]) => [0, 0, s.orders[Number(id)] ? s.orders[Number(id)].startTimeout : 0],
-    settlementOutcome: (s, [id]) => (s.orders[Number(id)] ? s.orders[Number(id)].outcome : 0)
+    settlementOutcome: (s, [id]) => (s.orders[Number(id)] ? s.orders[Number(id)].outcome : 0),
+    orderStartedAt: (s, [id]) => (s.orders[Number(id)] && s.orders[Number(id)].startedAt) || 0,
+    orderResultAt: (s, [id]) => {
+      const o = s.orders[Number(id)];
+      return o ? [o.resultAt || 0, o.resultBlock || 0] : [0, 0];
+    },
+    orderResultDigest: (s, [id]) => (s.orders[Number(id)] && s.orders[Number(id)].resultDigest) || ethers.ZeroHash,
+    orderTerminatedAt: (s, [id]) => (s.orders[Number(id)] && s.orders[Number(id)].terminatedAt) || 0,
+    sessionOf: (s, [id]) => {
+      const o = s.orders[Number(id)] || {};
+      return [o.taskWallet || ZERO, o.startedAt || 0, o.startBlock || 0, o.sessionStatus || 0, 0, 0, 0, 0, o.lastOutputAt || 0, 0,
+        ethers.ZeroHash, ethers.ZeroHash, o.node || ZERO, o.owner || ZERO];
+    }
   },
   sends: {
     addDORequestV2: (s, args, ctx) => {
@@ -149,6 +161,23 @@ export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = 
     }
   }
 });
+
+// A node's start of order `orderId` of `pox` (a model) with `taskWallet` in
+// the block of `ctx` (a chain action's), as the PoX's start leaves it.
+export const startOrder = (pox, orderId, taskWallet, ctx) => {
+  Object.assign(pox.state.orders[Number(orderId)], { startedAt: ctx.timestamp, startBlock: ctx.block, taskWallet, sessionStatus: 1 });
+};
+
+// A node's result `stored` (the bytes of a stored result) of order
+// `orderId` of `pox` in the block of `ctx`, as the PoX's
+// _addResultToOrderV2 leaves it: the order CLOSED, its result's time, block
+// and digest, its session closed, its OrderResult log.
+export const resultOrder = (pox, orderId, stored, ctx) => {
+  Object.assign(pox.state.orders[Number(orderId)], {
+    status: 2, resultAt: ctx.timestamp, resultBlock: ctx.block, resultDigest: ethers.keccak256(stored), sessionStatus: 3
+  });
+  ctx.emit(pox.address, 'OrderResult', [orderId, ethers.toUtf8String(stored)]);
+};
 
 // A node's placement of an order on request `id` of `pox` (a model), as the
 // PoX's _placeOrder leaves it: OPEN, the request BOOKED; a pinned request's

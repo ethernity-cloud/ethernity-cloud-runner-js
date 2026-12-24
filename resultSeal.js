@@ -2,7 +2,10 @@
 // (pox-smart-contract-litvm spec/result-seal.json): the result key pair the
 // runner makes for a request, and the reading of result.txt, the lower-case
 // hex of an envelope ECR2 to that key (HPKE base mode, KEM MLKEM768-X25519,
-// HKDF-SHA384, AES-256-GCM; one message).
+// HKDF-SHA384, AES-256-GCM; one message). The trustedzone takes at most
+// BACK_MAX_BYTES bytes of result from the securelock (handover.json
+// objects.backMaxBytes), so a result.txt holds at most RESULT_TXT_MAX_BYTES.
+import { unixfsCid } from './ipfs.js';
 import {
   AEAD_AES_256_GCM,
   KDF_HKDF_SHA384,
@@ -29,6 +32,13 @@ import {
 export const RESULT_MAGIC = 'ECR2';
 export const RESULT_HEADER_BYTES = 26;
 const ENC_BYTES = KEMS[KEM_MLKEM768_X25519].encBytes;
+// The reader's tests in their order (reader.tests); the first that fails is
+// the refusal. A failure of pointer is no answer yet.
+export const READER_TESTS = ['pointer', 'hex', 'form', 'orderId', 'lengths', 'aead', 'checksum', 'utf8'];
+export const BACK_MAX_BYTES = 8388608;
+export const RESULT_TXT_MAX_BYTES = 2 * (RESULT_HEADER_BYTES + ENC_BYTES + BACK_MAX_BYTES + NT);
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+const isLowerHex = (c) => (c >= 0x30 && c <= 0x39) || (c >= 0x61 && c <= 0x66);
 
 // A new result key pair: a 32-byte seed of crypto.getRandomValues, the
 // MLKEM768-X25519 decapsulation key, and its 1,216-byte public key.
@@ -48,15 +58,21 @@ const formOk = (b) =>
   Number(readBe(b, 9, 2)) === AEAD_AES_256_GCM &&
   b[11] === MODE_BASE;
 
-// The reading of `resultTxt` for order `orderId` on chain `chainId` and PoX
-// `pox` with the result key's `seed`, against `field2`, field 2 of the result
-// string (the SHA-256 of the result in lower-case hex), by the tests of
-// result-seal.json in their order: { why: null, result } with the result's
-// UTF-8 text, or { why } with the first test that fails (hex, form, orderId,
-// lengths, aead, checksum).
-export const openResult = async (resultTxt, { orderId, seed, chainId, pox, field2 }) => {
-  if (typeof resultTxt !== 'string' || !/^([0-9a-f]{2})*$/.test(resultTxt)) return { why: 'hex' };
-  const b = hexToBytes(resultTxt);
+// The reading of the bytes `resultTxt` (a Uint8Array) read where the stored
+// result of order `orderId` on chain `chainId` and PoX `pox` names the CID
+// `cid`, with the result key's `seed`, against `field2`, field 2 of the result
+// string (the SHA-256 of the result in lower-case hex), by READER_TESTS in
+// their order: the bytes give `cid` by the pointer rule (ipfs.unixfsCid);
+// lower-case hex of whole bytes; the magic, the format, kem_id, kdf_id,
+// aead_id and mode; the order; encLen 1,120, ctLen at least 16 and the
+// envelope's length; decapsulation, the key schedule and the AEAD; the
+// plaintext's SHA-256 as lower-case hex equal to `field2`; the plaintext
+// UTF-8, a byte order mark a character of it. { why: null, result } with the
+// result's text, or { why } with the first test that fails.
+export const openResult = async (resultTxt, { cid, orderId, seed, chainId, pox, field2 }) => {
+  if (unixfsCid(resultTxt) !== cid) return { why: 'pointer' };
+  if (resultTxt.length % 2 !== 0 || !resultTxt.every(isLowerHex)) return { why: 'hex' };
+  const b = hexToBytes(new TextDecoder().decode(resultTxt));
   if (!formOk(b)) return { why: 'form' };
   if (readBe(b, 12, 8) !== BigInt(orderId)) return { why: 'orderId' };
   const ctLen = Number(readBe(b, 22, 4));
@@ -72,5 +88,9 @@ export const openResult = async (resultTxt, { orderId, seed, chainId, pox, field
   }
   if (plaintext === null) return { why: 'aead' };
   if (bytesToHex(await sha256(plaintext)) !== field2) return { why: 'checksum' };
-  return { why: null, result: new TextDecoder().decode(plaintext) };
+  try {
+    return { why: null, result: utf8.decode(plaintext) };
+  } catch (error) {
+    return { why: 'utf8' };
+  }
 };

@@ -61,7 +61,6 @@ export const POX_ABI = [
   'event _placeOrderEV(address indexed _from, uint256 _orderNumber)',
   'event _orderPlacedEV(uint256 _orderNumber, uint256 _doRequestId, uint256 _dpRequestId)',
   'event _orderApprovedEV(address indexed _downer, address _dproc, uint256 _orderNumber)',
-  'event _orderClosedEV(uint256 _orderNumber)',
   'event OrderRejected(uint256 indexed orderId, uint256 indexed doRequestId)',
   'event OrderResult(uint256 indexed orderId, string result)',
   'event OrderNoticed(uint256 indexed orderId, address indexed sender)',

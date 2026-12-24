@@ -36,14 +36,16 @@ export const PARAMS = [10n ** 15n, 10n ** 16n, 5000n, 1n, 1n, 1n, 1, 1, 100, 640
 const model = (abi, state, views, sends = {}) => ({ iface: new ethers.Interface(abi), state, views, sends });
 
 // A parameter set of the matching: claims `claims`, fileMaxBytes `fileMax`,
-// in force from `effectAt`.
-export const parameterSet = ({ effectAt = 0, claims = false, fileMax = 104857600, startTimeout = 900 } = {}) => {
+// the run's allowance `allowance` ([seconds, blocks]: the cut's first set's
+// by default), in force from `effectAt`.
+export const parameterSet = ({ effectAt = 0, claims = false, fileMax = 104857600, startTimeout = 900, allowance = [600, 10] } = {}) => {
   const set = Array(40).fill(0);
   set[0] = effectAt;
   set[1] = claims;
   set[18] = startTimeout;
   set[30] = 20971520;
   set[31] = fileMax;
+  [set[36], set[37]] = allowance;
   return set;
 };
 

@@ -190,22 +190,3 @@ export const normalizeNodeAddress = (nodeAddress) => {
   const node = ethers.getAddress(address);
   return node === ethers.ZeroAddress ? '' : node;
 };
-
-// The enclave-signed result transaction: its signer, target, chain id (0 for a
-// pre-EIP-155 signature) and the order id and result string it was signed
-// over. Throws unless it is an _addResultToOrder call.
-export const parseTransactionBytes = (contract, bytesInput) => {
-  const parsedTransaction = ethers.Transaction.from(bytesInput);
-  const iface = new ethers.Interface(contract);
-  const decodedData = iface.parseTransaction({ data: parsedTransaction.data, value: parsedTransaction.value });
-  if (!decodedData || decodedData.name !== '_addResultToOrder') {
-    throw new Error('the result transaction is not an _addResultToOrder call');
-  }
-  return {
-    from: parsedTransaction.from,
-    to: parsedTransaction.to,
-    chainId: parsedTransaction.chainId,
-    orderId: decodedData.args[0],
-    result: decodedData.args[1]
-  };
-};

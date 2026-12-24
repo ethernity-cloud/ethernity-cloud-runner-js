@@ -1,36 +1,15 @@
 // Phase D task codes and the result string v5: the handover and termination
 // outcomes 41-43 are named, the replay notice 54 is named, and every example
 // result of pox-smart-contract-litvm spec/result-v5.json at SPEC_COMMIT
-// (test/helpers/litvmSpec.js) parses through parseTransactionBytes to its
-// version, task code, checksum and challenge, and the two handover codes are
+// (test/helpers/litvmSpec.js) holds its fields, the two handover codes being
 // the file's constants.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { ethers } from 'ethers';
-import EthernityCloudRunner from '../runner.js';
-import { ECOrderTaskStatus, OPERATOR_FAULT_CODES, isOperatorFaultCode, taskStatusName } from '../enums.js';
+import { OPERATOR_FAULT_CODES, isOperatorFaultCode, taskStatusName } from '../enums.js';
 import { SESSION_ERROR_CODE_NAMES } from '../session.js';
-import { OLDER_CALLS_ABI } from '../contract/abi/olderCallsAbi.js';
 import { specOrSkip } from './helpers/litvmSpec.js';
 
 const resultV5 = (t) => specOrSkip(t, 'result-v5.json');
-const ORDER_ID = 1234;
-const POX = '0x549A6E06BB2084100148D50F51CF77a3436C3Ae7';
-const wallet = ethers.Wallet.createRandom();
-
-// The embedded result transaction of a trustedzone: _addResultToOrder(orderId,
-// result), signed by the task wallet.
-const signedResult = async (result) => {
-  const iface = new ethers.Interface(OLDER_CALLS_ABI);
-  return wallet.signTransaction({
-    to: POX,
-    chainId: 8995,
-    nonce: 0,
-    gasLimit: 1000000,
-    gasPrice: 1000000,
-    data: iface.encodeFunctionData('_addResultToOrder', [ORDER_ID, result])
-  });
-};
 
 test('the handover and termination codes are named', () => {
   assert.equal(taskStatusName(41), 'SERVICE_TRANSFERRED');
@@ -75,38 +54,4 @@ test('every v5 example of the fixture holds fifteen fields, and one example carr
   for (const code of [fixture.constants.serviceTransferredCode, fixture.constants.serviceTransferForcedCode]) {
     assert.equal(codes.filter((c) => c === code).length, 1, `task code ${code}`);
   }
-});
-
-test('parseTransactionBytes reads every v5 example to its version, task code, checksum and challenge', async (t) => {
-  const fixture = resultV5(t);
-  if (!fixture) return;
-  const runner = new EthernityCloudRunner('LOCAL');
-  for (const example of Object.values(fixture.examples)) {
-    const parsed = runner.parseTransactionBytes(await signedResult(example.result));
-    const field = (name) => example.fields.find((f) => f.name === name).value;
-    assert.equal(parsed.version, 'v5', example.name);
-    assert.equal(parsed.from, wallet.address, example.name);
-    assert.equal(parsed.to, POX, example.name);
-    assert.equal(parsed.chainId, 8995n, example.name);
-    assert.equal(parsed.orderId, BigInt(ORDER_ID), example.name);
-    assert.equal(parsed.taskCode, String(example.inputs.taskCode), example.name);
-    assert.equal(parsed.taskCode, field('taskCode'), example.name);
-    assert.equal(parsed.taskCodeString, ECOrderTaskStatus[example.inputs.taskCode], example.name);
-    assert.doesNotMatch(parsed.taskCodeString, /^UNKNOWN_/, example.name);
-    assert.equal(parsed.checksum, field('resultChecksum'), example.name);
-    assert.equal(parsed.enclaveChallenge, field('enclaveChallenge'), example.name);
-  }
-});
-
-test('a transferred and a forced-transfer result are reported by name', async (t) => {
-  const fixture = resultV5(t);
-  if (!fixture) return;
-  const runner = new EthernityCloudRunner('LOCAL');
-  const byCode = {};
-  for (const example of Object.values(fixture.examples)) {
-    byCode[example.inputs.taskCode] = example;
-  }
-  const { serviceTransferredCode, serviceTransferForcedCode } = fixture.constants;
-  assert.equal(runner.parseTransactionBytes(await signedResult(byCode[serviceTransferredCode].result)).taskCodeString, 'SERVICE_TRANSFERRED');
-  assert.equal(runner.parseTransactionBytes(await signedResult(byCode[serviceTransferForcedCode].result)).taskCodeString, 'SERVICE_TRANSFER_FORCED');
 });

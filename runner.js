@@ -4,12 +4,9 @@ import {
   delay,
   formatDate,
   generateClientChallenge,
-  generateWallet,
   LOG_RANGE_BLOCKS,
   normalizeNodeAddress,
-  parseTransactionBytes,
   providerMessage,
-  queryFilterChunked,
   READ_ATTEMPTS,
   READ_RETRY_MS
 } from './utils.js';
@@ -17,23 +14,21 @@ import { sha256 } from './crypto.js';
 import { bytesToHex, utf8Bytes } from './suite2Crypto.js';
 import { KIND, challengeLine, challengeLineRefs, sealEnvelope } from './suite2Envelope.js';
 import { challengeBlob } from './challengeBlob.js';
-import { newResultKey, openResult } from './resultSeal.js';
+import { RESULT_TXT_MAX_BYTES, newResultKey, openResult } from './resultSeal.js';
 import { KeyRing, ResultKeyStoreError, mayLose, openResultKeyStore, resultKeySeal } from './resultKeyStore.js';
 
 export { configureResultKeyStore, openResultKeyStore } from './resultKeyStore.js';
 export { KeySetRefusedError } from './keySet.js';
 import { imageString, inputString, payloadString, readSuitePrefix, reservedPrefix } from './suitePrefix.js';
-import { proofKey, v6tCheck } from './proofTags.js';
-import { pointerOf, storedCid } from './storedResult.js';
+import { readResult, runBlock } from './storedResult.js';
 import { resolveWalletContext } from './walletContext.js';
 import ESRContract from './contract/operation/esrContract.js';
-import { StateCache, parseResultEnvelope } from './stateCache.js';
+import { StateCache, parseResultEnvelope, textResult } from './stateCache.js';
 import { EthernityCloudSession } from './session.js';
 import {
   ECEvent,
   ECStatus,
   ECLog,
-  ECOrderTaskStatus,
   ZERO_CHECKSUM,
   ECAddress,
   ECError,
@@ -46,79 +41,19 @@ import {
   isOperatorFaultCode
 } from './enums.js';
 import PoxContract, { deploymentOf } from './contract/operation/poxContract.js';
-import { OLDER_CALLS_ABI } from './contract/abi/olderCallsAbi.js';
-import { PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS, PRICING_ABI, REGISTRY_ABI } from './contract/abi/poxAbi.js';
-import { ChainReads, Clock, challengeOf, requestOf, requestStrings } from './chainReads.js';
+import {
+  PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS, PRICING_ABI, REGISTRY_ABI, SET_ALLOWANCE_BLOCKS,
+  SET_ALLOWANCE_SECONDS, SET_EFFECT_AT
+} from './contract/abi/poxAbi.js';
+import { ChainReads, Clock, Highest, NotHeld, challengeOf, requestOf, requestStrings } from './chainReads.js';
 import { FeeCeilingError, SendRefused, SendReverted, Sender, runEnded } from './sends.js';
 import {
-  CLAIMS_ON, LARGE_FILE, NO_COMMITS, ORDER_OPEN, ORDER_PROCESSING, QUOTE_PAGE, QUOTE_PAGE_DEFAULT, REQUEST_AVAILABLE, REQUEST_CANCELED, T3,
-  TermsReads, TermsRefused, addArguments, addTerms, addedBy, bidOfQuote, blockAtTime, epcUnits, escrowOf, fileMaxBytes,
-  ledgerCharge, recordsText, settingsOf
+  CLAIMS_ON, LARGE_FILE, NO_COMMITS, ORDER_CANCELED, ORDER_OPEN, ORDER_PROCESSING, QUOTE_PAGE, QUOTE_PAGE_DEFAULT, REQUEST_AVAILABLE,
+  REQUEST_CANCELED, T3, TermsReads, TermsRefused, addArguments, addTerms, addedBy, bidOfQuote, blockAtTime, epcUnits, escrowOf,
+  fileMaxBytes, ledgerCharge, recordsText, settingsOf
 } from './requestTerms.js';
 import { readKeySets, resolveKeyStore } from './keySet.js';
 
-// Deep, browser-safe object dump for DEBUG events. Replaces node's util.inspect
-// so the runner no longer pulls in the `util` polyfill — that polyfill does
-// bare `process.env.NODE_DEBUG` / `process.pid` accesses that crash in non-Node
-// bundles (browsers without a process shim). Handles the two things a plain
-// JSON.stringify chokes on here: bigints and circular refs (ethers tx/receipt
-// objects). Mirrors `util.inspect(x, {depth: null})` closely enough for a debug
-// log line.
-const inspect = (value) => {
-  const seen = new WeakSet();
-  try {
-    return JSON.stringify(
-      value,
-      (_key, val) => {
-        if (typeof val === 'bigint') return `${val}n`;
-        if (typeof val === 'object' && val !== null) {
-          if (seen.has(val)) return '[Circular]';
-          seen.add(val);
-        }
-        return val;
-      },
-      2
-    );
-  } catch (e) {
-    return String(value);
-  }
-};
-
-// Calls handler(...args) for each `eventName` log the contract emits from the
-// current block on, until the returned stop() runs. A contract.on()
-// subscription reads its logs in a promise ethers never handles, so one failed
-// eth_getLogs -- a load-balanced RPC whose backend has not reached the block
-// yet -- is an unhandled rejection, which ends a Node process. Here a failed
-// read is retried over the same range on the next tick. The range is read in
-// LOG_RANGE_BLOCKS chunks (queryFilterChunked): the Zeeve RPC of the LiteForge
-// testnet refuses an eth_getLogs range wider than 3000 blocks, and a watcher
-// whose last tick is further behind the head than that catches up chunk by
-// chunk.
-const watchEvent = (contract, provider, eventName, handler, intervalMs = 4000) => {
-  let stopped = false;
-  let from = null;
-  const filter = contract.filters[eventName]();
-  (async () => {
-    while (!stopped) {
-      try {
-        const head = await provider.getBlockNumber();
-        if (from === null) from = head;
-        if (head >= from) {
-          const logs = await queryFilterChunked(contract, filter, from, head);
-          if (stopped) return;
-          logs.forEach((log) => { if (log.args) handler(...log.args); });
-          from = head + 1;
-        }
-      } catch (e) {
-        // The same range is read again on the next tick.
-      }
-      await delay(intervalMs);
-    }
-  })();
-  return () => { stopped = true; };
-};
-
-const LAST_BLOCKS = 20;
 const VERSION = 'v3';
 // How long, in chain time from the request's createdAt or from a rejection,
 // a run waits for a node to place an order on its DO request before it
@@ -188,39 +123,37 @@ const typeName = (value) => {
 
 // The { to, data } of the call of `contract`'s function `name` with `args`.
 const callOf = async (contract, name, ...args) => ({ to: await contract.getAddress(), data: contract.interface.encodeFunctionData(name, args) });
-// How long the read of an order placed moments ago is retried, and how often:
-// a replica of a load-balanced RPC that has not seen the placing block yet
-// reverts _getOrder (bloxberg testnet, 2026-10-24: ten concurrent clients,
-// one run failed on the read right after its _orderPlacedEV).
-export const ORDER_READ_RETRY_MS = 120000;
-export const ORDER_READ_POLL_MS = 2000;
-// A node whose DP request advertises DP_STARTED_ROW_CAPABILITY in its
-// metadata4 adds an ORDER_STARTED_KEY row, 'v1:<order>:<block>', to that DP
-// request when it begins running an order. An order of such a node with no row
-// ORDER_START_WINDOW_BLOCKS blocks after it entered processing is treated as
-// abandoned by its node (operatorFault) and resubmitted.
-export const ORDER_STARTED_KEY = 'etny-st';
-export const ORDER_START_WINDOW_BLOCKS = 10;
-export const DP_STARTED_ROW_CAPABILITY = 'startrow=v1';
 
-// Whether a DP request's metadata4 says its node adds started rows.
-export const startedRowAdvertised = (metadata4) => String(metadata4 || '').split(';').includes(DP_STARTED_ROW_CAPABILITY);
+// How long, in chain time from the result's time (orderResultAt), its
+// result.txt is asked for; after it the result is given with its code alone.
+export const RESULT_READ_SECONDS = 7200;
+// The text the trustedzone signs under code 32 where the challenge holds no
+// result key of the form (spec challenge-blob.json trustedzone.texts
+// noResultKey), and what the runner tells of such a result; what it tells of
+// another result that names no object.
+export const NO_RESULT_KEY_TEXT = 'CONFIG_ERROR: the challenge of a suite-2 order holds no result key of the form; the task is not run.';
+export const NO_RESULT_KEY = 'The challenge of this request holds no result key: a defect of the request.';
+export const NO_RESULT_TEXT = 'the node stored no result text';
+export const NOT_SERVED = (order) => `its result.txt was not served within ${RESULT_READ_SECONDS} s of chain time after the result: the result is given with its code, and attachTask(${order}) reads it later`;
+export const STARTED = "The node's enclave has started.";
+// What ended an order CANCELED with no result, by its settlementOutcome.
+export const ENDED_UNRESULTED = { 2: 'the validators refunded the order while it ran', 3: 'it expired', 4: 'it was rejected' };
+export const STARTED_NO_PROGRAM = 'No program was started.';
+export const STARTED_LATE = (seconds) => `The program started ${seconds} s after the order's start was recorded.`;
+// The readings of a stored result under which its signer and its tag stand,
+// and its result.txt is read.
+const TEXT_READ = [null, 'fields', 'noCode'];
 
-// The order id a started row names, or null for a value of another shape.
-export const startedRowOrder = (value) => {
-  const parts = String(value || '').trim().split(':');
-  if (parts.length !== 3 || parts[0] !== 'v1') return null;
-  const order = Number(parts[1]);
-  return Number.isInteger(order) && parts[2] !== '' && Number.isInteger(Number(parts[2])) ? order : null;
-};
-
-// The verdict on an order's start from its DP request's [key, value] rows:
-// 'started' when a started row names it, 'late' when `block` is past
-// `windowEnd` without one, else 'waiting'.
-export const orderStartVerdict = (rows, orderId, block, windowEnd) => {
-  if (rows.some(([key, value]) => key === ORDER_STARTED_KEY && startedRowOrder(value) === orderId)) return 'started';
-  return block > windowEnd ? 'late' : 'waiting';
-};
+// The members of the result `answer` (getResultFromOrder's) a run's typed
+// view holds beside its own (getStructuredResult).
+const resultMembers = (answer) => ({
+  resultReading: answer.resultReading,
+  resultNote: answer.resultNote,
+  runBlock: answer.runBlock,
+  runStartedAt: answer.runStartedAt,
+  startRecordedAt: answer.startRecordedAt,
+  ...(answer.ended === undefined ? {} : { ended: answer.ended, outcome: answer.outcome })
+});
 
 // The VERSION() of the PoX of this release (Ethernity20.sol).
 export const RELEASE_VERSION = '2.0';
@@ -237,14 +170,6 @@ export const RELEASE_POINTERS = [
 export const OPEN_REQUESTS_SECONDS = 7200;
 // The requests the runners of this process hold, as '<chain id>|<pox>|<id>'.
 const HELD_REQUESTS = new Set();
-
-// Whether the runner reads result.txt of a result whose signer passed, by its
-// task code. Under CONFIG_ERROR (32) it does not: an order whose challenge
-// holds no result key ends under 32 with no result.txt stored
-// (challenge-blob.json trustedzone.ends, result-seal.json reader.noResultKey),
-// and where the CID such a stored result names points is not specified; the
-// runner reports the order as its request's defect, not the operator's.
-export const opensResultTxt = (taskCode) => parseInt(taskCode, 10) !== 32;
 
 class EthernityCloudRunner extends EventTarget {
   constructor(networkAddress = ECAddress.BLOXBERG.TESTNET_ADDRESS, walletOptions = {}, chainId = undefined) {
@@ -352,7 +277,7 @@ class EthernityCloudRunner extends EventTarget {
       this.progress = ECEvent.IN_PROGRESS;
       this.dispatchECEvent('Executing task on the local test API...');
       const resp = await post('/v1/task', { payload: code, input: this.inputData || null });
-      this.result = this._applyEnvelope(resp.result);
+      this.result = this._applyEnvelope(parseResultEnvelope(resp.result));
       this.resultTaskCode = resp.task_code;
       this.resultTaskCodeName = resp.task_code_name;
       this.progress = ECEvent.FINISHED;
@@ -466,9 +391,7 @@ class EthernityCloudRunner extends EventTarget {
       countBefore: null,
       doRequestId: null,
       orderId: null,
-      order: null,
-      orderDeadline: null,
-      resultDeadline: null
+      order: null
     };
   }
 
@@ -751,12 +674,11 @@ class EthernityCloudRunner extends EventTarget {
 
   // One attempt of a task, its request recorded in `record`: the reads
   // before the request, the request, the wait for a node and the approval,
-  // then the result.
+  // then the order's end and its result (getOrderResult).
   async processTaskAttempt(record, code) {
     await this.beforeRequest(record);
     await this.createRequest(record, code);
     await this.untilApproved(record);
-    await this.waitforTaskToBeProcessed(record);
     await this.getOrderResult(record);
     return this.result != null;
   }
@@ -1386,131 +1308,45 @@ class EthernityCloudRunner extends EventTarget {
     }
   }
 
-  waitforTaskToBeProcessed = async (record) => {
-    this.progress = ECEvent.IN_PROGRESS
-    this.dispatchECEvent(`Operator ${record.node} is processing task ${record.orderId}`);
-    // An honest node holds an order at most its duration plus the node agent's
-    // own result wait (~62 min); past that the operator is hung or offline and
-    // the order will never leave PROCESSING on its own.
-    const durationHours = (record.resources && record.resources.duration) || 1;
-    const deadline = Date.now() + (durationHours * 3600 + 900) * 1000;
-    // The result read is bounded by the same deadline (getResultFromOrder).
-    record.orderDeadline = deadline;
-    const protocolContract = record.poxContract.getContract();
-    const orderId = parseInt(record.orderId);
-
-    // The node's start, checked when its DP request advertises the started
-    // row: the row must name this order within ORDER_START_WINDOW_BLOCKS.
-    const dpRequest = Number(record.order && record.order.dpRequest);
-    let startWindowEnd = null;
-    try {
-      const dpMeta = await protocolContract._getDPRequestMetadata(dpRequest);
-      if (startedRowAdvertised(dpMeta.metadata4 ?? dpMeta[4])) {
-        startWindowEnd = (await record.poxContract.getProvider().getBlockNumber()) + ORDER_START_WINDOW_BLOCKS;
-      }
-    } catch (e) {
-      this.dispatchECEvent(`DP request ${dpRequest} not readable (${e.message}); the start of order ${orderId} is not checked`, ECLog.DEBUG);
+  // The end of the order of `record` and its result, kept as the runner's
+  // last result: getResult() the string view, getStructuredResult() the
+  // typed view with the result's members (orderResult), getResultTaskCode()
+  // its code. A stored result that fails a test of its reading, an order that
+  // ended without a result and a code of OPERATOR_FAULT_CODES are an error of
+  // the node's side, which processTask sends again. A code other than 0 is the
+  // task's own failure: ERROR, the result kept. No event and no line of the
+  // log holds the result's text.
+  async getOrderResult(record) {
+    this.progress = ECEvent.IN_PROGRESS;
+    this.dispatchECEvent(`Order ${record.orderId} of node ${record.node} is processing.`);
+    const read = await this.orderResult(record);
+    if (read === null) throw this.requestFailed(record, `The keys of order ${record.orderId}'s request are not held: its result is not read.`, `attachTask(${record.orderId}) reads it where they are`);
+    const { answer, view } = read;
+    const code = answer.resultTaskCodeInt;
+    if (answer.ended !== undefined || answer.resultReading !== null || isOperatorFaultCode(code)) {
+      const text = answer.ended !== undefined
+        ? `Order ${record.orderId} ended without a result: ${answer.ended}.`
+        : (answer.resultReading !== null
+          ? `The stored result of order ${record.orderId} fails its test ${answer.resultReading}: it is not the enclave's result of this order.`
+          : `Task failed on the operator side: ${answer.resultTaskCode} (${code})`);
+      this.dispatchECEvent(text);
+      throw Object.assign(this.requestFailed(record, text, `settlement(${record.orderId}) reads what was decided`), { operatorFault: true });
     }
-    let started = startWindowEnd === null;
-
-    // EVENT-FIRST: _orderClosedEV(_orderNumber) fires the moment the operator
-    // records the result. Like _orderPlacedEV it has no indexed params, so we
-    // match the order number in the handler.
-    let stopWatching = () => {};
-    const viaEvent = new Promise((resolve) => {
-      stopWatching = watchEvent(protocolContract, record.poxContract.getProvider(), '_orderClosedEV', (orderNumber) => {
-        if (parseInt(orderNumber) === orderId) {
-          this.dispatchECEvent(`_orderClosedEV: order ${orderId} closed`, ECLog.DEBUG);
-          resolve(true);
-        }
-      });
-    });
-
-    // POLL FALLBACK at a relaxed cadence: covers cancelled/other terminal
-    // states that don't emit _orderClosedEV, unreliable RPC filters, and the
-    // deadline for hung operators.
-    let stopPolling = false;
-    const viaPoll = (async () => {
-      while (!stopPolling) {
-        if (Date.now() > deadline) {
-          const err = new Error(`Order ${record.orderId} was not completed within its duration (operator hung or offline)`);
-          err.operatorFault = true;
-          throw err;
-        }
-        try {
-          if (!started) {
-            const block = await record.poxContract.getProvider().getBlockNumber();
-            const verdict = orderStartVerdict(await this.dpRequestRows(record, dpRequest), orderId, block, startWindowEnd);
-            if (verdict === 'started') {
-              started = true;
-              this.dispatchECEvent(`Order ${orderId} started on its node`, ECLog.DEBUG);
-            } else if (verdict === 'late') {
-              const err = new Error(`Order ${record.orderId} was not started by its node within ${ORDER_START_WINDOW_BLOCKS} blocks (operator gone)`);
-              err.operatorFault = true;
-              throw err;
-            }
-          }
-          const order = await protocolContract._getOrder(record.orderId);
-          this.dispatchECEvent(`Order:` + inspect(order), ECLog.DEBUG);
-          if (parseInt(order.status) == 1) {
-            this.dispatchECEvent(`Task ${record.orderId} (request ${record.doRequestId}) is still processing...`, ECLog.DEBUG);
-            await delay(15000);
-          } else {
-            this.dispatchECEvent(`Task ${record.orderId} status is ${order.status}, continuing`, ECLog.DEBUG);
-            return true;
-          }
-        }
-        catch (e) {
-          if (e.operatorFault) throw e;
-          this.dispatchECEvent(`Error while waiting for task to be processed: ${e.message}`, ECLog.WARNING);
-          await delay(2000);
-        }
-      }
-      return true;
-    })();
-
-    try {
-      return await Promise.race([viaEvent, viaPoll]);
-    } finally {
-      stopPolling = true;
-      // If the event won, the poll task keeps one in-flight iteration; swallow
-      // a late deadline rejection so it can't surface as unhandled.
-      viaPoll.catch(() => {});
-      stopWatching();
-    }
-  }
-
-  getOrderResult = async (record) => {
-    this.dispatchECEvent(`Task ${record.orderId} was successfully processed.`);
-    const parsedOrderResult = await this.getResultFromOrder(record);
-    if (parsedOrderResult.success === false) {
-      const err = new Error(parsedOrderResult.message);
-      if (parsedOrderResult.operatorFault) {
-        // Leave status untouched: processTask() may retry; run()'s error
-        // handler sets ERROR if all attempts are exhausted.
-        err.operatorFault = true;
-      } else {
-        this.status = ECStatus.ERROR;
-        this.progress = ECEvent.FINISHED;
-      }
-      this.dispatchECEvent(parsedOrderResult.message);
-      throw err;
+    this.result = this._applyEnvelope(view);
+    this.structuredResult = { ...this.structuredResult, ...resultMembers(answer) };
+    this.resultTaskCode = code;
+    this.resultTaskCodeName = answer.resultTaskCode;
+    this.progress = ECEvent.FINISHED;
+    if (code === 0) {
+      this.status = ECStatus.SUCCESS;
+      this.dispatchECEvent('Task completed successfully.');
     } else {
-      this.result = this._applyEnvelope(parsedOrderResult.result);
-      this.resultTaskCode = parsedOrderResult.resultTaskCodeInt;
-      this.resultTaskCodeName = parsedOrderResult.resultTaskCode;
-      this.progress = ECEvent.FINISHED;
-      if (this.resultTaskCode === 0) {
-        this.status = ECStatus.SUCCESS;
-        this.dispatchECEvent(`Task completed successfully.`);
-      } else {
-        // The task's own failure (an exception in the dApp, a checksum
-        // mismatch, ...): the result is kept, its value is the enclave's
-        // error report.
-        this.status = ECStatus.ERROR;
-        this.lastError = `The task failed in the enclave with ${this.resultTaskCodeName} (${this.resultTaskCode})`;
-        this.dispatchECEvent(`${this.lastError}: ${this.result}`, ECLog.ERROR);
-      }
+      // The task's own failure (an exception in the dApp, a checksum
+      // mismatch, ...): the result is kept, its value is the enclave's
+      // error report.
+      this.status = ECStatus.ERROR;
+      this.lastError = `The task failed in the enclave with ${this.resultTaskCodeName} (${this.resultTaskCode})`;
+      this.dispatchECEvent(this.lastError, ECLog.ERROR);
     }
   }
 
@@ -1621,256 +1457,267 @@ class EthernityCloudRunner extends EventTarget {
     return inputString({ cid: record.inputCid, checksum: inputChecksum });
   }
 
-  // The order `orderId`, read again every ORDER_READ_POLL_MS for up to
-  // ORDER_READ_RETRY_MS while the RPC reverts the read: the order was placed
-  // moments ago and the replica answering may not have its block yet. The
-  // last error is thrown when the time is up.
-  async readOrder(record, orderId) {
-    const protocolContract = record.poxContract.getContract();
-    const deadline = Date.now() + ORDER_READ_RETRY_MS;
+  // The keys of `record`'s request (keysOf), null where none is kept or the
+  // key ring does not open them, told with the reason.
+  async foundKeys(record) {
+    try {
+      return await this.keysOf(record);
+    } catch (error) {
+      if (!(error instanceof ResultKeyStoreError)) throw error;
+      this.dispatchECEvent(`The keys of the request of ${record.challenge ? record.challenge.cid : null} are not read: ${error.message}`, ECLog.ERROR);
+      return null;
+    }
+  }
+
+  // The wait for the end of the order of `record`: getOrderStatus,
+  // orderStartedAt, orderResultAt, orderTerminatedAt and sessionOf read at
+  // one block every CHAIN_POLL_SECONDS, the head read first; STARTED is told
+  // once with the start's time. Ends where orderResultAt names a block at or
+  // below the head ({ head, resultAt, resultBlock, outcome: null }), or where
+  // the order is CANCELED with no result ({ head, resultAt: 0, resultBlock:
+  // 0, outcome }, its settlementOutcome at that block). A status below one
+  // already read is a replica behind and is passed over.
+  async orderEnd(record, reads) {
+    const pox = record.poxContract.getContract();
+    const id = record.orderId;
+    const status = new Highest();
+    let told = false;
     for (;;) {
-      try {
-        return await protocolContract._getOrder(orderId);
-      } catch (e) {
-        if (Date.now() >= deadline) throw e;
-        this.dispatchECEvent(`Order ${orderId} not readable yet (${e.shortMessage || e.message}); retrying`, ECLog.DEBUG);
-        await delay(ORDER_READ_POLL_MS);
+      const head = await this.polled(() => reads.head());
+      const [readStatus, started, [resultAt, resultBlock]] = await this.polled(async () => [
+        Number(await reads.call(head.number, pox, 'getOrderStatus', id)),
+        Number(await reads.call(head.number, pox, 'orderStartedAt', id)),
+        [...(await reads.call(head.number, pox, 'orderResultAt', id))].map(Number),
+        await reads.call(head.number, pox, 'orderTerminatedAt', id),
+        await reads.call(head.number, pox, 'sessionOf', id)
+      ]);
+      if (readStatus < status.keep(readStatus)) {
+        await this.clock.sleep(CHAIN_POLL_SECONDS);
+        continue;
       }
+      if (started && !told) {
+        told = true;
+        this.dispatchECEvent(`${STARTED} Order ${id}, at ${started}.`, ECLog.INFO);
+      }
+      if (resultBlock && resultBlock <= head.number) return { head: head.number, resultAt, resultBlock, outcome: null };
+      if (readStatus === ORDER_CANCELED && !resultBlock) {
+        const outcome = Number(await this.polled(() => reads.call(head.number, pox, 'settlementOutcome', id)));
+        return { head: head.number, resultAt: 0, resultBlock: 0, outcome };
+      }
+      await this.clock.sleep(CHAIN_POLL_SECONDS);
     }
   }
 
-  // The [key, value] metadata rows of a DP request.
-  // eslint-disable-next-line class-methods-use-this
-  async dpRequestRows(record, dpRequest) {
-    const contract = record.poxContract.getContract();
-    const count = Number(await contract._getMetadataCountForDPRequest(dpRequest));
-    const rows = [];
-    for (let i = 0; i < count; i++) {
-      const row = await contract._getMetadataValueForDPRequest(dpRequest, i);
-      rows.push([String(row[0]), String(row[1])]);
-    }
-    return rows;
+  // [the stored result, its transaction's hash]: the bytes of the one
+  // OrderResult log of the order of `record` in block `block`, as the log
+  // holds them, with no string decoding, and their keccak256 equal to
+  // orderResultDigest at `head`. chainReads.NotHeld where the block holds
+  // none of it, two or more, or bytes of another digest: no answer, and the
+  // read is made again.
+  async storedOf(reads, record, block, head) {
+    const pox = record.poxContract.getContract();
+    const id = record.orderId;
+    const topics = [pox.interface.getEvent('OrderResult').topicHash, ethers.toBeHex(id, 32)];
+    const logs = await reads.logsAt(block, await pox.getAddress(), topics);
+    if (logs.length !== 1) throw new NotHeld(`${logs.length} OrderResult logs of order ${id} in block ${block}`);
+    const [stored] = ethers.AbiCoder.defaultAbiCoder().decode(['bytes'], logs[0].data);
+    const digest = await reads.call(head, pox, 'orderResultDigest', id);
+    if (ethers.keccak256(stored) !== digest) throw new NotHeld(`the OrderResult log of order ${id} in block ${block} is not of its digest`);
+    return [ethers.getBytes(stored), logs[0].transactionHash];
   }
 
-  // eslint-disable-next-line class-methods-use-this
-  parseOrderResult = (result) => {
-    try {
-      const arr = result.split(':');
-      const tBytes = arr[1].startsWith('0x') ? arr[1] : `0x${arr[1]}`;
-      return {
-        version: arr[0],
-        transactionBytes: tBytes,
-        resultIPFSHash: arr[2]
-      };
-    } catch (e) {
-      throw new Error(ECError.PARSE_ERROR);
+  // [text, null] of the result.txt the stored result names, opened under the
+  // result key of `keys` (resultSeal.openResult), or [null, what is told].
+  // Where it names none: NO_RESULT_KEY under code 32 with field 2 the
+  // SHA-256 of NO_RESULT_KEY_TEXT, else NO_RESULT_TEXT. Otherwise the storage
+  // of the request is asked for it in rounds CHAIN_POLL_SECONDS apart
+  // (ipfs.Storage.getFileContent: the caller's own API, the network's
+  // gateway, the public one), each round's answer held to the CID, until
+  // RESULT_READ_SECONDS of chain time after `resultAt` (NOT_SERVED); bytes
+  // that do not open are told with the reader's test they fail.
+  async resultText(reads, reading, keys, record, resultAt, fields) {
+    if (reading.cid === null) {
+      if (reading.code === 32n && fields.length > 2 && fields[2] === sha256(NO_RESULT_KEY_TEXT, true)) return [null, NO_RESULT_KEY];
+      return [null, NO_RESULT_TEXT];
     }
-  };
-
-  parseTransactionBytes(bytes) {
-    try {
-      const result = parseTransactionBytes(OLDER_CALLS_ABI, bytes);
-      const arr = result.result.split(':');
-      return {
-        version: arr[0],
-        from: result.from,
-        to: result.to,
-        chainId: result.chainId,
-        orderId: result.orderId,
-        result: result.result,
-        taskCode: arr[1],
-        taskCodeString: taskStatusName(arr[1]),
-        checksum: arr[2],
-        enclaveChallenge: arr[3]
-      };
-    } catch (e) {
-      throw new Error(ECError.PARSE_ERROR);
+    const storage = record.storage || new ipfsClient.Storage(this.clock);
+    this.progress = ECEvent.DOWNLOADING;
+    this.dispatchECEvent(`Reading the result of order ${record.orderId}: ${reading.cid}`);
+    for (;;) {
+      const head = await this.polled(() => reads.head());
+      const content = await storage.getFileContent(reading.cid, ipfsClient.ETHERNITY_GATEWAY, RESULT_TXT_MAX_BYTES);
+      if (content !== null) {
+        this.progress = ECEvent.VERIFYING;
+        const opened = await openResult(content, {
+          cid: reading.cid, orderId: record.orderId, seed: keys.seed, chainId: record.chainId, pox: record.pox, field2: fields.length > 2 ? fields[2] : ''
+        });
+        return opened.why === null ? [opened.result, null] : [null, `its result.txt does not open (${opened.why})`];
+      }
+      if (head.timestamp >= resultAt + RESULT_READ_SECONDS) return [null, NOT_SERVED(record.orderId)];
+      await this.clock.sleep(CHAIN_POLL_SECONDS);
     }
   }
 
-  // Why the enclave-signed result transaction is not this order's result on
-  // this network's PoX, or null when it is. The PoX is the protocol contract
-  // the request was posted through (the descriptor's protocol address: on the
-  // bloxberg testnet the PoX 2.0 implementation, not the token proxy). The
-  // validators reject such a result the same way (ethernity-cas result_tx.rs,
-  // bound_to): a genuine enclave signature over another order, contract or
-  // chain proves nothing about this order. A chain id of 0 is a pre-EIP-155
-  // signature.
-  // eslint-disable-next-line class-methods-use-this
-  resultBindingError(record, transactionResult) {
-    if (BigInt(transactionResult.orderId) !== BigInt(record.orderId)) {
-      return `the result transaction is for order ${transactionResult.orderId}`;
+  // The result's members of the run's block (field 20) of a result whose
+  // reading stands (`read`): runBlock its number (null where the field is
+  // outside its form), runStartedAt that block's time (null for none, or a
+  // block above `head`), startRecordedAt the start's time (sessionOf
+  // startedAt) at `head`. Told: STARTED_NO_PROGRAM for 0, and STARTED_LATE
+  // where the run's block is past the order's run allowance from the start
+  // (runAllowance); no result is refused for it.
+  async runFields(reads, record, head, run, read) {
+    const fields = { runBlock: typeof run === 'bigint' ? Number(run) : null, runStartedAt: null, startRecordedAt: null };
+    if (!read || typeof run !== 'bigint') return fields;
+    const pox = record.poxContract.getContract();
+    const session = await this.polled(() => reads.call(head, pox, 'sessionOf', record.orderId));
+    const startedAt = Number(session[1]);
+    const startBlock = Number(session[2]);
+    fields.startRecordedAt = startedAt;
+    if (run === 0n) {
+      this.dispatchECEvent(`Order ${record.orderId}: ${STARTED_NO_PROGRAM}`, ECLog.WARNING);
+      return fields;
     }
-    const protocol = record.pox;
-    if (!transactionResult.to || transactionResult.to.toLowerCase() !== protocol.toLowerCase()) {
-      return `the result transaction is addressed to ${transactionResult.to || 'no contract'}, not ${protocol}`;
+    if (run > BigInt(head)) return fields;
+    const runAt = (await this.polled(() => reads.block(Number(run)))).timestamp;
+    fields.runStartedAt = runAt;
+    const [seconds, blocks] = await this.runAllowance(reads, head, record);
+    if (startedAt && runAt - startedAt > seconds && (blocks === 0 || Number(run) - startBlock > blocks)) {
+      this.dispatchECEvent(`Order ${record.orderId}: ${STARTED_LATE(runAt - startedAt)}`, ECLog.WARNING);
     }
-    const signedFor = BigInt(transactionResult.chainId);
-    if (signedFor !== 0n && signedFor !== BigInt(record.chainId)) {
-      return `the result transaction is signed for chain ${signedFor}`;
-    }
-    return null;
+    return fields;
   }
 
-  // The result is read until the order's deadline, which waitforTaskToBeProcessed
-  // set, and for at least two minutes after the order closed: a result pinned
-  // at close may take that long to reach the endpoint read from.
-  // eslint-disable-next-line class-methods-use-this
-  resultReadDeadline(record) {
-    return Math.max(record.orderDeadline || 0, Date.now() + 120000);
+  // [seconds, blocks] a program may start after its order's start was
+  // recorded: allowanceSeconds and allowanceBlocks of the PoxMatching's
+  // parameter set in force at the order's approval (the newest whose
+  // effectAt is at or before orderApprovedAt), else the network's
+  // runAllowance.
+  async runAllowance(reads, head, record) {
+    const pox = record.poxContract.getContract();
+    const approved = Number(await this.polled(() => reads.call(head, pox, 'orderApprovedAt', record.orderId)));
+    if (!record.contracts) await this.verifyProtocol(record);
+    const sets = await this.polled(() => this.termsReads(record).parameterSets(head));
+    const inForce = sets.filter((set) => Number(set[SET_EFFECT_AT]) <= approved);
+    if (inForce.length === 0) return [this.entry.runAllowance.seconds, this.entry.runAllowance.blocks];
+    const newest = inForce.reduce((a, b) => (Number(b[SET_EFFECT_AT]) > Number(a[SET_EFFECT_AT]) ? b : a));
+    return [Number(newest[SET_ALLOWANCE_SECONDS]), Number(newest[SET_ALLOWANCE_BLOCKS])];
   }
 
-  // The result of `record`'s order, read through the PoX the request went
-  // through and opened with the keys of the request.
+  // The result of the order of `record` once the order has ended, read with
+  // the keys of its request (keysOf: those the record holds, else those the
+  // key ring gives under its challenge's CID): { answer, view }, null where
+  // no keys are held, read nothing then: a result whose signer is not
+  // checked is not taken. `answer` is getResultFromOrder's; `view` the typed
+  // view of its text (stateCache.parseResultEnvelope): an envelope bound to
+  // the order and the run's enclave challenge on a result whose every test
+  // stands and whose code is 0, else the text as it stands.
+  //
+  // The order's end is waited for at one block (orderEnd). An order CANCELED
+  // with no result answers the result's members with no code, `ended`, what
+  // ended it, and `outcome`, its settlementOutcome. An order with a result:
+  // the stored result is the bytes of the one OrderResult log of the block
+  // orderResultAt names, held to orderResultDigest (storedOf), read in the
+  // members' order with the keys' client challenge (storedResult.readResult:
+  // resultReading the first test that fails, null where every one stands);
+  // where the signer and the tag stand its result.txt is read and opened
+  // (resultText: resultValue and result its text, resultNote why there is
+  // none). `success` where every test stands and the code is 0. The run's
+  // block and the start's time (runFields) stand beside them. A figure of a
+  // member is a Number, and no member is a bigint.
+  async orderResult(record) {
+    const keys = await this.foundKeys(record);
+    if (!keys) {
+      this.dispatchECEvent(`The signer of the result of order ${record.orderId} cannot be checked: no keys of its request are held. The result is not read.`, ECLog.ERROR);
+      return null;
+    }
+    const reads = this.chainReads();
+    const end = await this.orderEnd(record, reads);
+    const answer = {
+      success: false,
+      contractAddress: record.poxContract.deployment ? record.poxContract.deployment.token : null,
+      inputTransactionHash: record.addHash,
+      orderId: record.orderId,
+      imageHash: `${record.secureLock.imageHash}:${record.secureLock.name}`,
+      scriptHash: record.codeCid,
+      fileSetHash: record.inputCid,
+      resultHash: '',
+      resultTaskCode: null,
+      resultTaskCodeInt: null,
+      resultValue: null,
+      result: null,
+      resultReading: null,
+      resultNote: null,
+      runBlock: null,
+      runStartedAt: null,
+      startRecordedAt: null
+    };
+    if (end.resultBlock === 0) {
+      const ended = ENDED_UNRESULTED[end.outcome] || `its settlement outcome is ${end.outcome}`;
+      this.dispatchECEvent(`Order ${record.orderId} was canceled without a result: ${ended}.`, ECLog.WARNING);
+      return { answer: { ...answer, ended, outcome: end.outcome }, view: textResult(null) };
+    }
+    const [stored] = await this.polled(() => this.storedOf(reads, record, end.resultBlock, end.head));
+    const reading = await readResult(stored, record.orderId, record.chainId, record.pox, keys.clientChallenge);
+    const fields = reading.read.result === null ? [] : reading.read.result.split(':');
+    if (reading.why !== null) {
+      this.dispatchECEvent(`The stored result of order ${record.orderId} fails its test ${reading.why} (storedResult.READ_TESTS): it is not the enclave's result of this order.`, ECLog.ERROR);
+    }
+    let [text, note] = [null, null];
+    if (TEXT_READ.includes(reading.why)) [text, note] = await this.resultText(reads, reading, keys, record, end.resultAt, fields);
+    const code = reading.code === null ? null : Number(reading.code);
+    if (note !== null) this.dispatchECEvent(`Order ${record.orderId}, task code ${reading.code}: ${note}.`, ECLog.WARNING);
+    const run = runBlock(fields.slice(0, -1));
+    Object.assign(answer, {
+      success: reading.why === null && code === 0,
+      resultHash: reading.cid || '',
+      resultTaskCode: code === null ? null : taskStatusName(reading.code),
+      resultTaskCodeInt: code,
+      resultValue: text,
+      result: text,
+      resultReading: reading.why,
+      resultNote: note,
+      ...(await this.runFields(reads, record, end.head, run, reading.why === null))
+    });
+    const view = reading.why === null && code === 0 ? parseResultEnvelope(text, record.orderId, fields[3]) : textResult(text);
+    return { answer, view };
+  }
+
+  // The result of the order of `record` (orderResult's answer): the
+  // request's fields (contractAddress, inputTransactionHash, orderId,
+  // imageHash, scriptHash, fileSetHash), the stored result's (success,
+  // resultHash its object's CID, resultTaskCode, resultTaskCodeInt,
+  // resultValue and result its text, resultReading, resultNote), the run's
+  // (runBlock, runStartedAt, startRecordedAt), and on an order CANCELED with
+  // no result `ended` and `outcome`; null where no keys of the request are
+  // held.
   async getResultFromOrder(record) {
-    if (!record.resultDeadline) {
-      record.resultDeadline = this.resultReadDeadline(record);
-    }
-    try {
-      this.progress = ECEvent.DOWNLOADING;
-      this.dispatchECEvent(`Downloading result...`);
-      const orderResult = await record.poxContract.getContract()._getResultFromOrder(record.orderId);
-
-      // parse the order result
-      const parsedOrderResult = this.parseOrderResult(orderResult);
-      if(parsedOrderResult.resultIPFSHash === undefined) {
-        return { success: false, operatorFault: true, message: 'Task processing failed, no IPFS hash returned' };
-      }
-
-      this.dispatchECEvent(`Downloading: ${parsedOrderResult.resultIPFSHash}`);
-      this.progress = ECEvent.VERIFYING;
-      // parse the transaction bytes of the order result
-      const transactionResult = this.parseTransactionBytes(parsedOrderResult.transactionBytes);
-
-      const bindingError = this.resultBindingError(record, transactionResult);
-      if (bindingError) {
-        return { success: false, operatorFault: true, message: `Integrity check failed, ${bindingError}.` };
-      }
-
-      // OPERATOR_FAULT_CODES are node-side faults. The escrow is refunded by
-      // the validator, so this is safe to retry with a fresh DO request.
-      if (isOperatorFaultCode(transactionResult.taskCode)) {
-        return {
-          success: false,
-          operatorFault: true,
-          message: `Task failed on the operator side: ${transactionResult.taskCodeString} (${transactionResult.taskCode})`
-        };
-      }
-
-      // The request's challenge and result key, kept in the result key store
-      // under the request's challenge line.
-      const keys = await this.keysOf(record);
-      const secrets = keys && { challenge: keys.clientChallenge, seed: keys.seed };
-      if (!secrets) {
-        return { success: false, message: `The result key of this request is not in the result key store (${openResultKeyStore().location()}): the result cannot be read.` };
-      }
-
-      // The task wallet derived from the client challenge, the challenge
-      // field of the request's blob, and the enclave challenge the result
-      // names, against the transaction's signer.
-      const wallet = generateWallet(secrets.challenge, transactionResult.enclaveChallenge);
-      if (!wallet || wallet !== transactionResult.from) {
-        return { success: false, operatorFault: true, message: 'Integrity check failed, signer wallet address is wrong.' };
-      }
-
-      // The result string of suite 2 (result-fields.json v6t): field 0 ends
-      // in t and the last field is the tag under the order's proof key, over
-      // the order's head with the transaction's target and signer, the
-      // body's SHA-256 and the pointer of the CID after the transaction. A
-      // result that fails is refused as a failed signer check is.
-      const tagWhy = await v6tCheck(transactionResult.result, await proofKey(secrets.challenge), {
-        chainId: record.chainId,
-        pox: transactionResult.to,
-        orderId: record.orderId,
-        taskWallet: transactionResult.from
-      }, pointerOf(storedCid(utf8Bytes(parsedOrderResult.resultIPFSHash))));
-      if (tagWhy) {
-        return { success: false, operatorFault: true, message: `Integrity check failed, the result's ${tagWhy === 'form' ? 'form is not that of suite 2' : 'tag does not verify under this request\'s proof key'}.` };
-      }
-
-      if (!opensResultTxt(transactionResult.taskCode)) {
-        return {
-          success: false,
-          message: `The task ended under ${transactionResult.taskCodeString} (${transactionResult.taskCode}): the enclave refused the request's configuration, a defect of the request and not of the operator, and sealed no result to open.`
-        };
-      }
-
-      // result.txt, the hex of an ECR2 envelope to the request's result key,
-      // read by result-seal.json's tests: a result that does not open is
-      // reported as such and is not resubmitted.
-      const ipfsResult = await this.readResultFile(record, parsedOrderResult.resultIPFSHash);
-      this.dispatchECEvent(`Validating proof...`);
-      const opened = await openResult(String(ipfsResult), {
-        orderId: record.orderId,
-        seed: secrets.seed,
-        chainId: record.chainId,
-        pox: record.pox,
-        field2: transactionResult.checksum
-      });
-      if (opened.why !== null) {
-        return { success: false, message: `The result does not open (${opened.why}).` };
-      }
-
-      return {
-        success: true,
-        contractAddress: record.poxContract.deployment ? record.poxContract.deployment.token : null,
-        inputTransactionHash: record.addHash,
-        orderId: record.orderId,
-        imageHash: `${record.secureLock.imageHash}:${record.secureLock.name}`,
-        scriptHash: record.codeCid,
-        fileSetHash: record.inputCid,
-        resultHash: parsedOrderResult.resultIPFSHash,
-        resultTaskCode: transactionResult.taskCodeString,
-        resultTaskCodeInt: Number(transactionResult.taskCode),
-        resultValue: ipfsResult,
-        result: opened.result
-      };
-    } catch (ex) {
-      //console.log(ex);
-      // ECError values travel as the message: parseOrderResult,
-      // parseTransactionBytes and getFromIPFS throw new Error(ECError.X).
-      if (ex.message === ECError.PARSE_ERROR) {
-        return { success: false, operatorFault: true, message: 'Ethernity parsing transaction error.' };
-      }
-      if (ex.message === ECError.IPFS_DOWNLOAD_ERROR) {
-        return { success: false, operatorFault: true, message: 'Ethernity IPFS download result error.' };
-      }
-      // A chain read or a decryption that threw: asked again until the same
-      // deadline the IPFS read runs on, then given up as a result that could
-      // not be read, which is not the operator's doing.
-      if (Date.now() >= record.resultDeadline) {
-        return { success: false, message: `The result could not be read before the order's deadline: ${ex.message}` };
-      }
-      await delay(5000);
-      // eslint-disable-next-line no-return-await
-      return await this.getResultFromOrder(record);
-    }
-  }
-
-  // The text of the stored result's file `cid` (result.txt), read through the
-  // request's storage until the result's deadline.
-  // eslint-disable-next-line class-methods-use-this
-  async readResultFile(record, cid) {
-    return record.storage.getFromIPFS(cid, record.resultDeadline);
+    const read = await this.orderResult(record);
+    return read === null ? null : read.answer;
   }
 
   async getResult() {
     return this.result;
   }
 
-  /** Typed view of the last result: { type, data, esr, raw } (or null). */
+  /**
+   * Typed view of the last result: { type, data, esr, raw }, and of a result
+   * read from the chain its members beside them (resultReading, resultNote,
+   * runBlock, runStartedAt, startRecordedAt; on an order canceled with no
+   * result ended and outcome); null before a result. Every member is JSON's:
+   * JSON.stringify gives it whole.
+   */
   getStructuredResult() {
     return this.structuredResult || null;
   }
 
   /**
-   * Decode the structured result envelope (legacy strings pass through).
-   * Returns the legacy STRING view for this.result so string-treating dApps
-   * keep working; the typed view is kept on this.structuredResult. When the
-   * state cache is enabled, every envelope's esr entries refresh it.
+   * Keep the typed view `parsed` of a result's text
+   * (stateCache.parseResultEnvelope) as the last result's. Returns the legacy
+   * STRING view for this.result so string-treating dApps keep working; the
+   * typed view is kept on this.structuredResult. When the state cache is
+   * enabled, every envelope's esr entries refresh it.
    */
-  _applyEnvelope(raw) {
-    const parsed = parseResultEnvelope(raw);
+  _applyEnvelope(parsed) {
     this.structuredResult = {
       type: parsed.type,
       data: parsed.data,
@@ -1899,8 +1746,8 @@ class EthernityCloudRunner extends EventTarget {
 
   /**
    * The active state cache, creating the default one on first use. The cache
-   * is ON BY DEFAULT (localStorage in the browser, in-memory Map under Node);
-   * returns null only after disableStateCache().
+   * is ON BY DEFAULT and keeps its entries in memory; enableStateCache(backend)
+   * names a storage. Returns null only after disableStateCache().
    */
   _getStateCache() {
     if (this._stateCacheDisabled) return null;
@@ -1910,8 +1757,9 @@ class EthernityCloudRunner extends EventTarget {
 
   /**
    * Configure the ESR state cache (it is already ON BY DEFAULT). Use this only
-   * to choose a backend: `backend` is any { get, set, delete, keys } store;
-   * defaults to localStorage in the browser and an in-memory Map under Node.
+   * to choose a backend: `backend` is any { get, set, delete, keys } store,
+   * such as stateCache.LocalStorageBackend in a browser; defaults to an
+   * in-memory Map.
    * Every task result carrying an ESR attachment refreshes the cache, and
    * esrRead() serves unchanged state from it after a free on-chain check.
    */

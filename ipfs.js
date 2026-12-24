@@ -1,7 +1,5 @@
-import { create } from 'ipfs-http-client';
 import { ethers } from 'ethers';
 import { delay } from './utils.js';
-import { ECError } from './enums.js';
 import { openHeldCache } from './heldCache.js';
 import { Clock } from './chainReads.js';
 
@@ -186,22 +184,51 @@ export const ownerSignatureMessage = (network, doRequest) => `etny-intake|${netw
 // with: its row path still delivers the blob, after the row.
 export const INTAKE_UNSIGNED_PATH = INTAKE_NOT_NAMED;
 
-// One read request is given this long before it is abandoned and the next
-// endpoint tried.
+// A read request is abandoned, and the next endpoint asked, once this long
+// passes without an answer or without a chunk of its body.
 export const READ_TIMEOUT_MS = 60000;
-// The public gateway a result is read from when the configured endpoint does
-// not answer; it is a mirror of the same content, reached without credentials.
-const PUBLIC_GATEWAY = 'https://ipfs.io/ipfs';
+// The gateways an object is read from after an API of the caller's own: the
+// network's, ETHERNITY_GATEWAY where its entry names none, then
+// PUBLIC_GATEWAY; each is reached without credentials.
+export const ETHERNITY_GATEWAY = 'https://ipfs.ethernity.cloud/ipfs';
+export const PUBLIC_GATEWAY = 'https://ipfs.io/ipfs';
 
-const fetchText = async (url, init) => {
+// The bytes `fetch(url, init)` answers with 200; null for an answer of
+// another status, a body longer than `maxBytes` where that is given, and a
+// request that fails or that READ_TIMEOUT_MS passes in without an answer or
+// a chunk of its body.
+const readBytes = async (url, init, maxBytes = null) => {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), READ_TIMEOUT_MS);
+  let timer = null;
+  const touch = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(), READ_TIMEOUT_MS);
+  };
+  touch();
   try {
     const response = await fetch(url, { ...init, signal: controller.signal });
-    if (response.status !== 200) {
-      throw new Error(`${url}: ${response.status}`);
+    if (response.status !== 200 || !response.body) {
+      if (response.body) await response.body.cancel();
+      return response.status === 200 ? new Uint8Array(0) : null;
     }
-    return await response.text();
+    const reader = response.body.getReader();
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      touch();
+      // eslint-disable-next-line no-await-in-loop
+      const { value, done } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (maxBytes !== null && total > maxBytes) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+    return concat(chunks);
+  } catch (error) {
+    return null;
   } finally {
     clearTimeout(timer);
   }
@@ -332,14 +359,14 @@ export class Storage {
   // `clock` gives the waits between the tries of an add.
   constructor(clock = new Clock()) {
     this.clock = clock;
-    this.ipfs = null;
-    // The add of the API of the application's own: { url, headers }.
+    // The API of the application's own: { url, headers }, its add and its
+    // cat at url.
     this.api = null;
     // The bootnode's payload intake, when the application configured no IPFS
     // API of its own: artefact CIDs are computed here and the bytes are
     // delivered to POST {intake}/payload/<network>/<doRequestId>/<cid> once
-    // the DO request is on chain (mvp-pox-node ipfs_intake.py). Reads go to
-    // {intake}/api/v0.
+    // the DO request is on chain (mvp-pox-node ipfs_intake.py). An object is
+    // read through the gateways then (getFileContent).
     this.intake = null;
     // cid -> Uint8Array awaiting delivery to the intake; flushPending
     // delivers only the CIDs its caller names, so one request's blobs never
@@ -402,7 +429,7 @@ export class Storage {
   async uploadHeld() {
     const uploaded = [];
     const failed = {};
-    if (!this.ipfs) return { uploaded, failed };
+    if (!this.api) return { uploaded, failed };
     for (const entry of await openHeldCache().entries()) {
       if (entry.uploaded) continue;
       try {
@@ -443,7 +470,7 @@ export class Storage {
 
   // Whether an endpoint is configured (initialize or initializeIntake).
   isInitialized() {
-    return this.ipfs !== null || this.intake !== null;
+    return this.api !== null || this.intake !== null;
   }
 
   // The application's own Kubo RPC API, as a URL (`http://127.0.0.1:5001`,
@@ -457,7 +484,6 @@ export class Storage {
     const url = host.search('http') !== -1 ? new URL(host) : new URL(`${protocol || 'http'}://${host || 'localhost'}:${port || 5001}`);
     const path = url.pathname.replace(/\/+$/, '');
     this.api = { url: `${url.origin}${path === '' ? '/api/v0' : path}`, headers: headers || {} };
-    this.ipfs = create({ url: this.api.url, headers });
   }
 
   // The CID the API answers for its add of `source` (a Uint8Array, or a
@@ -517,7 +543,7 @@ export class Storage {
   // `maxBytes` is what this intake takes per blob (INTAKE_MAX_BYTES for the
   // public one).
   initializeIntake(network, baseUrl = PUBLIC_INTAKE, maxBytes = INTAKE_MAX_BYTES) {
-    this.ipfs = null;
+    this.api = null;
     this.intake = { baseUrl: baseUrl.replace(/\/+$/, ''), network, maxBytes };
     this.pending.clear();
   }
@@ -642,41 +668,30 @@ export class Storage {
     }
   }
 
-  // The configured endpoint: the intake's read API, or the application's own
-  // Kubo RPC through the client `initialize` built.
-  async catConfigured(hash) {
-    if (this.intake) {
-      return fetchText(`${this.intake.baseUrl}/api/v0/cat?arg=${hash}`, { method: 'POST' });
-    }
-    let res = '';
-    // eslint-disable-next-line no-restricted-syntax
-    for await (const file of this.ipfs.cat(hash, { timeout: READ_TIMEOUT_MS })) {
-      res += new TextDecoder().decode(file.buffer);
-    }
-    return res;
+  // The requests of the object `cid`, in getFileContent's order: the API of
+  // the application's own, POST <api>/cat?arg=<cid> with its headers, where
+  // the storage is one (not the intake); then `gateway` and PUBLIC_GATEWAY,
+  // GET <gateway>/<cid>.
+  reads(cid, gateway) {
+    const reads = [];
+    if (this.api) reads.push((maxBytes) => readBytes(`${this.api.url}/cat?arg=${cid}`, { method: 'POST', headers: this.api.headers }, maxBytes));
+    for (const base of [gateway, PUBLIC_GATEWAY]) reads.push((maxBytes) => readBytes(`${base.replace(/\/+$/, '')}/${cid}`, { method: 'GET' }, maxBytes));
+    return reads;
   }
 
-  // Read a blob: the configured endpoint first, the public gateway second,
-  // each request bounded by READ_TIMEOUT_MS, the whole read by `deadline` (a
-  // Date.now() value) with at least one round. Throws
-  // ECError.IPFS_DOWNLOAD_ERROR once the deadline has passed with no answer.
-  async getFromIPFS(hash, deadline = Date.now() + 10 * 60 * 1000) {
-    let last = '';
-    for (;;) {
-      for (const read of [(h) => this.catConfigured(h), (h) => fetchText(`${PUBLIC_GATEWAY}/${h}`)]) {
-        try {
-          // eslint-disable-next-line no-await-in-loop
-          return await read(hash);
-        } catch (error) {
-          last = error.message;
-        }
-      }
-      if (Date.now() >= deadline) {
-        console.error(`could not read ${hash} before the deadline: ${last}`);
-        throw new Error(ECError.IPFS_DOWNLOAD_ERROR);
-      }
+  // One round of reads of the object `cid`, each endpoint of reads' order
+  // asked once: the first answer of 200 whose bytes, of at most `maxBytes`
+  // where that is given, give `cid` by the pointer rule (unixfsCid) is the
+  // object's bytes; an answer of another status, other bytes, a longer body
+  // and a request that fails are the endpoint's not serving the object yet,
+  // and the next one is asked. Null where none served it in the round: the
+  // caller decides whether to ask again.
+  async getFileContent(cid, gateway = ETHERNITY_GATEWAY, maxBytes = null) {
+    for (const read of this.reads(cid, gateway)) {
       // eslint-disable-next-line no-await-in-loop
-      await delay(5000);
+      const body = await read(maxBytes);
+      if (body !== null && unixfsCid(body) === cid) return body;
     }
+    return null;
   }
 }

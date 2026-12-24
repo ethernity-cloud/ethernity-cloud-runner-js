@@ -29,7 +29,6 @@
     "@noble/post-quantum": "0.7.1",
     "buffer": "^6.0.3",
     "ethers": "^6.17.0",
-    "ipfs-http-client": "^60.0.1",
     "js-sha256": "^0.9.0",
     "jsrsasign": "^10.8.6"
   },

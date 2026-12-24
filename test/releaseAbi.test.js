@@ -33,9 +33,6 @@ const FILES = {
 // The selector of the testnet token's faucet(), which no file of the
 // specification holds.
 const FAUCET_SELECTOR = '0xde5f72fd';
-// The selector of the call inside the transaction a trustedzone signs for a
-// result.
-const ADD_RESULT_SELECTOR = '0x14e9f384';
 
 // Each group of fragments and the ABI file each fragment stands in.
 const GROUPS = [
@@ -157,14 +154,14 @@ test('the verdict of an order, its expiry, its reclaim and a sealed verdict the 
   assert.ok(new ethers.Interface(APPROVALS_ABI).getFunction('verdictHeld(uint256)'));
 });
 
-test('the calls of the older road stand in no ABI file of the release, and _addResultToOrder is the trustedzone\'s call', (t) => {
+test('the calls of the older road and the call the trustedzone signs for a result stand in no ABI file of the release', (t) => {
   const sel = specOrSkip(t, 'abi-selectors.json');
   const files = filesOrSkip(t, ['EthernityImplementationV2_2_0.json']);
   if (!sel || !files) return;
-  const iface = new ethers.Interface(OLDER_CALLS_ABI);
-  iface.forEachFunction((f) => {
-    assert.equal(files['EthernityImplementationV2_2_0.json'].getFunction(f.format('sighash')), null, f.format('sighash'));
-    assert.equal(sel.entries.find((e) => e.signature === f.format('sighash')), undefined, f.format('sighash'));
-  });
-  assert.equal(iface.getFunction('_addResultToOrder').selector, ADD_RESULT_SELECTOR);
+  const signatures = [];
+  new ethers.Interface(OLDER_CALLS_ABI).forEachFunction((f) => signatures.push(f.format('sighash')));
+  for (const signature of [...signatures, '_addResultToOrder(uint256,string)']) {
+    assert.equal(files['EthernityImplementationV2_2_0.json'].getFunction(signature), null, signature);
+    assert.equal(sel.entries.find((e) => e.signature === signature), undefined, signature);
+  }
 });

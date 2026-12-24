@@ -9,8 +9,9 @@
 //   log query that finds nothing: a replica behind answers such a query with
 //   an empty list.
 // - An event is read in the block the state names, in that block alone: a
-//   request's strings in getDORequestStamp(id).createdBlock. No log, or more
-//   than one, is no answer (ChainReads.logAt throws NotHeld).
+//   request's strings in getDORequestStamp(id).createdBlock, a result in
+//   orderResultAt(orderId).blockNumber. No log, or more than one, is no
+//   answer (ChainReads.logAt throws NotHeld).
 // - What was read stays: a count or an order's status below one already read
 //   is a replica behind and is dropped (Highest).
 // - Time is the chain's: the timestamp of B.
@@ -128,6 +129,15 @@ export class ChainReads {
     const logs = await contract.queryFilter(contract.filters[name](...topics), block, block);
     if (logs.length !== 1) throw new NotHeld(`${logs.length} logs of ${name} in block ${block}`);
     return logs[0];
+  }
+
+  // The logs of `address` whose topics are `topics` in block `block`, as the
+  // RPC answers eth_getLogs (read with provider.send, nothing decoded), made
+  // again at the block where the replica does not hold it (at). A replica
+  // behind answers an empty list: the caller holds the logs to what the
+  // state names.
+  logsAt(block, address, topics) {
+    return this.at(block, (number) => this.provider.send('eth_getLogs', [{ address, fromBlock: hex(number), toBlock: hex(number), topics }]));
   }
 
   // The receipt of `hash`, read with provider.send, null where the replica

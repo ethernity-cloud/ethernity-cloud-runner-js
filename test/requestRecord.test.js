@@ -59,9 +59,10 @@ test('a runner holds none of the values a request is sealed for: they stand in t
   assert.equal(record.poxContract, runner.pox);
   assert.deepEqual(record.secureLock, { name: 'demo', imageHash: null, compose: null });
   assert.deepEqual(record.trustedZone, { name: 'etny-pynithy-testnet-pox20', imageHash: null, keySet: null, certificate: null });
-  for (const field of ['chainId', 'pox', 'account', 'contracts', 'clientChallenge', 'seed', 'challenge', 'addHash', 'doRequestId', 'orderId', 'order', 'orderDeadline', 'resultDeadline']) {
+  for (const field of ['chainId', 'pox', 'account', 'contracts', 'clientChallenge', 'seed', 'challenge', 'addHash', 'doRequestId', 'orderId', 'order']) {
     assert.equal(record[field], null, field);
   }
+  for (const field of ['orderDeadline', 'resultDeadline']) assert.equal(field in record, false, field);
 });
 
 test('a second run whose image read fails ends there and names no image of the first', async () => {
@@ -104,16 +105,6 @@ test('the gate is read at each attempt: a trustedzone registered between two att
   };
   await runner.processTask('f()', { resources: null, secureLock: 'demo', trustedZone: 'etny-pynithy-testnet-pox20' });
   assert.deepEqual(sealedFor, ['bafkreizoneone', 'bafkreizonetwo']);
-});
-
-test('a later run holds no deadline of a run before: a new record reads its result until its own deadline', async () => {
-  const runner = await runnerOn();
-  const first = runner.newRecord();
-  first.orderDeadline = Date.now() - 3 * 3600 * 1000;
-  first.resultDeadline = Date.now() - 2 * 3600 * 1000;
-  const second = runner.newRecord();
-  assert.equal(second.resultDeadline, null);
-  assert.ok(runner.resultReadDeadline(second) >= Date.now() + 119000);
 });
 
 test('a session\'s input is sealed to its own request\'s key set after a run of the same runner, and its close reads with its own record', async (t) => {
