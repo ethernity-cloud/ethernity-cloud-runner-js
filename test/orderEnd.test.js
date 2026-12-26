@@ -8,8 +8,10 @@
 // holds a row judged by the validators first; a verdict
 // the approvals contract holds; the setting expireOrders; terminateOrder,
 // settlement, ledgerBalance, withdraw, reclaim; attachTask, which approves
-// nothing without the keys of its request or with a file nobody serves; and
-// a read of an id the PoX does not hold, which ends with the PoX's reason.
+// nothing without the keys of its request (naming the call that serves it)
+// or with a file nobody serves, and whose order too near its end is
+// rejected and its request cancelled where the rejection stands; and a read
+// of an id the PoX does not hold, which ends with the PoX's reason.
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
@@ -19,7 +21,8 @@ import { placeOrder, resultOrder, startOrder } from './helpers/poxModels.js';
 import { CAT } from './helpers/kubo.js';
 import { storedOf, taskKey } from './helpers/resultStandIn.js';
 import {
-  CANCEL_AFTER_SECONDS, EXPIRY_OFF, FILE_NOT_SERVED, KEYS_NOT_HELD, NoNodeError, RequestError, VALIDATORS_JUDGE, VERDICT_HELD
+  CANCEL_AFTER_SECONDS, EXPIRY_OFF, FILE_NOT_SERVED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE, NoNodeError, RequestError, TOO_NEAR_BOOKED,
+  TOO_NEAR_CANCELLED, VALIDATORS_JUDGE, VERDICT_HELD
 } from '../runner.js';
 import { ReadReverted } from '../chainReads.js';
 import { MemoryResultKeyStore, configureResultKeyStore, openResultKeyStore } from '../resultKeyStore.js';
@@ -350,10 +353,11 @@ test('reclaim waits while a verdict is held, and the verdict decides', async (t)
 // ---- attachTask ----
 
 // A request of the wallet with its strings, its keys kept in the store
-// where `kept`, its files served by the caller's API where `served`, and an
-// order of NODE placed on it `placedAgo` seconds ago, approved where
-// `approved`; the runner holds no keys of it.
-const attachable = async (t, { served = true, kept = true, placedAgo = 0, approved = false } = {}) => {
+// where `kept`, its files served by the caller's API where `served`, and,
+// where `placed`, an order of NODE placed on it `placedAgo` seconds ago,
+// approved where `approved` (orderId null without one); the runner holds no
+// keys of it.
+const attachable = async (t, { served = true, kept = true, placedAgo = 0, approved = false, placed = true } = {}) => {
   const { w } = await endOf(t);
   const keys = newKeys();
   const challenge = utf8Bytes('the challenge\'s line');
@@ -373,6 +377,7 @@ const attachable = async (t, { served = true, kept = true, placedAgo = 0, approv
     ctx.emit(POX, 'DORequestData', [requestId, ...strings]);
   });
   w.chain.mine();
+  if (!placed) return { w, keys, requestId, orderId: null, challengeCid, payloadCid };
   w.chain.actions.push((ctx) => placeOrder(w.pox, requestId, NODE, ctx.timestamp));
   w.chain.mine();
   const orderId = w.pox.state.orders.length - 1;
@@ -386,7 +391,7 @@ test('attachTask without the keys of its request approves nothing', async (t) =>
   const { w, requestId, orderId } = await attachable(t, { kept: false });
   const error = await w.runner.attachTask(orderId).catch((e) => e);
   assert.ok(error instanceof RequestError);
-  assert.equal(error.message, KEYS_NOT_HELD(requestId, openResultKeyStore().location()));
+  assert.equal(error.message, KEYS_NOT_HELD(requestId, openResultKeyStore().location(), KEYS_CANCEL(requestId)));
   assert.deepEqual(sent(w), []);
   assert.equal(w.pox.state.orders[orderId].status, 0);
 });
@@ -396,7 +401,7 @@ test('attachTask with keys that do not open approves nothing', async (t) => {
   const keys = newKeys();
   await openResultKeyStore().put(challengeCid, plainEntry(OTHER.toLowerCase(), keys.clientChallenge, keys.seed));
   const error = await w.runner.attachTask(orderId).catch((e) => e);
-  assert.equal(error.message, KEYS_NOT_HELD(requestId, openResultKeyStore().location()));
+  assert.equal(error.message, KEYS_NOT_HELD(requestId, openResultKeyStore().location(), KEYS_CANCEL(requestId)));
   assert.ok(w.events.some(([message]) => message.includes(`This entry is sealed for the wallet ${OTHER.toLowerCase()}`)));
   assert.deepEqual(sent(w), []);
   assert.equal(w.pox.state.orders[orderId].status, 0);
@@ -415,8 +420,88 @@ test('attachTask of an order placed hours ago rejects it and cancels its request
   const { w, requestId, orderId } = await attachable(t, { placedAgo: 3 * 3600 });
   const error = await w.runner.attachTask(orderId).catch((e) => e);
   assert.ok(error instanceof NoNodeError);
+  assert.equal(error.message, TOO_NEAR_CANCELLED(orderId, requestId));
   assert.deepEqual(sent(w).map(([name]) => name), ['rejectOrder', '_cancelDORequest']);
   assert.equal(w.pox.state.requests[requestId].status, 2);
+});
+
+test('attachTask without the keys of its request names the call that serves it: cancelRequest of a request AVAILABLE, terminateOrder of an order PROCESSING, none of an order that has ended', async (t) => {
+  const available = await attachable(t, { kept: false, placed: false });
+  let error = await available.w.runner.attachTask({ request: available.requestId }).catch((e) => e);
+  assert.equal(error.message, KEYS_NOT_HELD(available.requestId, openResultKeyStore().location(), KEYS_CANCEL(available.requestId)));
+  assert.equal(error.message, `The keys of request ${available.requestId} are not in ${openResultKeyStore().location()}: its result could not be opened. Attach where they are, or cancelRequest(${available.requestId}).`);
+
+  const running = await attachable(t, { kept: false, approved: true });
+  error = await running.w.runner.attachTask(running.orderId).catch((e) => e);
+  assert.equal(error.message, KEYS_NOT_HELD(running.requestId, openResultKeyStore().location(), KEYS_TERMINATE(running.orderId)));
+  assert.ok(error.message.endsWith(`Attach where they are, or terminateOrder(${running.orderId}).`));
+
+  const ended = await attachable(t, { kept: false });
+  ended.w.pox.state.orders[ended.orderId].status = 2;
+  ended.w.chain.mine();
+  error = await ended.w.runner.attachTask({ request: ended.requestId }).catch((e) => e);
+  assert.equal(error.message, KEYS_NOT_HELD(ended.requestId, openResultKeyStore().location(), ''));
+  assert.ok(error.message.endsWith('Attach where they are.'));
+  for (const { w } of [available, running, ended]) assert.deepEqual(sent(w), []);
+});
+
+// The node's start and result `stored` of order `orderId` of `w` once the
+// order is PROCESSING, by the task wallet of `keys`.
+const postsOnceRunning = (w, keys, orderId, stored) => {
+  let posted = false;
+  w.clock.waits.push(() => {
+    if (!posted && w.pox.state.orders[orderId].status === 1) {
+      posted = true;
+      w.chain.actions.push((ctx) => {
+        startOrder(w.pox, orderId, new ethers.Wallet(taskKey(keys.clientChallenge)).address, ctx);
+        resultOrder(w.pox, orderId, stored, ctx);
+      });
+    }
+  });
+};
+
+// The first hand-over of a transaction of the PoX's `name`, where `act(ctx)`
+// is put first in the next block, as another wallet's send.
+const before = (w, name, act) => {
+  let done = false;
+  w.chain.sendHooks.push((hash, handed, tx) => {
+    if (done || w.chain.model(tx.to).iface.parseTransaction({ data: tx.data }).name !== name) return null;
+    done = true;
+    w.chain.actions.push(act);
+    return null;
+  });
+};
+
+// The PoX's `name` of `args` sent by `from` in the block of `ctx`.
+const sendOf = (w, name, args, from, ctx) => w.pox.sends[name](w.pox.state, args, {
+  from: from.toLowerCase(), gasPrice: null, timestamp: ctx.timestamp, block: ctx.block, model: (address) => w.chain.model(address),
+  emit: (event, values) => ctx.emit(POX, event, values)
+});
+
+test('attachTask of an order too near whose rejection is refused because another send approved it cancels nothing and reads its result', async (t) => {
+  const { w, keys, requestId, orderId } = await attachable(t, { placedAgo: 2600 });
+  const { stored, resultTxt, cid } = await storedOf(keys, orderId, CHAIN, POX, { text: 'approved by another' });
+  w.kubo.serve(CAT, cid, resultTxt);
+  postsOnceRunning(w, keys, orderId, stored);
+  before(w, 'rejectOrder', (ctx) => sendOf(w, '_approveOrder', [BigInt(orderId)], NODE, ctx));
+  const result = await w.runner.attachTask(orderId);
+  assert.equal(result.resultValue, 'approved by another');
+  assert.deepEqual(sent(w).map(([name]) => name), ['rejectOrder']);
+  assert.equal(w.pox.state.requests[requestId].status, 1);
+  assert.ok(!w.events.some(([message]) => message.includes('ends too near to run: it is rejected')));
+});
+
+test('attachTask of an order too near whose cancel a placement overtakes ends with TOO_NEAR_BOOKED naming the order placed, and no NoNodeError', async (t) => {
+  const { w, requestId, orderId } = await attachable(t, { placedAgo: 2600 });
+  before(w, '_cancelDORequest', (ctx) => placeOrder(w.pox, requestId, OTHER, ctx.timestamp));
+  const error = await w.runner.attachTask(orderId).catch((e) => e);
+  const placed = w.pox.state.orders.length - 1;
+  assert.ok(error instanceof RequestError && !(error instanceof NoNodeError));
+  assert.equal(error.message, TOO_NEAR_BOOKED(orderId, requestId, placed, 'attachTask'));
+  assert.equal(error.message, `Order ${orderId} ends too near to run: it is rejected, and a node placed order ${placed} on request ${requestId} before its cancel: attachTask(${placed}) serves that order.`);
+  assert.deepEqual([error.doRequestId, error.orderId], [requestId, orderId]);
+  assert.deepEqual(sent(w).map(([name]) => name), ['rejectOrder', '_cancelDORequest']);
+  assert.equal(w.pox.state.requests[requestId].status, 1);
 });
 
 test('attachTask approves an open order and reads its result', async (t) => {

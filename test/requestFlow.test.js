@@ -13,7 +13,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { ethers } from 'ethers';
 import { ECError, ECLog, ECStatus } from '../enums.js';
-import { ADD_ATTEMPTS, NO_STORAGE, RECOVER, RequestError } from '../runner.js';
+import { ADD_ATTEMPTS, NO_STORAGE, RECOVER, RECOVER_TASK, RequestError } from '../runner.js';
 import { CLAIMS_ON, LARGE_FILE, STILL_OPEN, TermsRefused, imageKey } from '../requestTerms.js';
 import { SendReverted } from '../sends.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
@@ -552,8 +552,20 @@ test('an error after the add carries the request and its order and says how the 
   const error = await runOf(w);
   assert.ok(error instanceof RequestError);
   assert.deepEqual([error.doRequestId, error.orderId], [0, 0]);
+  assert.equal(error.message, `The approval broke. Request 0 holds its escrow: ${RECOVER_TASK}`);
+  assert.equal(RECOVER_TASK, 'on a connected runner of the same network and wallet, runner.cancelRequest(id) returns the escrow while no order of the request runs; once a node has placed an order on it, listRequests() names the request with its order and the order\'s status, and attachTask(orderId) goes on with the task and answers its result.');
+});
+
+test('an error of a session\'s wait after the add says how the escrow of a session\'s request comes back', async (t) => {
+  const w = await worldOrSkip(t, { post: false });
+  if (!w) return;
+  w.runner.approveTask = async () => {
+    throw new Error('The approval broke.');
+  };
+  const error = await w.runner.runSession(RESOURCES, SECURELOCK, CODE, '', null, { v2: { ...OPTIONS.v2, relaysPerHour: 4 } }).catch((e) => e);
+  assert.ok(error instanceof RequestError);
   assert.equal(error.message, `The approval broke. Request 0 holds its escrow: ${RECOVER}`);
-  assert.ok(RECOVER.includes('runner.cancelRequest(id)') && RECOVER.includes('attachSession(orderId)'));
+  assert.equal(RECOVER, 'on a connected runner of the same network and wallet, runner.cancelRequest(id) returns the escrow while no order of the request runs; once a node has placed an order on it, listRequests() names the request with its order and the order\'s status, attachSession(orderId) approves the order and gives a handle that closes it, and listSessions() names the order once it is approved and runs.');
 });
 
 test('a run whose wallet signs the text of the keys differently sends no request until the seal none is chosen', async (t) => {

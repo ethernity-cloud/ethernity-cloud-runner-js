@@ -3,20 +3,27 @@
 // securelock named; its request read from its strings in their block, a
 // session's by getDORequestImages; the trustedzone build its start verifies
 // under, the newest first and then the name's list from its first; its
-// handles the order's input rows; an OPEN order approved; the bill told of
-// an order that is PROCESSING; the sessions the wallet's listed requests
-// name. The chain is the stand-in
+// handles the order's input rows; an OPEN order approved, or not with
+// approve false, and no other order; an order that ended unapproved, too
+// near its end, or approved by another send; the call that serves a request
+// whose keys are not held; the bill told of an order that is PROCESSING; the
+// sessions the wallet's listed requests name. The chain is the stand-in
 // (test/helpers/sessionWorld.js), its registry key-set.json's.
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
-import { CHALLENGE_CID, sessionWorld } from './helpers/sessionWorld.js';
+import { CHALLENGE_CID, NODE, sessionWorld } from './helpers/sessionWorld.js';
 import { IMAGE_CID, KEY, TOKEN, TRUSTEDZONE, ZONE_CID } from './helpers/runnerWorld.js';
-import EthernityCloudRunner, { RequestError } from '../runner.js';
-import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
+import { placeOrder } from './helpers/poxModels.js';
+import { storedOf } from './helpers/resultStandIn.js';
+import EthernityCloudRunner, {
+  ENDED_STANDS, ENDED_UNAPPROVED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE, NOT_APPROVED, NoNodeError, RequestError, TOO_NEAR_BOOKED
+} from '../runner.js';
+import { MemoryResultKeyStore, configureResultKeyStore, openResultKeyStore } from '../resultKeyStore.js';
 import { hexToBytes } from '../suite2Crypto.js';
-import { CLOSE_BILLS } from '../session.js';
+import { CLOSE_BILLS, SessionError, WAITS_FOR_APPROVAL } from '../session.js';
+import { REQUEST_AVAILABLE, REQUEST_BOOKED } from '../requestTerms.js';
 import { ECLog } from '../enums.js';
 
 after(() => configureResultKeyStore());
@@ -113,7 +120,7 @@ test('a start that verifies under no build of the name is refused', async (t) =>
 test('an order of another wallet, a request of no session and keys not held are refused; an OPEN order is approved', async (t) => {
   const w = await attaching(t, { keys: false });
   if (!w) return;
-  await assert.rejects(w.fresh.attachSession(w.sr.orderId), (e) => e instanceof RequestError && /The keys of request 0 are not in/.test(e.message));
+  await assert.rejects(w.fresh.attachSession(w.sr.orderId), (e) => e instanceof RequestError && e.message === KEYS_NOT_HELD(0, openResultKeyStore().location(), KEYS_TERMINATE(w.sr.orderId)));
   await assert.rejects(w.fresh.attachSession(0), /Order 0 is not of this wallet/);
   w.pox.state.requests[0].session = false;
   w.mine();
@@ -156,4 +163,182 @@ test('listSessions names the wallet\'s session requests whose order is PROCESSIN
   w.result(new TextEncoder().encode('v3:the stored result'));
   w.mine();
   assert.deepEqual(await w.fresh.listSessions(), []);
+});
+
+// ---- the order named, and no other ----
+
+// The first hand-over of a transaction of the PoX's `name`, where `act(ctx)`
+// is put first in the next block, as another wallet's send.
+const before = (w, name, act) => {
+  let done = false;
+  w.chain.sendHooks.push((hash, handed, tx) => {
+    if (done || w.chain.model(tx.to).iface.parseTransaction({ data: tx.data }).name !== name) return null;
+    done = true;
+    w.chain.actions.push(act);
+    return null;
+  });
+};
+
+// The PoX's `name` of `args` sent by `from` in the block of `ctx`.
+const sendOf = (w, name, args, from, ctx) => w.pox.sends[name](w.pox.state, args, {
+  from: from.toLowerCase(), gasPrice: null, timestamp: ctx.timestamp, block: ctx.block, model: (address) => w.chain.model(address),
+  emit: (event, values) => ctx.emit(w.pox.address, event, values)
+});
+
+const OTHER_NODE = ethers.getAddress(`0x${'55'.repeat(20)}`);
+
+// The world's OPEN order whose end lies 1,000 s ahead: too near to run its
+// start time-out of 900 s and the margin of 600 s.
+const tooNear = async (t) => {
+  const w = await attaching(t, { status: 0 });
+  if (!w) return null;
+  w.mine(w.pox.state.orders[w.sr.orderId].placedAt + 3600 - 1000 - w.clock.now());
+  return w;
+};
+
+test('attachSession(order, { approve: false }) of an OPEN order sends nothing and tells NOT_APPROVED; its handle sends nothing until the order is approved, and its start deadline counts from the approval', async (t) => {
+  const w = await attaching(t, { status: 0 });
+  if (!w) return;
+  const id = w.sr.orderId;
+  const session = await w.fresh.attachSession(id, { approve: false });
+  assert.equal(w.fresh.attachSession.length, 1);
+  assert.deepEqual(w.chain.sentNames(), []);
+  assert.deepEqual(w.fresh.events.filter(([message]) => message === NOT_APPROVED(id)), [[NOT_APPROVED(id), ECLog.WARNING]]);
+  assert.equal(NOT_APPROVED(7), 'Order 7 waits for its approval and was not approved: its handle sends nothing until the order is approved, which attachSession(7) does.');
+  assert.ok(!w.fresh.events.some(([message]) => message === CLOSE_BILLS(id, 1)));
+  await assert.rejects(session.sendInput('early'), (e) => e instanceof SessionError && e.message === WAITS_FOR_APPROVAL(id));
+  await assert.rejects(session.close(), (e) => e instanceof SessionError && e.message === WAITS_FOR_APPROVAL(id));
+  assert.equal(WAITS_FOR_APPROVAL(7), 'Order 7 waits for its approval: nothing was sent. attachSession(7) approves it.');
+  assert.deepEqual(w.chain.sentNames(), []);
+  w.mine(100);
+  w.chain.actions.push((ctx) => sendOf(w, '_approveOrder', [BigInt(id)], NODE, ctx));
+  w.mine();
+  w.start();
+  w.mine();
+  const { approvedAt } = w.pox.state.orders[id];
+  assert.deepEqual(await session.sendInput('approved'), { orderId: id, position: 0 });
+  assert.equal(session.approvedAt, approvedAt);
+  assert.equal(session.startDeadline, approvedAt + 900 + 1);
+});
+
+test('the attach of a session whose order has ended with its result gives its handle and sends nothing, whatever approve, and its close() answers the summary; so does the attach of an order CANCELED', async (t) => {
+  for (const approve of [true, false]) {
+    const w = await attaching(t);
+    if (!w) return;
+    const { stored, resultTxt, cid } = await storedOf({ clientChallenge: w.sr.suite2Session.challenge, seed: new Uint8Array(32) }, w.sr.orderId, w.sr.chainId, w.sr.pox, {
+      head: w.sr.suite2Session.start.startHead.slice(2), outputs: '0', status: '00', text: 'the session\'s summary'
+    });
+    w.serve(cid, resultTxt);
+    w.result(stored);
+    w.mine();
+    const session = await w.fresh.attachSession(w.sr.orderId, { approve });
+    assert.deepEqual(w.chain.sentNames(), [], String(approve));
+    const summary = await session.close();
+    assert.equal(summary.result, 'the session\'s summary', String(approve));
+    assert.deepEqual(w.chain.sentNames(), [], String(approve));
+    assert.ok(!w.fresh.events.some(([message]) => message === CLOSE_BILLS(w.sr.orderId, 1)), String(approve));
+  }
+  const canceled = await attaching(t, { status: 0 });
+  Object.assign(canceled.pox.state.orders[canceled.sr.orderId], { status: 3, outcome: 4 });
+  canceled.mine();
+  const session = await canceled.fresh.attachSession(canceled.sr.orderId);
+  assert.equal(session.orderId, canceled.sr.orderId);
+  assert.deepEqual(canceled.chain.sentNames(), []);
+});
+
+test('an OPEN order rejected while the attach\'s approval is on its way ends the call with ENDED_UNAPPROVED and what stands of its request, waits for no other order and cancels nothing', async (t) => {
+  for (const placed of [false, true]) {
+    const w = await attaching(t, { status: 0 });
+    if (!w) return;
+    const id = w.sr.orderId;
+    before(w, '_approveOrder', (ctx) => {
+      sendOf(w, 'rejectOrder', [BigInt(id)], NODE, ctx);
+      if (placed) placeOrder(w.pox, 0, OTHER_NODE, ctx.timestamp);
+    });
+    const error = await w.fresh.attachSession(id).catch((e) => e);
+    assert.ok(error instanceof RequestError, String(placed));
+    const block = Number(/At block (\d+) request 0 /.exec(error.message)[1]);
+    const other = w.pox.state.orders.length - 1;
+    const stands = placed ? ENDED_STANDS[REQUEST_BOOKED](0, other) : ENDED_STANDS[REQUEST_AVAILABLE](0);
+    assert.equal(error.message, `${ENDED_UNAPPROVED(id, block, 0)}${stands}`, String(placed));
+    assert.deepEqual([error.doRequestId, error.orderId], [0, id]);
+    assert.deepEqual(w.chain.sentNames(), ['_approveOrder'], 'one approval, of the order named');
+    assert.equal(w.pox.state.requests[0].status, placed ? 1 : 0, 'nothing cancelled');
+  }
+  assert.equal(`${ENDED_UNAPPROVED(7, 12, 0)}${ENDED_STANDS[REQUEST_AVAILABLE](0)}`, 'Order 7 ended unapproved: attachSession() approves no other order and makes no handle. At block 12 request 0 is AVAILABLE with its escrow: listRequests() names the order a node places on it, and cancelRequest(0) returns the escrow.');
+  assert.equal(ENDED_STANDS[REQUEST_BOOKED](0, 9), 'is booked by order 9: attachSession(9) approves it and gives its handle.');
+});
+
+test('an OPEN order another send approved and that has ended while the attach\'s approval is refused gets its handle and no CLOSE_BILLS', async (t) => {
+  const w = await attaching(t, { status: 0 });
+  if (!w) return;
+  const id = w.sr.orderId;
+  before(w, '_approveOrder', (ctx) => {
+    sendOf(w, '_approveOrder', [BigInt(id)], NODE, ctx);
+    Object.assign(w.pox.state.orders[id], { status: 2, resultAt: ctx.timestamp, resultBlock: ctx.block });
+  });
+  const session = await w.fresh.attachSession(id);
+  assert.equal(session.orderId, id);
+  assert.ok(w.fresh.events.some(([message]) => message.startsWith(`The approval of order ${id} was refused (`)));
+  assert.ok(w.fresh.events.some(([message]) => message === `Order ${id} is approved.`));
+  assert.ok(!w.fresh.events.some(([message]) => message === CLOSE_BILLS(id, 1)));
+  assert.equal(session.approvedAt, w.pox.state.orders[id].approvedAt);
+});
+
+test('an order too near whose rejection is refused because another send approved it: nothing is cancelled, nothing says it is rejected, and attachSession makes its handle', async (t) => {
+  const w = await tooNear(t);
+  if (!w) return;
+  const id = w.sr.orderId;
+  before(w, 'rejectOrder', (ctx) => sendOf(w, '_approveOrder', [BigInt(id)], NODE, ctx));
+  const session = await w.fresh.attachSession(id);
+  assert.equal(session.orderId, id);
+  assert.deepEqual(w.chain.sentNames(), ['rejectOrder']);
+  assert.equal(w.pox.state.requests[0].status, 1);
+  assert.ok(!w.fresh.events.some(([message]) => message.includes('it is rejected')));
+  assert.deepEqual(w.fresh.events.filter(([message]) => message === CLOSE_BILLS(id, 1)), [[CLOSE_BILLS(id, 1), ECLog.WARNING]]);
+});
+
+test('an order too near whose cancel a placement overtakes ends attachSession with TOO_NEAR_BOOKED naming the order placed, and no NoNodeError', async (t) => {
+  const w = await tooNear(t);
+  if (!w) return;
+  const id = w.sr.orderId;
+  before(w, '_cancelDORequest', (ctx) => placeOrder(w.pox, 0, OTHER_NODE, ctx.timestamp));
+  const error = await w.fresh.attachSession(id).catch((e) => e);
+  const placed = w.pox.state.orders.length - 1;
+  assert.ok(error instanceof RequestError && !(error instanceof NoNodeError));
+  assert.equal(error.message, TOO_NEAR_BOOKED(id, 0, placed, 'attachSession'));
+  assert.deepEqual(w.chain.sentNames(), ['rejectOrder', '_cancelDORequest']);
+});
+
+test('attachSession without the keys of its request names the call that serves it: cancelRequest of an order OPEN, none of an order that has ended', async (t) => {
+  const open = await attaching(t, { status: 0, keys: false });
+  if (!open) return;
+  let error = await open.fresh.attachSession(open.sr.orderId).catch((e) => e);
+  assert.equal(error.message, KEYS_NOT_HELD(0, openResultKeyStore().location(), KEYS_CANCEL(0)));
+  const ended = await attaching(t, { keys: false });
+  ended.result(new TextEncoder().encode('v3:the stored result'));
+  ended.mine();
+  error = await ended.fresh.attachSession(ended.sr.orderId).catch((e) => e);
+  assert.equal(error.message, KEYS_NOT_HELD(0, openResultKeyStore().location(), ''));
+  assert.deepEqual([...open.chain.sentNames(), ...ended.chain.sentNames()], []);
+});
+
+test('a handle made while the answering replica holds a block below the approval\'s reads its approval again and counts its start deadline from it', async (t) => {
+  const w = await attaching(t, { status: 0 });
+  if (!w) return;
+  const id = w.sr.orderId;
+  w.chain.replicas[1].lag = 6;
+  let lagging = 0;
+  w.chain.route = (method) => (lagging > 0 && method === 'eth_getBlockByNumber' ? (lagging -= 1, 1) : 0);
+  const push = w.fresh.dispatchECEvent;
+  w.fresh.dispatchECEvent = (message, level) => {
+    push(message, level);
+    if (message === `Order ${id} is approved.`) lagging = 1;
+  };
+  const session = await w.fresh.attachSession(id);
+  const { approvedAt } = w.pox.state.orders[id];
+  assert.ok(approvedAt > 0);
+  assert.ok(w.chain.served.some(([method, index]) => method === 'eth_getBlockByNumber' && index === 1), 'a head was read from the replica behind');
+  assert.equal(session.approvedAt, approvedAt);
+  assert.equal(session.startDeadline, approvedAt + 900 + 1);
 });

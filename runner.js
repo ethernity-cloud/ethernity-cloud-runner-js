@@ -52,7 +52,7 @@ import { CHAIN_POLL_SECONDS, ChainReads, Clock, Highest, NodeError, NotHeld, cha
 import { FeeCeilingError, SendRefused, SendReverted, Sender, runEnded } from './sends.js';
 import {
   CLAIMS_ON, LARGE_FILE, NO_COMMITS, ORDER_CANCELED, ORDER_CLOSED, ORDER_OPEN, ORDER_PROCESSING, QUOTE_PAGE, QUOTE_PAGE_DEFAULT, REQUEST_AVAILABLE,
-  REQUEST_CANCELED, STILL_OPEN, TermsReads, TermsRefused, addArguments, addTerms, addedBy, bidOfQuote, blockAtTime, epcUnits, escrowOf,
+  REQUEST_BOOKED, REQUEST_CANCELED, STILL_OPEN, TermsReads, TermsRefused, addArguments, addTerms, addedBy, bidOfQuote, blockAtTime, epcUnits, escrowOf,
   fileMaxBytes, ledgerCharge, offerAsk, recordsText, settingsOf
 } from './requestTerms.js';
 import { readKeySets, resolveKeyStore } from './keySet.js';
@@ -100,10 +100,34 @@ export { CHAIN_POLL_SECONDS };
 export const NO_STORAGE = "No IPFS API of the caller's own is set: a run's files are added to a Kubo RPC API the caller names " +
   'with initializeStorage(url, undefined, undefined, token) before the run, and no payload intake serves a network of this ' +
   'release. Nothing was sent.';
-// How the escrow of a request comes back.
+// How the escrow of a session's request comes back (RECOVER), and of a
+// task's (RECOVER_TASK).
 export const RECOVER = 'on a connected runner of the same network and wallet, runner.cancelRequest(id) returns ' +
   'the escrow while no order of the request runs; once a node has placed an order on it, ' +
-  'listSessions() names the order and attachSession(orderId) gives a handle that closes it.';
+  'listRequests() names the request with its order and the order\'s status, attachSession(orderId) approves the ' +
+  'order and gives a handle that closes it, and listSessions() names the order once it is approved and runs.';
+export const RECOVER_TASK = 'on a connected runner of the same network and wallet, runner.cancelRequest(id) returns ' +
+  'the escrow while no order of the request runs; once a node has placed an order on it, ' +
+  'listRequests() names the request with its order and the order\'s status, and attachTask(orderId) goes on with ' +
+  'the task and answers its result.';
+// What attachSession(orderId, { approve: false }) tells of an OPEN order.
+export const NOT_APPROVED = (order) => `Order ${order} waits for its approval and was not approved: its handle sends nothing until the order is approved, which attachSession(${order}) does.`;
+// What attachSession() and attachTask() end with of an OPEN order whose end
+// lies too near to run (tooLate) and whose rejection stands: its request
+// cancelled, NoNodeError (TOO_NEAR_CANCELLED); a node's order placed on the
+// request before its cancel, RequestError (TOO_NEAR_BOOKED), `call` the call
+// that serves the order placed.
+export const TOO_NEAR_CANCELLED = (order, id) => `Order ${order} ends too near to run: it is rejected, and request ${id} was cancelled; its escrow is in your balance inside the PoX.`;
+export const TOO_NEAR_BOOKED = (order, id, placed, call) => `Order ${order} ends too near to run: it is rejected, and a node placed order ${placed} on request ${id} before its cancel: ${call}(${placed}) serves that order.`;
+// What attachSession() ends with (RequestError) where the OPEN order it was
+// given ended unapproved: ENDED_UNAPPROVED, then what stands of its request
+// at the block read, by the request's status (ENDED_STANDS).
+export const ENDED_UNAPPROVED = (order, block, id) => `Order ${order} ended unapproved: attachSession() approves no other order and makes no handle. At block ${block} request ${id} `;
+export const ENDED_STANDS = {
+  [REQUEST_AVAILABLE]: (id) => `is AVAILABLE with its escrow: listRequests() names the order a node places on it, and cancelRequest(${id}) returns the escrow.`,
+  [REQUEST_BOOKED]: (id, placed) => `is booked by order ${placed}: attachSession(${placed}) approves it and gives its handle.`,
+  [REQUEST_CANCELED]: () => 'is canceled: its escrow is in your balance inside the PoX.'
+};
 
 // A run's failure after its request was added: `doRequestId` and, once
 // known, `orderId` name them.
@@ -212,9 +236,15 @@ export const LARGE_FILES_KEPT = "The order's files are above the bound the valid
 // What a run tells after the first attempt's sentence where the request
 // that sends the task again is refused its terms.
 export const RESENT_UNCOVERED = "The task is sent again as a new request with an escrow of its own before the first order's comes back with the validators' verdict, and the wallet does not cover it";
-// What attachTask tells of a request whose keys the key store does not
-// give, and of a file of it no endpoint serves.
-export const KEYS_NOT_HELD = (id, location) => `The keys of request ${id} are not in ${location}: its result could not be opened. Attach where they are, or cancelRequest(${id}).`;
+// What attachTask and attachSession tell of a request whose keys the key
+// store does not give, `instead` naming the call that serves its order by
+// the status read at the call's block (keysNotHeld): KEYS_CANCEL for a
+// request AVAILABLE or whose order is OPEN, KEYS_TERMINATE for an order
+// PROCESSING, '' for an order that has ended and a request canceled; and of
+// a file of it no endpoint serves.
+export const KEYS_NOT_HELD = (id, location, instead) => `The keys of request ${id} are not in ${location}: its result could not be opened. Attach where they are${instead}.`;
+export const KEYS_CANCEL = (id) => `, or cancelRequest(${id})`;
+export const KEYS_TERMINATE = (order) => `, or terminateOrder(${order})`;
 export const FILE_NOT_SERVED = (cid, id) => `The file ${cid} of request ${id} is served by no endpoint (the caller's IPFS API, the network's gateway, the public one): nothing is approved. cancelRequest(${id}) returns its escrow.`;
 export const TERMINATED = (order) => `Order ${order} is terminated: its result counts the hours served, at least one once it started, and the rest of its escrow returns to your balance inside the PoX with the validators' verdict.`;
 // The end of a run whose result's row is terminated (task code 43), and the
@@ -904,20 +934,23 @@ class EthernityCloudRunner extends EventTarget {
   }
 
   // The wait for a node (waitForOrder) and the approval of its order
-  // (approveTask). An error of theirs that names no request (a RequestError
+  // (approveTask), answering the block at which the order was read
+  // PROCESSING. An error of theirs that names no request (a RequestError
   // does) is thrown as a RequestError of the request, its text ending with
-  // what the request stands at and how its escrow comes back (RECOVER); the
-  // end close() makes keeps its code, ECError.CLOSED.
+  // what the request stands at and how its escrow comes back (RECOVER of a
+  // session's request, RECOVER_TASK of a task's); the end close() makes keeps
+  // its code, ECError.CLOSED.
   async untilApproved(record) {
+    const recover = record.session ? RECOVER : RECOVER_TASK;
     try {
       await this.waitForOrder(record);
-      await this.approveTask(record);
+      return await this.approveTask(record);
     } catch (error) {
       if (error instanceof RequestError) throw error;
       if (error.code === ECError.CLOSED) {
-        throw Object.assign(new RequestError(`${error.message} Its DO request ${record.doRequestId} was sent in transaction ${record.addHash} and holds its escrow: ${RECOVER}`, record.doRequestId, record.orderId, { cause: error }), { code: ECError.CLOSED, transactionHash: error.transactionHash });
+        throw Object.assign(new RequestError(`${error.message} Its DO request ${record.doRequestId} was sent in transaction ${record.addHash} and holds its escrow: ${recover}`, record.doRequestId, record.orderId, { cause: error }), { code: ECError.CLOSED, transactionHash: error.transactionHash });
       }
-      throw new RequestError(`${error.message} Request ${record.doRequestId} holds its escrow: ${RECOVER}`, record.doRequestId, record.orderId, { cause: error });
+      throw new RequestError(`${error.message} Request ${record.doRequestId} holds its escrow: ${recover}`, record.doRequestId, record.orderId, { cause: error });
     }
   }
 
@@ -1337,8 +1370,9 @@ class EthernityCloudRunner extends EventTarget {
 
   // Rejects the OPEN order `orderId` (rejectOrder, its effect
   // settlementOutcome OUTCOME_REJECTED): its request is AVAILABLE again with
-  // its whole escrow. A rejection refused because the order is no longer
-  // OPEN decides nothing: its status is read again by the caller.
+  // its whole escrow. Answers whether the rejection stands: true once it
+  // landed, false where it was refused (told), which decides nothing: the
+  // caller reads the order again.
   async reject(orderId) {
     const pox = this.pox.getContract();
     const reads = this.chainReads();
@@ -1351,7 +1385,56 @@ class EthernityCloudRunner extends EventTarget {
     } catch (refused) {
       if (!(refused instanceof SendRefused || refused instanceof SendReverted)) throw refused;
       this.dispatchECEvent(`The rejection of order ${orderId} was refused (${refused.reason}).`);
+      return false;
     }
+    return true;
+  }
+
+  // The end of attachSession() and attachTask() (`call`, the call that
+  // serves another order of the request) over the OPEN order `orderId` of
+  // request `requestId`, whose end lies too near to run (tooLate): the order
+  // is rejected (reject). Where the rejection was refused, settlementOutcome
+  // of the order is read at a head after it: other than OUTCOME_REJECTED the
+  // order is not rejected, nothing is cancelled and null is answered, so
+  // that its status decides; OUTCOME_REJECTED (its node rejected it) is a
+  // rejection that stands. Where it stands the request is cancelled
+  // (cancelAvailable): NoNodeError (TOO_NEAR_CANCELLED), or, where a node's
+  // placement booked the request first, RequestError (TOO_NEAR_BOOKED)
+  // naming the order orderOfDORequest names at a head read after the
+  // cancel's refusal.
+  async rejectedTooNear(reads, orderId, requestId, call) {
+    const pox = this.pox.getContract();
+    if (!(await this.reject(orderId))) {
+      const outcome = Number(await this.polled(async () => reads.call((await reads.head()).number, pox, 'settlementOutcome', orderId)));
+      if (outcome !== OUTCOME_REJECTED) return null;
+    }
+    if (await this.cancelAvailable(requestId)) return new NoNodeError(TOO_NEAR_CANCELLED(orderId, requestId), requestId, orderId);
+    const [, placed] = await this.polled(async () => reads.call((await reads.head()).number, pox, 'orderOfDORequest', requestId));
+    return new RequestError(TOO_NEAR_BOOKED(orderId, requestId, Number(placed), call), requestId, orderId);
+  }
+
+  // The RequestError of request `requestId` (of order `orderId`, null where
+  // the call was given the request) whose keys the key store does not give:
+  // KEYS_NOT_HELD, naming the call that serves its order by the status read
+  // at `block`: KEYS_CANCEL for a request AVAILABLE or whose order is OPEN,
+  // KEYS_TERMINATE for an order PROCESSING, nothing for an order that has
+  // ended and for a request canceled.
+  async keysNotHeld(reads, block, requestId, orderId) {
+    const pox = this.pox.getContract();
+    const instead = await this.polled(async () => {
+      let order = orderId;
+      if (order === null) {
+        const status = Number((await reads.call(block, pox, 'getDORequestStamp', requestId))[9]);
+        if (status === REQUEST_AVAILABLE) return KEYS_CANCEL(requestId);
+        if (status !== REQUEST_BOOKED) return '';
+        order = Number((await reads.call(block, pox, 'orderOfDORequest', requestId))[1]);
+      }
+      const status = Number(await reads.call(block, pox, 'getOrderStatus', order));
+      if (status === ORDER_OPEN) return KEYS_CANCEL(requestId);
+      if (status === ORDER_PROCESSING) return KEYS_TERMINATE(order);
+      return '';
+    }, reads);
+    return new RequestError(KEYS_NOT_HELD(requestId, openResultKeyStore().location(), instead), requestId, orderId);
   }
 
   // The approval of the order a node placed. A pinned request's order is
@@ -1366,7 +1449,8 @@ class EthernityCloudRunner extends EventTarget {
   // request, the wait goes on for the request found again. An approval the
   // fee ceiling refuses (FeeCeilingError) is told and tried again
   // CHAIN_POLL_SECONDS later, so a ceiling raised meanwhile holds from the
-  // next try. Returns once the order is PROCESSING.
+  // next try. Returns once the order is PROCESSING, with the block at which
+  // it was read so.
   async approveTask(record) {
     const pox = this.pox.getContract();
     const reads = this.chainReads();
@@ -1376,7 +1460,7 @@ class EthernityCloudRunner extends EventTarget {
       const status = Number(await this.polled(() => reads.call(head.number, pox, 'getOrderStatus', orderId)));
       if (status === ORDER_PROCESSING) {
         this.dispatchECEvent(`Order ${orderId} is approved.`);
-        return;
+        return head.number;
       }
       if (status !== ORDER_OPEN) {
         this.dispatchECEvent(`Order ${orderId} ended unapproved; the request waits for another node.`);
@@ -1641,14 +1725,17 @@ class EthernityCloudRunner extends EventTarget {
   // request without one. Before anything is approved, read at one block: the
   // request's strings (DORequestData in its createdBlock); the keys the key
   // ring gives under field 4 of its metadata1 (else RequestError,
-  // KEYS_NOT_HELD); each CID its strings name served by the storage, the
-  // first bytes read (ipfs.Storage.serves; else RequestError,
-  // FILE_NOT_SERVED). Then: a request AVAILABLE waits for a node
-  // (waitForOrder); an OPEN order is approved (approveTask), or, where its
-  // end lies too near to run (APPROVAL_MARGIN_SECONDS past its start
-  // time-out), rejected and its request cancelled (NoNodeError); a
-  // PROCESSING or ended order's result is read (getResultFromOrder), and
-  // answered. The call is the runner's run in progress, as a run() is.
+  // KEYS_NOT_HELD, naming the call that serves its order: keysNotHeld); each
+  // CID its strings name served by the storage, the first bytes read
+  // (ipfs.Storage.serves; else RequestError, FILE_NOT_SERVED). Then: a
+  // request AVAILABLE waits for a node (waitForOrder); an OPEN order is
+  // approved (approveTask), or, where its end lies too near to run
+  // (APPROVAL_MARGIN_SECONDS past its start time-out), rejected and its
+  // request cancelled (rejectedTooNear: NoNodeError, TOO_NEAR_CANCELLED;
+  // RequestError, TOO_NEAR_BOOKED, where a node's order booked the request
+  // before the cancel; where the rejection does not stand, approveTask as
+  // for any order); a PROCESSING or ended order's result is read
+  // (getResultFromOrder), and answered. The call is the runner's run in progress, as a run() is.
   // TypeError for a target of another form; an Error for an order or a
   // request of another wallet; RequestError for a request canceled already;
   // chainReads.ReadReverted, the PoX's reason, for an id it does not hold.
@@ -1699,7 +1786,7 @@ class EthernityCloudRunner extends EventTarget {
     record.orderId = orderId;
     const storage = record.storage || new ipfsClient.Storage(this.clock);
     const keys = record.challenge.cid ? await this.foundKeys(record) : null;
-    if (!keys) throw new RequestError(KEYS_NOT_HELD(id, openResultKeyStore().location()), id, orderId);
+    if (!keys) throw await this.keysNotHeld(reads, head.number, id, orderId);
     [record.clientChallenge, record.seed] = [keys.clientChallenge, keys.seed];
     const files = [record.challenge.cid, ...strings.slice(1, 3).map((text) => String(text).split(':')[1]).filter(Boolean)];
     for (const cid of files) {
@@ -1716,9 +1803,8 @@ class EthernityCloudRunner extends EventTarget {
       const orderStatus = Number(await this.polled(() => reads.call(now.number, pox, 'getOrderStatus', record.orderId), reads));
       if (orderStatus === ORDER_OPEN) {
         if (await this.tooLate(reads, record)) {
-          await this.reject(record.orderId);
-          await this.cancelAvailable(id);
-          throw new NoNodeError(`Order ${record.orderId} ends too near to run: it is rejected, and request ${id} was cancelled; its escrow is in your balance inside the PoX.`, id, record.orderId);
+          const ended = await this.rejectedTooNear(reads, record.orderId, id, 'attachTask');
+          if (ended !== null) throw ended;
         }
         await this.approveTask(record);
       }
@@ -3071,9 +3157,9 @@ class EthernityCloudRunner extends EventTarget {
       const record = await this._submission(resources, secureLockEnclave, code, nodeAddress, trustedZoneEnclave, options, true);
       await this.beforeRequest(record);
       await this.createRequest(record, code);
-      await this.untilApproved(record);
+      const block = await this.untilApproved(record);
       this.dispatchECEvent(`Session order ${record.orderId} is processing`);
-      const session = await EthernityCloudSession.create(this, record);
+      const session = await EthernityCloudSession.create(this, record, { block, processing: true });
       this.dispatchECEvent(CLOSE_BILLS(record.orderId, session.durationHours), ECLog.WARNING);
       return session;
     } catch (error) {
@@ -3093,17 +3179,30 @@ class EthernityCloudRunner extends EventTarget {
    * the request's strings in its createdBlock, a session's by
    * getDORequestImages (an Error for a request of no session); its keys the
    * key ring gives under field 4 of its image string (else RequestError,
-   * KEYS_NOT_HELD). The trustedzone is field 2's name; the certificate and
-   * the key set its inputs are sealed to are those of the build of that
-   * name under which the session's start verifies (trustedZoneBuilds). An
-   * OPEN order is approved, or, where its end lies too near to run, rejected
-   * and its request cancelled (NoNodeError), as attachTask does. Of an order
-   * it read PROCESSING, or approved, session.CLOSE_BILLS is told at WARNING
-   * once the handle is made. The handle reads through the runner's storage; without an IPFS API of the caller's
-   * own it sends no input (session.NO_INPUT_STORAGE). Its handles() are the
-   * order's input rows.
+   * KEYS_NOT_HELD, naming the call that serves the order: keysNotHeld). The
+   * trustedzone is field 2's name; the certificate and the key set its
+   * inputs are sealed to are those of the build of that name under which
+   * the session's start verifies (trustedZoneBuilds). The order named is
+   * acted on, and no other: neither approveTask nor waitForOrder is called.
+   * An order PROCESSING at that block, and one neither OPEN nor PROCESSING,
+   * gets its handle and nothing is sent. With `approve` (true by default) an
+   * OPEN order is approved (approveAttached): where it ends unapproved,
+   * RequestError (ENDED_UNAPPROVED, what stands of its request) and no
+   * handle; where its end lies too near to run, it is rejected and its
+   * request cancelled (rejectedTooNear: NoNodeError, TOO_NEAR_CANCELLED;
+   * RequestError, TOO_NEAR_BOOKED, where a node's order booked the request
+   * before the cancel), and its status decides where the rejection does not
+   * stand. With `approve` false an OPEN order is neither approved nor
+   * rejected, nothing is sent for it, NOT_APPROVED is told at WARNING and the
+   * handle is made: it sends nothing while the order holds no approval time
+   * (session.WAITS_FOR_APPROVAL). Where the last read of the order's status
+   * held it PROCESSING, session.CLOSE_BILLS is told at WARNING once the
+   * handle is made. The handle reads the order's figures at a block not
+   * below that read (EthernityCloudSession.create) and through the runner's
+   * storage; without an IPFS API of the caller's own it sends no input
+   * (session.NO_INPUT_STORAGE). Its handles() are the order's input rows.
    */
-  async attachSession(orderId) {
+  async attachSession(orderId, { approve = true } = {}) {
     if (this.localMode) throw new Error('Sessions are not available in LOCAL mode');
     const [pox, reads] = await this.poxReads();
     const wallet = await this.pox.getSigner().getAddress();
@@ -3128,22 +3227,84 @@ class EthernityCloudRunner extends EventTarget {
     record.orderId = Number(orderId);
     record.node = order[1];
     const keys = cid ? await this.foundKeys(record) : null;
-    if (!keys) throw new RequestError(KEYS_NOT_HELD(id, openResultKeyStore().location()), id, Number(orderId));
+    if (!keys) throw await this.keysNotHeld(reads, head.number, id, record.orderId);
     [record.clientChallenge, record.seed] = [keys.clientChallenge, keys.seed];
-    const status = Number(await this.polled(() => reads.call(head.number, pox, 'getOrderStatus', orderId), reads));
-    let processing = status === ORDER_PROCESSING;
-    if (status === ORDER_OPEN) {
-      if (await this.tooLate(reads, record)) {
-        await this.reject(record.orderId);
-        await this.cancelAvailable(id);
-        throw new NoNodeError(`Order ${record.orderId} ends too near to run: it is rejected, and request ${id} was cancelled; its escrow is in your balance inside the PoX.`, id, record.orderId);
-      }
-      await this.approveTask(record);
-      processing = true;
-    }
-    const session = await EthernityCloudSession.create(this, record);
+    let read = { block: head.number, status: Number(await this.polled(() => reads.call(head.number, pox, 'getOrderStatus', orderId), reads)) };
+    if (read.status === ORDER_OPEN && !approve) this.dispatchECEvent(NOT_APPROVED(record.orderId), ECLog.WARNING);
+    else if (read.status === ORDER_OPEN) read = await this.approveAttached(reads, record);
+    const processing = read.status === ORDER_PROCESSING;
+    const session = await EthernityCloudSession.create(this, record, { block: read.block, processing });
     if (processing) this.dispatchECEvent(CLOSE_BILLS(record.orderId, session.durationHours), ECLog.WARNING);
     return session;
+  }
+
+  // attachSession()'s approval of the OPEN order of `record`, and of no
+  // other: its status and orderApprovedAt read at one block, the head read
+  // first, again and again. Answers { block, status } of the read at which
+  // the order is PROCESSING, or neither OPEN nor PROCESSING with an approval
+  // time (`Order <order> is approved.` told). Neither OPEN nor PROCESSING
+  // with no approval time ends the call (endedUnapproved). An OPEN order
+  // whose end lies too near to run (tooLate) is rejected and its request
+  // cancelled (rejectedTooNear), and where the rejection does not stand its
+  // status decides at the next read. Any other OPEN order has its request
+  // held to the challenge the attach read (heldToRequest: a request whose id
+  // names another challenge ends the call with its RequestError), and is
+  // approved (_approveOrder, its effect orderApprovedAt not 0): an approval
+  // refused or reverted (SendRefused, SendReverted) is told and decides
+  // nothing, and the order is read again CHAIN_POLL_SECONDS later on the
+  // runner's clock; an approval the fee ceiling refuses (FeeCeilingError) is
+  // told and tried again CHAIN_POLL_SECONDS later.
+  async approveAttached(reads, record) {
+    const pox = this.pox.getContract();
+    const { orderId, doRequestId: id } = record;
+    for (;;) {
+      const head = await this.polled(() => reads.head());
+      const [status, approvedAt] = await this.polled(async () => [
+        Number(await reads.call(head.number, pox, 'getOrderStatus', orderId)),
+        Number(await reads.call(head.number, pox, 'orderApprovedAt', orderId))
+      ], reads);
+      if (status === ORDER_PROCESSING || (status !== ORDER_OPEN && approvedAt !== 0)) {
+        this.dispatchECEvent(`Order ${orderId} is approved.`);
+        return { block: head.number, status };
+      }
+      if (status !== ORDER_OPEN) throw await this.endedUnapproved(reads, head.number, orderId, id);
+      if (await this.tooLate(reads, record)) {
+        const ended = await this.rejectedTooNear(reads, orderId, id, 'attachSession');
+        if (ended !== null) throw ended;
+        continue;
+      }
+      await this.heldToRequest(record, reads, head.number);
+      try {
+        await this.sender().send({
+          what: `The approval of order ${orderId}`,
+          build: () => callOf(pox, '_approveOrder', orderId),
+          effect: async (block) => Number(await reads.call(block, pox, 'orderApprovedAt', orderId)) !== 0
+        });
+      } catch (refused) {
+        if (refused instanceof SendRefused || refused instanceof SendReverted) {
+          this.dispatchECEvent(`The approval of order ${orderId} was refused (${refused.reason}); its status decides.`);
+        } else if (refused instanceof FeeCeilingError) {
+          this.dispatchECEvent(`The approval of order ${orderId} was not sent: ${refused.message} It is tried again in ${CHAIN_POLL_SECONDS} s while the order's end lies far enough ahead.`, ECLog.WARNING);
+        } else {
+          throw refused;
+        }
+        await this.clock.sleep(CHAIN_POLL_SECONDS);
+      }
+    }
+  }
+
+  // attachSession()'s RequestError where the OPEN order `orderId` of request
+  // `requestId` ended unapproved: ENDED_UNAPPROVED and what stands of the
+  // request at `block` (ENDED_STANDS by its status, getDORequestStamp's:
+  // AVAILABLE, BOOKED with the order orderOfDORequest names, or CANCELED).
+  async endedUnapproved(reads, block, orderId, requestId) {
+    const pox = this.pox.getContract();
+    const stands = await this.polled(async () => {
+      const status = Number((await reads.call(block, pox, 'getDORequestStamp', requestId))[9]);
+      const placed = Number((await reads.call(block, pox, 'orderOfDORequest', requestId))[1]);
+      return ENDED_STANDS[status](requestId, placed);
+    }, reads);
+    return new RequestError(`${ENDED_UNAPPROVED(orderId, block, requestId)}${stands}`, requestId, orderId);
   }
 
   /**

@@ -126,6 +126,9 @@ export class SessionError extends Error {
 // The text of the end of a wait for an answer where the output rows number
 // the rows the purchase admits and none answers the input.
 export const ROWS_USED = 'the rows of this purchase are used: this input gets no answer';
+// What sendInput() and close() of a handle whose order holds no approval
+// time end with (a SessionError), nothing sent.
+export const WAITS_FOR_APPROVAL = (order) => `Order ${order} waits for its approval: nothing was sent. attachSession(${order}) approves it.`;
 
 const ZERO_HEAD = ethers.ZeroHash;
 const LOW_ACKS = 2n ** 32n;
@@ -296,20 +299,29 @@ export class EthernityCloudSession {
   // (orderPlacedAt and its request's seconds) and its start deadline
   // (orderApprovedAt, its start time-out and a second), read at one block,
   // the head read first, and made again while a read fails (runner.polled);
-  // the keys of its request (runner.keysOf).
-  static async create(runner, record) {
+  // the keys of its request (runner.keysOf). `read`, where given, is the
+  // caller's last read of the order's status, { block, processing }: the
+  // figures are read at a head not below its block, and of an order read
+  // PROCESSING an orderApprovedAt of 0 is no answer (a replica behind): the
+  // read is made again. An order with no approval time gets a handle whose
+  // sendInput() and close() read it first (_approved).
+  static async create(runner, record, read = null) {
     const session = new EthernityCloudSession(runner, record);
     const contract = session.record.poxContract.getContract();
     const reads = runner.chainReads();
+    const id = session.orderId;
     const [stamp, placedAt, approvedAt, declared] = await runner.polled(async () => {
       const block = (await reads.head()).number;
-      const placed = await reads.call(block, contract, '_getOrder', session.orderId);
-      return [
+      if (read && block < read.block) throw new NotHeld(`the head ${block} is below block ${read.block}, at which order ${id} was read`);
+      const placed = await reads.call(block, contract, '_getOrder', id);
+      const figures = [
         await reads.call(block, contract, 'getDORequestStamp', placed[2]),
-        Number(await reads.call(block, contract, 'orderPlacedAt', session.orderId)),
-        Number(await reads.call(block, contract, 'orderApprovedAt', session.orderId)),
-        await reads.call(block, contract, 'orderDeclared', session.orderId)
+        Number(await reads.call(block, contract, 'orderPlacedAt', id)),
+        Number(await reads.call(block, contract, 'orderApprovedAt', id)),
+        await reads.call(block, contract, 'orderDeclared', id)
       ];
+      if (read && read.processing && figures[2] === 0) throw new NotHeld(`order ${id}, read PROCESSING, holds no approval time at block ${block}`);
+      return figures;
     });
     session.durationHours = Number(stamp[4]) / 3600;
     session.end = placedAt + Number(stamp[4]);
@@ -621,7 +633,9 @@ export class EthernityCloudSession {
 
   /** Sends `data` (made a string) as the session's next input, and answers
       its handle, { orderId, position }: the order and the position of its
-      input row. It waits for this handle's sends before it, for the
+      input row. It waits for this handle's sends before it; a handle whose
+      order held no approval time reads it first (_approved), and while there
+      is none ends with a SessionError (WAITS_FOR_APPROVAL). It waits for the
       session's start (to its start deadline) and for a read that holds every
       row of the session (_ready); then it refuses with a SessionError,
       sending nothing: an order terminated (terminated) or a session that
@@ -654,6 +668,25 @@ export class EthernityCloudSession {
     return run;
   }
 
+  // The approval of a handle whose order held no approval time when it was
+  // read (an attach that did not approve): orderApprovedAt and orderDeclared
+  // read at one block, the head read first, made again while a read fails
+  // (runner.polled). While the approval time is 0 a SessionError
+  // (WAITS_FOR_APPROVAL), nothing sent; else the handle takes its approval
+  // time and its start deadline from that read.
+  async _approved() {
+    if (this.approvedAt !== 0) return;
+    const reads = this.runner.chainReads();
+    const contract = this.record.poxContract.getContract();
+    const [approvedAt, declared] = await this.runner.polled(async () => {
+      const block = (await reads.head()).number;
+      return [Number(await reads.call(block, contract, 'orderApprovedAt', this.orderId)), await reads.call(block, contract, 'orderDeclared', this.orderId)];
+    });
+    if (approvedAt === 0) throw new SessionError(WAITS_FOR_APPROVAL(this.orderId));
+    this.approvedAt = approvedAt;
+    this.startDeadline = approvedAt + Number(declared[2]) + 1;
+  }
+
   // The state of a read at which the session is started and every row of it
   // is held, read every CHAIN_POLL_SECONDS of the runner's clock. A start
   // that fails its test, an order terminated before its start and one with
@@ -684,6 +717,7 @@ export class EthernityCloudSession {
   }
 
   async _send(text) {
+    await this._approved();
     const { storage } = this.record;
     if (!storage || !storage.api) throw new SessionError(NO_INPUT_STORAGE);
     const state = await this._ready();
@@ -892,7 +926,9 @@ export class EthernityCloudSession {
   }
 
   /** Closes the session's inputs once this handle's sends before it have
-      ended and a read holds every row (_ready): the close row (0x02 and the
+      ended (a handle whose order held no approval time reads it first,
+      _approved, and while there is none ends with WAITS_FOR_APPROVAL) and a
+      read holds every row (_ready): the close row (0x02 and the
       order) through the runner's sender, its effect orderCloseRowAt not 0 at
       the block the send is judged at, CLOSE_BILLS told at WARNING before it
       where 3,600 s or more of the order are left at the read's block; where
@@ -913,6 +949,7 @@ export class EthernityCloudSession {
   close(wait = true) {
     const sent = this._queued(async () => {
       if (this.summarized) return;
+      await this._approved();
       const state = await this._ready();
       const id = this.orderId;
       if (state.status === 2 || state.status === 3) {
