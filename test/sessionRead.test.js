@@ -12,7 +12,8 @@ import { specOrSkip } from './helpers/litvmSpec.js';
 import { NO_INPUT_ACK, sessionWorld } from './helpers/sessionWorld.js';
 import { hexToBytes, utf8Bytes } from '../suite2Crypto.js';
 import { PROGRAM_ENDED_TEXT, ROWS_USED, SessionError } from '../session.js';
-import { ECError } from '../enums.js';
+import { WAIT_ANSWERS } from '../runner.js';
+import { ECError, ECLog } from '../enums.js';
 
 // A started session of suite2Session's start, admitting `admitted` rows in
 // each direction.
@@ -232,5 +233,34 @@ test('the notice of a program that ended before its session opened is told by th
     const given = await other.session.pollOutputs();
     assert.deepEqual([given[position].position, given[position].name], [position, 'BASE_EXCEPTION'], String(position));
     assert.equal(await other.session.awaitOutput(other.handle(0), 30), null, String(position));
+  }
+});
+
+test('a handle\'s reads that fail for 70 s tell WAIT_FAILING once and WAIT_ANSWERS at the first read that answers; reads that fail for 55 s tell neither', async (t) => {
+  for (const seconds of [70, 55]) {
+    const w = await started(t);
+    if (!w) return;
+    const id = w.sr.orderId;
+    const sessionOf = w.pox.iface.getFunction('sessionOf').selector;
+    const from = w.clock.now();
+    const answer = w.chain.answer.bind(w.chain);
+    w.chain.answer = (method, params, index) => {
+      if (method === 'eth_call' && String(params[0].data).startsWith(sessionOf) && w.clock.now() < from + seconds) throw new Error('503 Service Unavailable');
+      return answer(method, params, index);
+    };
+    for (let reads = 0; reads < 20; reads += 1) {
+      await w.session.read();
+      await w.clock.sleep(5);
+    }
+    const lines = w.events.filter(([message]) => message.startsWith(`The reads of session ${id} `));
+    if (seconds === 70) {
+      assert.equal(lines.length, 2);
+      assert.match(lines[0][0], new RegExp(`^The reads of session ${id} have failed for 60 s with none answering \\(.+\\); they are made again\\.$`));
+      assert.equal(lines[0][1], ECLog.WARNING);
+      assert.deepEqual(lines[1], [WAIT_ANSWERS(`session ${id}`, 70), ECLog.WARNING]);
+    } else {
+      assert.deepEqual(lines, []);
+    }
+    assert.ok(w.session.state.block > 0);
   }
 });

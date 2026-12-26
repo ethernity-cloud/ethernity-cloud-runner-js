@@ -21,9 +21,10 @@ import { placeOrder, resultOrder, startOrder } from './helpers/poxModels.js';
 import { CAT } from './helpers/kubo.js';
 import { storedOf, taskKey } from './helpers/resultStandIn.js';
 import {
-  CANCEL_AFTER_SECONDS, EXPIRY_OFF, FILE_NOT_SERVED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE, NoNodeError, RequestError, TOO_NEAR_BOOKED,
-  TOO_NEAR_CANCELLED, VALIDATORS_JUDGE, VERDICT_HELD
+  CANCEL_AFTER_SECONDS, EXPIRY_OFF, FILE_NOT_SERVED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE, NoNodeError, ORDER_WAIT_TOLD_SECONDS, READS_FAILING_SECONDS,
+  RequestError, TOO_NEAR_BOOKED, TOO_NEAR_CANCELLED, VALIDATORS_JUDGE, VERDICT_HELD, WAIT_ANSWERS, WAIT_FAILING
 } from '../runner.js';
+import { ECLog, ECStatus } from '../enums.js';
 import { ReadReverted } from '../chainReads.js';
 import { MemoryResultKeyStore, configureResultKeyStore, openResultKeyStore } from '../resultKeyStore.js';
 import { plainEntry } from '../entrySeal.js';
@@ -301,6 +302,32 @@ test('settlement reads the reader\'s settlement and the PoX\'s verdict', async (
   });
 });
 
+test('settlement of an id the PoX does not hold ends with the PoX\'s reason, not with the reader\'s zeros', async (t) => {
+  const { w } = await endOf(t);
+  const error = await w.runner.settlement(77).catch((e) => e);
+  assert.ok(error instanceof ReadReverted);
+  assert.equal(error.reason, 'The order id does not exist');
+  assert.deepEqual(sent(w), []);
+});
+
+test('a wait whose reads fail for 70 s tells WAIT_FAILING once and WAIT_ANSWERS at the first read that answers; one that fails for 55 s tells neither', async (t) => {
+  for (const seconds of [70, 55]) {
+    const { w } = await endOf(t);
+    const until = w.clock.now() + seconds;
+    const answer = await w.runner.polled(async () => {
+      if (w.clock.now() < until) throw new Error('503 Service Unavailable');
+      return 'answered';
+    });
+    assert.equal(answer, 'answered');
+    const lines = w.events.filter(([message]) => message.startsWith('The reads of the wait '));
+    if (seconds === 70) assert.deepEqual(lines, [[WAIT_FAILING('the wait', 60, '503 Service Unavailable'), ECLog.WARNING], [WAIT_ANSWERS('the wait', 70), ECLog.WARNING]]);
+    else assert.deepEqual(lines, []);
+  }
+  assert.equal(WAIT_FAILING('the wait', 60, 'm'), 'The reads of the wait have failed for 60 s with none answering (m); they are made again.');
+  assert.equal(WAIT_ANSWERS('session 7', 70), 'The reads of session 7 answer again after 70 s of failed reads.');
+  assert.equal(READS_FAILING_SECONDS, ORDER_WAIT_TOLD_SECONDS);
+});
+
 test('the ledger balance is withdrawn in part or whole and never above it', async (t) => {
   const { w } = await endOf(t);
   w.pox.state.ledger[WALLET.toLowerCase()] = 100n;
@@ -414,6 +441,8 @@ test('attachTask with a file nobody serves approves nothing', async (t) => {
   assert.equal(error.message, FILE_NOT_SERVED(payloadCid, requestId));
   assert.deepEqual(sent(w), []);
   assert.equal(w.pox.state.orders[orderId].status, 0);
+  assert.equal(w.runner.getStatus(), ECStatus.ERROR);
+  assert.equal(w.events.filter(([message]) => message === error.message).length, 1);
 });
 
 test('attachTask of an order placed hours ago rejects it and cancels its request', async (t) => {

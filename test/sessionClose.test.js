@@ -218,6 +218,7 @@ test('a session of two exchanges and its close: the close row, the bill told bef
   assert.doesNotMatch(texts(w), /paid for its 2 hours/);
   assert.equal(summary.success, true);
   assert.equal(summary.result, JS_SUMMARY);
+  assert.equal(summary.sessionStarted, true);
   assert.deepEqual([summary.outputsCounted, summary.unanswered, summary.foldMatches], [2, [], true]);
   assert.deepEqual([summary.resultStates, summary.outputHead, summary.landedAt], [[], w.order().session.outputHead.slice(2), 0]);
   assert.deepEqual(JSON.parse(JSON.stringify(summary)), summary);
@@ -261,7 +262,7 @@ test('a session that uses its rows up is terminated by its close, and its result
   assert.ok(w.order().terminatedAt);
   assert.match(texts(w), /leave no place for the close row, and the order is terminated/);
   assert.ok(texts(w).includes(TERMINATED(w.sr.orderId)));
-  assert.deepEqual([summary.resultTaskCodeInt, summary.outputsCounted], [43, 1]);
+  assert.deepEqual([summary.resultTaskCodeInt, summary.outputsCounted, summary.sessionStarted], [43, 1, true]);
   assert.deepEqual(summary.unanswered, [{ orderId: w.sr.orderId, position: 1 }]);
   assert.ok(texts(w).includes(COUNTED(1)));
 });
@@ -722,4 +723,83 @@ test('a close() whose read of the result ends with an error throws it, and a sec
   const summary = await w.session.close();
   assert.equal(summary.success, true);
   assert.equal(w.inputRows().length, 1, 'the second close() sends no close row');
+});
+
+// ---- a session's ends that never started, and what terminate() tells ----
+
+// The world of a session whose order is PROCESSING and whose node never
+// starts it, its start time-out 60 s, and the handle made of it.
+const unstarted = async (t) => {
+  const sr = specOrSkip(t, 'session-rows.json');
+  if (!sr) return null;
+  const keyPem = specOrSkip(t, 'capability-record.json').trustedzoneKey.publicKeyPem;
+  const w = await sessionWorld(t, { sr, keyPem, create: false });
+  w.pox.state.orders[sr.orderId].startTimeout = 60;
+  w.mine();
+  w.sr = sr;
+  w.session = await EthernityCloudSession.create(w.runner, w.record);
+  return w;
+};
+
+test('terminate() of a session whose order never starts returns once the order has ended: sessionStarted false, unanswered [] and foldMatches null', async (t) => {
+  const w = await unstarted(t);
+  if (!w) return;
+  const summary = await w.session.terminate();
+  const o = w.pox.state.orders[w.sr.orderId];
+  assert.ok(o.terminatedAt);
+  assert.deepEqual([o.status, o.outcome, o.sessionStatus || 0], [3, 3, 0]);
+  assert.deepEqual([summary.sessionStarted, summary.unanswered, summary.foldMatches], [false, [], null]);
+  assert.deepEqual([summary.ended, summary.outcome], ['it expired', 3]);
+  assert.deepEqual(JSON.parse(JSON.stringify(summary)), summary);
+});
+
+test('the stand-in\'s session of an order terminated, expired or given a result before any start reads status 0', async (t) => {
+  for (const end of ['terminated', 'expired', 'result']) {
+    const w = await unstarted(t);
+    if (!w) return;
+    const id = w.sr.orderId;
+    if (end === 'terminated') w.terminate();
+    if (end === 'expired') {
+      w.mine(120);
+      w.chain.actions.push((ctx) => w.pox.sends.expire(w.pox.state, [BigInt(id)], {
+        from: WALLET.toLowerCase(), gasPrice: null, timestamp: ctx.timestamp, block: ctx.block, model: (address) => w.chain.model(address),
+        emit: (event, values) => ctx.emit(w.pox.address, event, values)
+      }));
+    }
+    if (end === 'result') w.result(new TextEncoder().encode('v3:the stored result'));
+    w.mine();
+    const reads = w.runner.chainReads();
+    const session = await reads.call(w.chain.head, w.record.poxContract.getContract(), 'sessionOf', id);
+    assert.equal(Number(session[3]), 0, end);
+    assert.ok(end !== 'expired' || w.pox.state.orders[id].outcome === 3, end);
+  }
+});
+
+test('terminate() of an order terminated already tells neither TERMINATE_PAYS nor ON_ITS_WAY; of an order that has ended it ends with terminateOrder\'s refusal and tells neither', async (t) => {
+  const w = await closing(t);
+  if (!w) return;
+  await w.session.sendInput('open');
+  w.terminate();
+  w.mine();
+  w.posts({ when: (o) => Boolean(o.terminatedAt), code: 43, text: '' });
+  const summary = await w.session.terminate();
+  assert.equal(summary.resultTaskCodeInt, 43);
+  assert.ok(!texts(w).includes(TERMINATE_PAYS));
+  assert.ok(!texts(w).includes('has been on its way'));
+  assert.ok(!w.chain.sentNames().includes('terminateOrder'), 'nothing more is sent for an order terminated');
+
+  const ended = await closing(t);
+  ended.result(await ended.stored({ text: JS_SUMMARY }));
+  ended.mine();
+  await assert.rejects(ended.session.terminate(), (e) => e instanceof RequestError && e.message === `Order ${ended.sr.orderId} is not running (status 2): nothing was sent.`);
+  assert.ok(!texts(ended).includes(TERMINATE_PAYS));
+  assert.ok(!texts(ended).includes('has been on its way'));
+});
+
+test('close() of a session with no start at its start deadline ends with the sentence ending "nothing was sent."', async (t) => {
+  const w = await unstarted(t);
+  if (!w) return;
+  const deadline = w.session.startDeadline;
+  await assert.rejects(w.session.close(), (e) => e instanceof SessionError && e.message === `Order ${w.sr.orderId} has no start at its start deadline ${deadline}: nothing was sent.`);
+  assert.deepEqual(w.chain.sentNames(), []);
 });

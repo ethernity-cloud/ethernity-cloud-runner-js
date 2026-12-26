@@ -78,6 +78,13 @@ const overdueOf = (s, id, ctx) => {
   return { o, due, late: judging !== 0 && ctx.timestamp >= due + judging };
 };
 
+// An end of order `o` closes its session as the PoX's _closeSession does: to
+// status 3 where it stands at 1 or 2; a session that never started stays at
+// 0.
+const closeSession = (o) => {
+  if (o.sessionStatus === 1 || o.sessionStatus === 2) o.sessionStatus = 3;
+};
+
 // The gas test of a send of order `o` (the PoX's _requireSendable): a gas
 // price above the order's gasPriceCapWei, a cap of 0 bounding nothing.
 const requireSendable = (s, o, ctx) => {
@@ -224,7 +231,7 @@ export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = 
       if (o.status !== 1) throw new Revert('order must be processing');
       if (o.terminatedAt) throw new Revert('already terminated');
       o.terminatedAt = ctx.timestamp;
-      o.sessionStatus = 3;
+      closeSession(o);
     },
     notice: (s, [id], ctx) => {
       const { o, late } = overdueOf(s, id, ctx);
@@ -242,7 +249,8 @@ export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = 
         if (!o.noticedAt || o.noticedAt < due || ctx.timestamp < o.noticedAt + s.endTerms[1]) throw new Revert('notice required');
       }
       const r = s.requests[o.request];
-      Object.assign(o, { status: 3, outcome: 3, sessionStatus: 3 });
+      Object.assign(o, { status: 3, outcome: 3 });
+      closeSession(o);
       const refund = r.escrow;
       s.ledger[low(o.owner)] = (s.ledger[low(o.owner)] || 0n) + refund;
       r.escrow = 0n;
@@ -355,11 +363,12 @@ export const startOrder = (pox, orderId, taskWallet, ctx) => {
 // A node's result `stored` (the bytes of a stored result) of order
 // `orderId` of `pox` in the block of `ctx`, as the PoX's
 // _addResultToOrderV2 leaves it: the order CLOSED, its result's time, block
-// and digest, its session closed, its OrderResult log.
+// and digest, its session closed where it started (closeSession), its
+// OrderResult log.
 export const resultOrder = (pox, orderId, stored, ctx) => {
-  Object.assign(pox.state.orders[Number(orderId)], {
-    status: 2, resultAt: ctx.timestamp, resultBlock: ctx.block, resultDigest: ethers.keccak256(stored), sessionStatus: 3
-  });
+  const o = pox.state.orders[Number(orderId)];
+  Object.assign(o, { status: 2, resultAt: ctx.timestamp, resultBlock: ctx.block, resultDigest: ethers.keccak256(stored) });
+  closeSession(o);
   ctx.emit(pox.address, 'OrderResult', [orderId, ethers.toUtf8String(stored)]);
 };
 

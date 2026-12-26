@@ -69,6 +69,44 @@ export const DEFAULT_ORDER_WAIT_SECONDS = 1800;
 export const CANCEL_AFTER_SECONDS = 60;
 // How often the wait for a node is told.
 export const ORDER_WAIT_TOLD_SECONDS = 60;
+// The runner's seconds from the first failed read of a wait with none
+// answering since, at or past which a failed read is told at WARNING
+// (WAIT_FAILING); and the first read that answers after that line
+// (WAIT_ANSWERS). `wait` names the wait: 'the wait' of one call of polled,
+// `session <order>` of a handle's reads.
+export const READS_FAILING_SECONDS = ORDER_WAIT_TOLD_SECONDS;
+export const WAIT_FAILING = (wait, seconds, message) => `The reads of ${wait} have failed for ${seconds} s with none answering (${message}); they are made again.`;
+export const WAIT_ANSWERS = (wait, seconds) => `The reads of ${wait} answer again after ${seconds} s of failed reads.`;
+
+// The failed reads of the wait `wait` of `runner`, on its clock: the first
+// failed read with none answering since starts the count, and the first
+// failed read READS_FAILING_SECONDS or more after it is told once at
+// WARNING (WAIT_FAILING, the whole seconds since that read and the failure's
+// message); a read that answers ends the count, and after that line is told
+// at WARNING (WAIT_ANSWERS).
+class FailedReads {
+  constructor(runner, wait) {
+    this.runner = runner;
+    this.wait = wait;
+    this.since = null;
+    this.told = false;
+  }
+
+  failed(error) {
+    const now = this.runner.clock.now();
+    if (this.since === null) this.since = now;
+    if (!this.told && now - this.since >= READS_FAILING_SECONDS) {
+      this.told = true;
+      this.runner.dispatchECEvent(WAIT_FAILING(this.wait, Math.floor(now - this.since), providerMessage(error)), ECLog.WARNING);
+    }
+  }
+
+  answered() {
+    if (this.told) this.runner.dispatchECEvent(WAIT_ANSWERS(this.wait, Math.floor(this.runner.clock.now() - this.since)), ECLog.WARNING);
+    this.since = null;
+    this.told = false;
+  }
+}
 // The AVAILABLE offers the wait for a node reads with the PoX's reader
 // (cheapestOffer), at one block: the newest OFFERS_READ DP requests at the
 // most, OFFER_WINDOW a call, when the wait begins and at every
@@ -1045,12 +1083,16 @@ class EthernityCloudRunner extends EventTarget {
   // block not below a head they read is the contract's answer and ends the
   // read with chainReads.ReadReverted. A node's error answer is told at INFO
   // with the read it met (chainReads.NodeError), every other failure at
-  // DEBUG.
+  // DEBUG; reads of the call that fail for READS_FAILING_SECONDS with none
+  // answering are told at WARNING (FailedReads, 'the wait').
   async polled(read, idReads = null) {
+    const failures = new FailedReads(this, 'the wait');
     for (;;) {
       if (this.closed) throw runEnded();
       try {
-        return await read();
+        const answer = await read();
+        failures.answered();
+        return answer;
       } catch (error) {
         if (error.code === ECError.CLOSED) throw error;
         const reverted = idReads === null ? null : idReads.reverted(error);
@@ -1060,9 +1102,15 @@ class EthernityCloudRunner extends EventTarget {
         } else {
           this.dispatchECEvent(`A read of the wait failed (${providerMessage(error)}); it is made again`, ECLog.DEBUG);
         }
+        failures.failed(error);
       }
       await this.clock.sleep(CHAIN_POLL_SECONDS);
     }
+  }
+
+  // The count of the failed reads of the wait `wait` (FailedReads).
+  failedReads(wait) {
+    return new FailedReads(this, wait);
   }
 
   // [the ledger balance, the token balance, the allowance] of the request's
@@ -1603,11 +1651,14 @@ class EthernityCloudRunner extends EventTarget {
   // answers its duration until its result lands and the hours to its result
   // from then on; an order that ended before its session's start answers 0,
   // and a terminated one the hours to its termination (IPoxReader
-  // settlementOf). The figures in wei are bigints.
+  // settlementOf). The figures in wei are bigints. The order is read first
+  // (_getOrder) at the same block: an id the PoX does not hold ends the call
+  // with chainReads.ReadReverted, the PoX's reason.
   async settlement(orderId) {
     const [pox, reads] = await this.poxReads();
     const head = await this.polled(() => reads.head());
     const [[hours, work, fees, chainPaid, refund, outcome], [word, judgedAt]] = await this.polled(async () => {
+      await reads.call(head.number, pox, '_getOrder', orderId);
       const reader = this.pox.at(await reads.call(head.number, pox, 'readerAddress'), READER_ABI);
       return [
         [...(await reads.call(head.number, reader, 'settlementOf', orderId))],
@@ -1735,10 +1786,13 @@ class EthernityCloudRunner extends EventTarget {
   // RequestError, TOO_NEAR_BOOKED, where a node's order booked the request
   // before the cancel; where the rejection does not stand, approveTask as
   // for any order); a PROCESSING or ended order's result is read
-  // (getResultFromOrder), and answered. The call is the runner's run in progress, as a run() is.
-  // TypeError for a target of another form; an Error for an order or a
-  // request of another wallet; RequestError for a request canceled already;
-  // chainReads.ReadReverted, the PoX's reason, for an id it does not hold.
+  // (getResultFromOrder), and answered. The call is the runner's run in
+  // progress, as a run() is. TypeError for a target of another form; an
+  // Error for an order or a request of another wallet; RequestError for a
+  // request canceled already; chainReads.ReadReverted, the PoX's reason, for
+  // an id it does not hold. An error once the run has begun leaves the
+  // runner's status ECStatus.ERROR and is dispatched once (handleError), and
+  // is thrown as it is.
   async attachTask(target) {
     const byRequest = target !== null && typeof target === 'object';
     const id = byRequest ? target.request : target;
@@ -1754,6 +1808,8 @@ class EthernityCloudRunner extends EventTarget {
     try {
       this.beginRun();
       return await this.attached(byRequest ? null : id, byRequest ? id : null);
+    } catch (error) {
+      return this.handleError(error);
     } finally {
       this._runInFlight = false;
       release();
@@ -2489,13 +2545,15 @@ class EthernityCloudRunner extends EventTarget {
 
   // The result of the order of `record` once the order has ended, read with
   // the keys of its request (keysOf: those the record holds, else those the
-  // key ring gives under its challenge's CID): { answer, view, fields }, null
-  // where no keys are held, read nothing then: a result whose signer is not
-  // checked is not taken. `answer` is getResultFromOrder's; `view` the typed
-  // view of its text (stateCache.parseResultEnvelope): an envelope bound to
-  // the order and the run's enclave challenge on a result whose every test
-  // stands and whose code is 0, else the text as it stands; `fields` the
-  // fields of the stored result's result string, none where it holds none.
+  // key ring gives under its challenge's CID): { answer, view, fields, head },
+  // null where no keys are held, read nothing then: a result whose signer is
+  // not checked is not taken. `answer` is getResultFromOrder's; `view` the
+  // typed view of its text (stateCache.parseResultEnvelope): an envelope
+  // bound to the order and the run's enclave challenge on a result whose
+  // every test stands and whose code is 0, else the text as it stands;
+  // `fields` the fields of the stored result's result string, none where it
+  // holds none; `head` the block at which the order's end was read
+  // (orderEnd).
   //
   // The order's end is waited for at one block (orderEnd). An order CANCELED
   // with no result answers the result's members with no code, `ended`, what
@@ -2552,7 +2610,7 @@ class EthernityCloudRunner extends EventTarget {
       const ended = ENDED_UNRESULTED[end.outcome] || `its settlement outcome is ${end.outcome}`;
       this.dispatchECEvent(`Order ${record.orderId} was canceled without a result: ${ended}.`, ECLog.WARNING);
       const endRow = end.outcome === 2 || end.outcome === 3 ? ROWS_BY_NAME.ended : null;
-      return { answer: { ...answer, ended, outcome: end.outcome, ...this.report(endRow, record.orderId, null) }, view: textResult(null), fields: [] };
+      return { answer: { ...answer, ended, outcome: end.outcome, ...this.report(endRow, record.orderId, null) }, view: textResult(null), fields: [], head: end.head };
     }
     const [stored] = await this.polled(() => this.storedOf(reads, record, end.resultBlock, end.head));
     const reading = await readResult(stored, record.orderId, record.chainId, record.pox, keys.clientChallenge);
@@ -2580,7 +2638,7 @@ class EthernityCloudRunner extends EventTarget {
     });
     const view = reading.why === null && code === 0 ? parseResultEnvelope(text, record.orderId, fields[3]) : textResult(text);
     Object.assign(answer, await this.resultSaves(record, reads, end, fields, reading.why === null, view));
-    return { answer, view, fields };
+    return { answer, view, fields, head: end.head };
   }
 
   // The four members a result gains of its saves, of the order of `record`

@@ -40,6 +40,10 @@ test('the start of suite2Session is verified and the rows of output-seal.json ar
     rows.map((r) => [r.position, r.ack === '18446744073709551615' ? -1 : Number(r.ack), r.ack, r.status, r.code, r.plaintext ?? null, r.storedObject ? r.pointer.cid : null, r.block])
   );
   assert.equal(got.find((m) => m.position === 4).name, 'handler-not-defined');
+  for (const m of got) {
+    assert.ok(Object.hasOwn(m, 'why') && m.why === null, `output ${m.position}`);
+    assert.equal(JSON.parse(JSON.stringify(m)).why, null, `output ${m.position}`);
+  }
   assert.deepEqual(await w.session.pollOutputs(), [], 'a row is delivered once');
 });
 
