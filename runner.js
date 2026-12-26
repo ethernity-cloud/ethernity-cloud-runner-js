@@ -1948,6 +1948,17 @@ class EthernityCloudRunner extends EventTarget {
     return (await this.keyRing()).export(challengeCid);
   }
 
+  // The result digest key of the request whose challenge CID is
+  // `challengeCid`, 64 lower-case hex digits, made from the client challenge
+  // the key ring finds (taskDigest.resultDigestKey), and nothing else of the
+  // entry: the key a party holds a result's text to field 2 with
+  // (taskDigest.textIsField2). ResultKeyStoreError, the store's sentence,
+  // where the store holds no keys of the request.
+  async exportResultDigestKey(challengeCid) {
+    const keys = await (await this.keyRing()).kept(challengeCid);
+    return bytesToHex(await resultDigestKey(keys.clientChallenge));
+  }
+
   // The image string of a suite-2 request, v3:<image>:<trustedzone>:<compose>:
   // <challenge CID>: with field 5 empty (challenge-blob.json). The challenge
   // is the blob of the record's client challenge and a new result key, sealed

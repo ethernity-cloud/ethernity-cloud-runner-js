@@ -44,3 +44,48 @@ export const resultDigest = (key, order, bytes) => hmac('SHA-256', key, concatBy
 // its 32 bytes in full; a field that is not 64 lower-case hex digits is no
 // digest and equals none.
 export const fieldIsDigest = (field, digest) => typeof field === 'string' && DIGEST_TEXT.test(field) && equalBytes(hexToBytes(field), digest);
+
+const KEY_TEXT = /^[0-9a-fA-F]{64}$/;
+const ADDRESS_TEXT = /^0x[0-9a-fA-F]{40}$/;
+
+// The whole number `value`, a safe integer or a bigint, of 0 to `max`, as a
+// bigint; null outside that form.
+const wholeOf = (value, max) => {
+  let n = null;
+  if (typeof value === 'bigint') n = value;
+  else if (Number.isSafeInteger(value)) n = BigInt(value);
+  return n !== null && n >= 0n && n <= max ? n : null;
+};
+
+// Whether `field2` is field 2 of the result string over `text`, the result's
+// digest of the text under the result digest key `resultDigestKey` with the
+// head of order `orderId` on chain `chainId` and the PoX `pox`, its task
+// wallet `taskWallet` (sessionOf(orderId)'s, the signer of the order's
+// stored transaction): how a party that holds the key holds a result's text
+// to field 2 (result-fields.json v6t.field2.readers), with no runner and no
+// key store. `text` is a string, taken as its UTF-8, or a Uint8Array, taken
+// as it stands; `resultDigestKey` 64 hex digits or 32 bytes; `pox` and
+// `taskWallet` 0x and 40 hex digits; `orderId` a whole number of 0 to
+// 2^64 - 1 and `chainId` one of 0 to 2^256 - 1, each a safe integer or a
+// bigint. It answers of the keyed form alone: a fixed text of
+// resultReport.FIXED_TEXTS under its code is told by its SHA-256 and needs
+// no key. TypeError for an argument outside its form, but for `field2`: a
+// field 2 that is not 64 lower-case hex digits answers false.
+export const textIsField2 = async ({ text, field2, resultDigestKey: key, chainId, pox, orderId, taskWallet }) => {
+  let bytes;
+  if (typeof text === 'string') bytes = utf8Bytes(text);
+  else if (text instanceof Uint8Array) bytes = text;
+  else throw new TypeError('textIsField2 takes text, a string or a Uint8Array');
+  let keyBytes;
+  if (key instanceof Uint8Array && key.length === KEY_BYTES) keyBytes = key;
+  else if (typeof key === 'string' && KEY_TEXT.test(key)) keyBytes = hexToBytes(key);
+  else throw new TypeError('textIsField2 takes resultDigestKey, 64 hex digits or 32 bytes');
+  for (const [name, address] of [['pox', pox], ['taskWallet', taskWallet]]) {
+    if (typeof address !== 'string' || !ADDRESS_TEXT.test(address)) throw new TypeError(`textIsField2 takes ${name}, 0x and 40 hex digits`);
+  }
+  const order = wholeOf(orderId, 2n ** 64n - 1n);
+  if (order === null) throw new TypeError('textIsField2 takes orderId, a whole number of 0 to 2^64 - 1');
+  const chain = wholeOf(chainId, 2n ** 256n - 1n);
+  if (chain === null) throw new TypeError('textIsField2 takes chainId, a whole number of 0 to 2^256 - 1');
+  return fieldIsDigest(field2, await resultDigest(keyBytes, { chainId: chain, pox, orderId: order, taskWallet }, bytes));
+};

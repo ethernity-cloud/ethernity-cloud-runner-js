@@ -382,12 +382,19 @@ export class KeyRing {
     }
   }
 
+  // The keys kept under `cid` (find); ResultKeyStoreError where none is
+  // kept.
+  async kept(cid) {
+    const keys = await this.find(cid);
+    if (!keys) throw new ResultKeyStoreError(`${this.store.location()} holds no keys of the request of ${cid}.`);
+    return keys;
+  }
+
   // The not-sealed text of the entry kept under `cid`, for a copy the
   // customer keeps where it chooses; any store of either runner reads it as
   // it reads an entry.
   async export(cid) {
-    const keys = await this.find(cid);
-    if (!keys) throw new ResultKeyStoreError(`${this.store.location()} holds no keys of the request of ${cid}.`);
+    const keys = await this.kept(cid);
     return plainEntry(this.account, keys.clientChallenge, keys.seed);
   }
 }
