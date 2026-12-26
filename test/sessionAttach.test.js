@@ -3,8 +3,9 @@
 // securelock named; its request read from its strings in their block, a
 // session's by getDORequestImages; the trustedzone build its start verifies
 // under, the newest first and then the name's list from its first; its
-// handles the order's input rows; an OPEN order approved; the sessions the
-// wallet's listed requests name. The chain is the stand-in
+// handles the order's input rows; an OPEN order approved; the bill told of
+// an order that is PROCESSING; the sessions the wallet's listed requests
+// name. The chain is the stand-in
 // (test/helpers/sessionWorld.js), its registry key-set.json's.
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -15,6 +16,8 @@ import { IMAGE_CID, KEY, TOKEN, TRUSTEDZONE, ZONE_CID } from './helpers/runnerWo
 import EthernityCloudRunner, { RequestError } from '../runner.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 import { hexToBytes } from '../suite2Crypto.js';
+import { CLOSE_BILLS } from '../session.js';
+import { ECLog } from '../enums.js';
 
 after(() => configureResultKeyStore());
 beforeEach(() => configureResultKeyStore({ store: new MemoryResultKeyStore(), seal: 'none' }));
@@ -41,7 +44,7 @@ const attaching = async (t, { status = 1, registry = null, keys = true } = {}) =
   const runner = new EthernityCloudRunner(TOKEN, { privateKey: KEY, provider: w.provider, contracts: { pox: ethers.getAddress(sr.pox), token: TOKEN } });
   runner.clock = w.clock;
   runner.events = [];
-  runner.dispatchECEvent = (message) => runner.events.push(message);
+  runner.dispatchECEvent = (message, level) => runner.events.push([message, level]);
   await runner.initializeStorage('http://kubo.invalid:5001');
   if (keys) await (await runner.keyRing()).keep(CHALLENGE_CID, { clientChallenge: sr.suite2Session.challenge, seed: new Uint8Array(32) });
   w.fresh = runner;
@@ -121,6 +124,27 @@ test('an order of another wallet, a request of no session and keys not held are 
   assert.equal(open.pox.state.orders[open.sr.orderId].status, 1);
   assert.ok(open.pox.state.orders[open.sr.orderId].approvedAt);
   assert.equal(session.orderId, open.sr.orderId);
+});
+
+test('attachSession tells CLOSE_BILLS at WARNING once of an order that is PROCESSING, once after the approval of an OPEN order it approves, and not of an order that has ended', async (t) => {
+  const w = await attaching(t);
+  if (!w) return;
+  const text = CLOSE_BILLS(w.sr.orderId, 1);
+  const bills = (runner) => runner.events.filter(([message]) => message === text);
+  await w.fresh.attachSession(w.sr.orderId);
+  assert.deepEqual(bills(w.fresh), [[text, ECLog.WARNING]]);
+
+  const open = await attaching(t, { status: 0 });
+  await open.fresh.attachSession(open.sr.orderId);
+  assert.deepEqual(bills(open.fresh), [[text, ECLog.WARNING]]);
+  const approved = open.fresh.events.findIndex(([message]) => message === `Order ${open.sr.orderId} is approved.`);
+  assert.ok(approved !== -1 && approved < open.fresh.events.findIndex(([message]) => message === text));
+
+  const ended = await attaching(t);
+  ended.result(new TextEncoder().encode('v3:the stored result'));
+  ended.mine();
+  await ended.fresh.attachSession(ended.sr.orderId);
+  assert.deepEqual(bills(ended.fresh), []);
 });
 
 test('listSessions names the wallet\'s session requests whose order is PROCESSING', async (t) => {

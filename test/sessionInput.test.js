@@ -6,9 +6,11 @@
 // seq, the pointer of its sealed object and the tag under the order's proof
 // key and the start's task wallet) sent through the runner's sender; the
 // handle the order and the row's position; what refuses an input before
-// anything is sent. The
-// chain is the stand-in (test/helpers/sessionWorld.js), its PoX's addInput
-// the contract's; the API is the Kubo stand-in (kubo.js).
+// anything is sent; the stand-in's refusals of a row whose first byte is
+// 0x02 and that is not the order's close row. The chain is the stand-in
+// (test/helpers/sessionWorld.js), its PoX's addInput the contract's, which
+// refuses such a row "close row invalid" and records the close row's block
+// time; the API is the Kubo stand-in (kubo.js).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
@@ -23,6 +25,7 @@ import {
   DEFAULT_MESSAGE_MAX_BYTES, EthernityCloudSession, MAX_SESSION_MESSAGES, NO_INPUT_STORAGE, SEND_CUTOFF_SECONDS, SESSION_BYTES, SessionError, sizeText
 } from '../session.js';
 import { inputRow } from '../sessionRows.js';
+import { SendRefused } from '../sends.js';
 import { inputRowDigest, inputTagMessage, proofKey, tagVerifies } from '../proofTags.js';
 
 // A started session of suite2Session's start, its trustedzone's key set
@@ -208,4 +211,39 @@ test('a session whose request buys fewer than two rows in each direction is refu
     runner.runSession({ execution: { durationHours: 1 } }, 'demo', 'code', '', null, { v2: { relaysPerHour: 1 } }),
     (e) => e instanceof TermsRefused && /1 x 1 = 1 here, and a session takes 2 at least/.test(e.message)
   );
+});
+
+test('the stand-in refuses each row of reading.refused whose first byte is 0x02 "close row invalid" and a close row of 513 bytes "row invalid", through the runner\'s sender; close-with-depth lands and records its block\'s time', async (t) => {
+  const w = await inputSession(t);
+  if (!w) return;
+  const pox = w.record.poxContract.getContract();
+  const reads = w.runner.chainReads();
+  const closeRowAt = async (block) => Number(await reads.call(block, pox, 'orderCloseRowAt', w.sr.orderId));
+  const send = (row) => w.runner.sender().send({
+    what: 'The input row',
+    build: async () => ({ to: await pox.getAddress(), data: pox.interface.encodeFunctionData('addInput', [w.sr.orderId, row]) }),
+    effect: async (block) => (await closeRowAt(block)) !== 0
+  });
+  const session = () => {
+    const o = w.pox.state.orders[w.sr.orderId];
+    return [o.sessionStatus, o.session.inputs, o.session.inputHead];
+  };
+  const before = session();
+  for (const name of ['close-short', 'close-ten-bytes', 'close-other-order']) {
+    const c = w.sr.reading.refused.find((r) => r.name === name);
+    await assert.rejects(send(hexToBytes(c.row)), (e) => e instanceof SendRefused && e.reason.includes('close row invalid'), name);
+  }
+  const long = new Uint8Array(513);
+  long.set(hexToBytes(w.sr.suite2Inputs.accepted.find((c) => c.name === 'close').row));
+  await assert.rejects(send(long), (e) => e instanceof SendRefused && e.reason.includes('row invalid') && !e.reason.includes('close row invalid'));
+  w.mine();
+  assert.deepEqual(session(), before);
+  assert.equal(before[0], 1);
+  assert.equal(await closeRowAt(w.chain.head), 0);
+  assert.equal(w.rows().length, 0);
+  await send(hexToBytes(w.sr.suite2Inputs.accepted.find((c) => c.name === 'close-with-depth').row));
+  const [row] = w.chain.blocks.filter((b) => b.logs.some((log) => { try { return w.pox.iface.parseLog(log).name === 'InputRow'; } catch (e) { return false; } }));
+  assert.equal(session()[0], 2);
+  assert.equal(await closeRowAt(w.chain.head), row.timestamp);
+  assert.equal(w.rows().length, 1);
 });

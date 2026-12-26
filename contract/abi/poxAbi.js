@@ -42,6 +42,7 @@ export const POX_ABI = [
   'function orderResultAt(uint256 orderId) view returns (uint64 at, uint64 blockNumber)',
   'function orderResultDigest(uint256 orderId) view returns (bytes32)',
   'function orderTerminatedAt(uint256 orderId) view returns (uint64)',
+  'function orderCloseRowAt(uint256 orderId) view returns (uint64)',
   'function orderTerms(uint256 orderId) view returns (uint256 pricePerCuHourWei, uint32 gflops, uint256 chainFeeWei, uint256 gasPriceCapWei, uint256 gasAllocated, uint256 tokenPerPol)',
   'function settlementOutcome(uint256 orderId) view returns (uint8)',
   'function verdictOf(uint256 orderId) view returns (uint24 word, uint40 judgedAt)',
@@ -99,6 +100,7 @@ export const READER_ABI = [
 export const SET_EFFECT_AT = 0;
 export const SET_MESSAGE_MAX_BYTES = 30;
 export const SET_FILE_MAX_BYTES = 31;
+export const SET_LIMIT_SECONDS = 32;
 export const SET_INPUT_SECONDS = 34;
 export const SET_INPUT_BLOCKS = 35;
 export const SET_ALLOWANCE_SECONDS = 36;

@@ -1,25 +1,34 @@
 // A session's ends on EthernityCloudSession: close() writes the close row
-// through the runner's sender, or terminates the order where no place is
-// left for it, and says what the order is paid for; terminate() says what a
-// termination pays and terminates the order; a program that ended before
-// its session opened ends awaitOutput and terminates the order; the result
-// is read with the keys of the session's request, and its summary holds the
-// output rows the result counts, the inputs no output answers and whether
-// field 9 is the fold of the session's rows. The chain is the stand-in
-// (test/helpers/sessionWorld.js); the node's result is the trustedzone's
-// stand-in (resultStandIn.js).
+// through the runner's sender, its effect the close row's time the PoX
+// records, or terminates the order where no place is left for it, and tells
+// what the order is billed (CLOSE_BILLS) and, while it waits, that it holds
+// no result past the limit of a final result (CLOSE_AWAITS); terminate()
+// says what a termination pays and terminates the order; a handle answers
+// one summary, and its terminate() is not held behind a close() that waits;
+// a program that ended before its session opened ends awaitOutput and
+// terminates the order; the result is read with the keys of the session's
+// request, and its summary holds the output rows the result counts, the
+// inputs no output answers and whether field 9 is the fold of the session's
+// rows. The chain is the stand-in (test/helpers/sessionWorld.js); the node's
+// result is the trustedzone's stand-in (resultStandIn.js).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
-import { NO_INPUT_ACK, sessionWorld, texts } from './helpers/sessionWorld.js';
+import { NODE, NO_INPUT_ACK, sessionWorld, texts } from './helpers/sessionWorld.js';
 import { storedOf } from './helpers/resultStandIn.js';
 import { OPTIONS, RESOURCES, CODE, worldOrSkip } from './helpers/flowWorld.js';
-import { SECURELOCK, parameterSet } from './helpers/runnerWorld.js';
+import { KEY, SECURELOCK, TOKEN, WALLET, parameterSet } from './helpers/runnerWorld.js';
 import { hexToBytes } from '../suite2Crypto.js';
 import { closeRow } from '../sessionRows.js';
-import { CLOSED_PAID, COUNTED, ON_ITS_WAY, PROGRAM_ENDED_TEXT, SessionError, TERMINATE_PAYS } from '../session.js';
-import { TERMINATED } from '../runner.js';
+import {
+  CLOSE_AWAITS, CLOSE_BILLS, CLOSE_SO_FAR, COUNTED, EthernityCloudSession, ON_ITS_WAY, PROGRAM_ENDED_TEXT, SessionError, TERMINATE_PAYS
+} from '../session.js';
+import { RequestError, TERMINATED } from '../runner.js';
+import { SendRefused, SendReverted, Sender } from '../sends.js';
+import { POX_ABI, READER_ABI } from '../contract/abi/poxAbi.js';
+import { TOKEN_ABI } from '../contract/abi/tokenAbi.js';
+import { ECLog } from '../enums.js';
 
 // The session summaries of the two securelocks: the JavaScript one's
 // compact, the Python one's with json's default spacing.
@@ -63,33 +72,137 @@ const closing = async (t, settings = {}) => {
     .map((log) => { try { return w.pox.iface.parseLog(log); } catch (e) { return null; } })
     .filter((parsed) => parsed && parsed.name === 'InputRow').map((parsed) => ethers.hexlify(parsed.args.row));
   w.order = () => w.pox.state.orders[sr.orderId];
+  // The node's stored result of the order as the session stands, its object
+  // served by the caller's API.
+  w.stored = async (result = {}) => {
+    const rows = w.order().session;
+    const outputRows = w.chain.blocks.flatMap((b) => b.logs)
+      .map((log) => { try { return w.pox.iface.parseLog(log); } catch (e) { return null; } })
+      .filter((parsed) => parsed && parsed.name === 'OutputRow').map((parsed) => parsed.args.row);
+    const head = outputRows.reduce(fold, sr.suite2Session.start.startHead).slice(2);
+    const { stored, resultTxt, cid } = await storedOf({ clientChallenge: sr.suite2Session.challenge, seed: new Uint8Array(32) }, sr.orderId, sr.chainId, sr.pox, {
+      head, outputs: String(rows.outputs), status: '00', ...result
+    });
+    if (cid !== null) w.serve(cid, resultTxt);
+    return stored;
+  };
   w.posts = ({ when = (o) => o.sessionStatus === 2, ...result } = {}) => {
     let posted = false;
     w.clock.waits.push(() => {
       if (posted || !when(w.order())) return;
       posted = true;
-      const rows = w.order().session;
-      const outputRows = w.chain.blocks.flatMap((b) => b.logs)
-        .map((log) => { try { return w.pox.iface.parseLog(log); } catch (e) { return null; } })
-        .filter((parsed) => parsed && parsed.name === 'OutputRow').map((parsed) => parsed.args.row);
-      const head = outputRows.reduce(fold, sr.suite2Session.start.startHead).slice(2);
-      storedOf({ clientChallenge: sr.suite2Session.challenge, seed: new Uint8Array(32) }, sr.orderId, sr.chainId, sr.pox, {
-        head, outputs: String(rows.outputs), status: '00', ...result
-      }).then(({ stored, resultTxt, cid }) => {
-        if (cid !== null) w.serve(cid, resultTxt);
-        w.result(stored);
-      });
+      w.stored(result).then((stored) => w.result(stored));
+    });
+  };
+  // Once `when(order)` holds at a step of the test's clock, the clock and the
+  // chain move on to `to()` in one block.
+  w.jumps = (when, to) => {
+    let jumped = false;
+    w.clock.waits.push(() => {
+      if (jumped || !when(w.order())) return;
+      jumped = true;
+      w.clock.at = to();
+      w.chain.lastAuto = w.clock.at;
+      w.chain.mine();
     });
   };
   return w;
 };
 
-test('a session of two exchanges and its close: the close row, the hours it is paid for, and the summary of its result', async (t) => {
+const POX = new ethers.Interface(POX_ABI);
+const GET_ORDER_STATUS = POX.getFunction('getOrderStatus').selector;
+const ORDER_CLOSE_ROW_AT = POX.getFunction('orderCloseRowAt').selector;
+const SETTLEMENT_OF = new ethers.Interface(READER_ABI).getFunction('settlementOf').selector;
+const ZERO_TIME = ethers.AbiCoder.defaultAbiCoder().encode(['uint64'], [0]);
+
+// Records in `w.ends` the blocks of the reads of the wait for the order's
+// end (the PoX's getOrderStatus, which the wait reads at one block with the
+// rest of its read); a call of orderCloseRowAt is answered by
+// `closeRowAt(number, real)` and one of the reader's settlementOf by
+// `settlement(number, real)` where given, `number` its block and `real()`
+// the stand-in's answer.
+const watch = (w, { closeRowAt = null, settlement = null } = {}) => {
+  w.ends = [];
+  const answer = w.chain.answer.bind(w.chain);
+  w.chain.answer = (method, params, index) => {
+    const real = () => answer(method, params, index);
+    if (method !== 'eth_call' || !String(params[1]).startsWith('0x')) return real();
+    const data = String(params[0].data);
+    const number = Number(BigInt(params[1]));
+    if (data.startsWith(GET_ORDER_STATUS)) w.ends.push(number);
+    if (closeRowAt && data.startsWith(ORDER_CLOSE_ROW_AT)) return closeRowAt(number, real);
+    if (settlement && data.startsWith(SETTLEMENT_OF)) return settlement(number, real);
+    return real();
+  };
+};
+
+// Fills the stand-in reader's settlementOf of `w`'s order, from its close
+// row's landing to its result, with what the PoX's reader answers of it then:
+// the hours from its placement to the later of the close row's time and the
+// last output row's, rounded up, one at least and the booked `hours` at most
+// (PoxReader.sol _billedHours, _hoursUp), outcome 0: now, and at each step
+// of the test's clock.
+const fillsReader = (w, hours) => {
+  const fill = () => {
+    const o = w.order();
+    if (!o.closeRowAt || o.resultAt) return;
+    const to = Math.max(o.closeRowAt, o.lastOutputAt || 0);
+    w.reader.state.settlements[w.sr.orderId] = [Math.min(hours, Math.max(1, Math.ceil((to - o.placedAt) / 3600))), 0n, 0n, 0n, 0n, 0];
+  };
+  fill();
+  w.clock.waits.push(fill);
+};
+
+// The hours the stand-in reader answers of `w`'s order.
+const billed = (w) => w.reader.state.settlements[w.sr.orderId][0];
+
+// The CLOSE_AWAITS lines of `w`'s order, [message, level] each.
+const awaitsLines = (w) => w.events.filter(([message]) => message.startsWith(`Order ${w.sr.orderId} holds no result `));
+
+// The first read of the wait (w.ends) whose block's time is at or past the
+// close row's time plus `limit`: { block, seconds }, seconds that time less
+// the close row's.
+const firstPast = (w, limit) => {
+  const at = w.order().closeRowAt;
+  const block = w.ends.find((n) => w.chain.blocks[n].timestamp >= at + limit);
+  return { block, seconds: w.chain.blocks[block].timestamp - at };
+};
+
+// The lines `w`'s runner told at WARNING after the line that the close row
+// is on the chain and before what it tells of the order's result.
+const warningsAfterClose = (w) => {
+  const landed = w.events.findIndex(([message]) => message === `The close row of session ${w.sr.orderId} is on the chain.`);
+  const result = w.events.findIndex(([message]) => message.startsWith(`Order ${w.sr.orderId}, task code `));
+  return w.events.slice(landed + 1, result).filter(([, level]) => level === ECLog.WARNING);
+};
+
+// The sender of `w`'s runner through a wallet that signs and hands over
+// itself (no key the program holds): 'refuse' refuses each send
+// (ACTION_REJECTED); 'nothing' hands the bytes over after `before()` and
+// answers neither a hash nor a refusal.
+const walletOf = (w, behaviour, before = () => {}) => {
+  const wallet = {
+    async getAddress() { return WALLET; },
+    async sendUncheckedTransaction(tx) {
+      if (behaviour === 'refuse') throw Object.assign(new Error('user rejected action'), { code: 'ACTION_REJECTED' });
+      const nonce = Number(BigInt(await w.provider.send('eth_getTransactionCount', [WALLET, 'pending'])));
+      const raw = await new ethers.Wallet(KEY).signTransaction({ to: tx.to, data: tx.data, nonce, gasLimit: tx.gasLimit, gasPrice: 2000000, chainId: w.chain.chainId });
+      before();
+      await w.provider.send('eth_sendRawTransaction', [raw]);
+      throw new Error('the wallet closed its window');
+    }
+  };
+  w.runner.sender = () => new Sender({
+    provider: w.provider, signer: wallet, entry: w.runner.entry, told: (text) => w.runner.dispatchECEvent(text, ECLog.WARNING), ended: () => w.runner.closed, clock: w.clock
+  });
+};
+
+test('a session of two exchanges and its close: the close row, the bill told before it, and the summary of its result', async (t) => {
   const w = await closing(t, { hours: 2 });
   if (!w) return;
   const read = [];
   const orderResult = w.runner.orderResult.bind(w.runner);
-  w.runner.orderResult = (record) => { read.push(record); return orderResult(record); };
+  w.runner.orderResult = (record, watch) => { read.push(record); return orderResult(record, watch); };
   const first = await w.session.sendInput('one');
   w.output(await w.row(0, { ack: 0n }));
   const second = await w.session.sendInput('two');
@@ -99,7 +212,10 @@ test('a session of two exchanges and its close: the close row, the hours it is p
   w.posts({ text: JS_SUMMARY });
   const summary = await w.session.close();
   assert.equal(w.inputRows()[2], ethers.hexlify(closeRow(w.sr.orderId)));
-  assert.match(texts(w), new RegExp(CLOSED_PAID(w.sr.orderId, 2).replace(/[()]/g, '\\$&')));
+  const bills = w.events.findIndex(([message, level]) => message === CLOSE_BILLS(w.sr.orderId, 2) && level === ECLog.WARNING);
+  const landed = w.events.findIndex(([message]) => message === `The close row of session ${w.sr.orderId} is on the chain.`);
+  assert.ok(bills !== -1 && bills < landed, 'CLOSE_BILLS is told before the close row');
+  assert.doesNotMatch(texts(w), /paid for its 2 hours/);
   assert.equal(summary.success, true);
   assert.equal(summary.result, JS_SUMMARY);
   assert.deepEqual([summary.outputsCounted, summary.unanswered, summary.foldMatches], [2, [], true]);
@@ -119,12 +235,12 @@ test('the summary of either securelock is the result\'s text as it stands', asyn
   assert.deepEqual(JSON.parse(summary.result), JSON.parse(JS_SUMMARY));
 });
 
-test('with less than an hour of the order left the close says nothing of its hours, and nothing is sent to a session closed', async (t) => {
+test('with less than an hour of the order left the close tells no bill, and nothing is sent to a session closed', async (t) => {
   const w = await closing(t);
   if (!w) return;
   w.mine(w.session.end - 3000 - w.clock.now());
   assert.equal(await w.session.close(false), null);
-  assert.doesNotMatch(texts(w), /Closed by its close row/);
+  assert.ok(!texts(w).includes(CLOSE_BILLS(w.sr.orderId, 1)));
   assert.equal(w.inputRows().length, 1);
   assert.equal(await w.session.close(false), null);
   assert.equal(w.inputRows().length, 1, 'no second close row');
@@ -282,9 +398,328 @@ test('a result whose field 9 is not the fold of its rows is told, and nothing el
   assert.match(texts(w), new RegExp(`names the output head ${'ab'.repeat(32)} over 1 rows`));
 });
 
-test('runSession says what the session\'s order is paid for', async (t) => {
+test('runSession tells the bill of the session\'s order at WARNING once its handle is made, after the line that the order is processing', async (t) => {
   const w = await worldOrSkip(t, { post: false });
   if (!w) return;
   const session = await w.runner.runSession(RESOURCES, SECURELOCK, CODE, '', null, { v2: { ...OPTIONS.v2, relaysPerHour: 4 } });
-  assert.ok(w.events.some(([message]) => message === CLOSED_PAID(session.orderId, 1)));
+  const processing = w.events.findIndex(([message]) => message === `Session order ${session.orderId} is processing`);
+  const bills = w.events.filter(([message]) => message === CLOSE_BILLS(session.orderId, 1));
+  assert.deepEqual(bills, [[CLOSE_BILLS(session.orderId, 1), ECLog.WARNING]]);
+  assert.ok(processing !== -1 && processing < w.events.findIndex(([message]) => message === CLOSE_BILLS(session.orderId, 1)));
+});
+
+test('CLOSE_BILLS, CLOSE_AWAITS and CLOSE_SO_FAR are the texts of a session\'s bill', () => {
+  assert.equal(CLOSE_BILLS(7, 2), 'A paying verdict without a bound bills order 7: closed by its close row and not terminated, from its placement to the latest of that row, its session\'s last output row and its result, in whole hours rounded up, one at least and its 2 booked hours at most; with a result, no close row and no termination, the same to the time of its result, and no hours where its session never started; with no result, no close row and no termination, its 2 booked hours; terminated, to its termination, whatever close row it holds; and it refunds the rest of the escrow. terminate() ends the bill at the termination, and so does terminateOrder(7).');
+  assert.equal(CLOSE_AWAITS(7, 700, 2, ''), 'Order 7 holds no result 700 s after its close row. A paying verdict without a bound bills it to the latest of that row, its session\'s last output row and its result, its 2 booked hours at most. terminate() ends the bill at the termination, and so does terminateOrder(7).');
+  assert.equal(CLOSE_AWAITS(7, 700, 2, CLOSE_SO_FAR(12, 1)), 'Order 7 holds no result 700 s after its close row. A paying verdict without a bound bills it to the latest of that row, its session\'s last output row and its result, its 2 booked hours at most; at block 12 the reader\'s settlementOf answers hoursBilled 1, the hours to the later of the two rows, which each output row that lands and then the result move. terminate() ends the bill at the termination, and so does terminateOrder(7).');
+});
+
+test('close() of a session whose inputs a close row closed tells no bill and sends nothing', async (t) => {
+  const w = await closing(t, { hours: 2 });
+  if (!w) return;
+  w.input(closeRow(w.sr.orderId));
+  w.mine();
+  assert.equal(await w.session.close(false), null);
+  assert.equal(w.inputRows().length, 1);
+  assert.ok(!texts(w).includes(CLOSE_BILLS(w.sr.orderId, 2)));
+  assert.match(texts(w), /takes no close row \(its status is 2\): nothing was sent/);
+});
+
+test('a close whose node posts its result 100 s after the close row tells no CLOSE_AWAITS', async (t) => {
+  const w = await closing(t, { hours: 2 });
+  if (!w) return;
+  fillsReader(w, 2);
+  w.posts({ text: JS_SUMMARY, when: (o) => o.closeRowAt && w.clock.now() >= o.closeRowAt + 100 });
+  const summary = await w.session.close();
+  assert.equal(summary.success, true);
+  assert.deepEqual(awaitsLines(w), []);
+});
+
+test('a close whose node posts no result tells CLOSE_AWAITS once, at the first read at or past the limit, with its seconds and the hours the reader answers; none at a second close(); the summary once the result lands', async (t) => {
+  const w = await closing(t, { hours: 2 });
+  if (!w) return;
+  watch(w);
+  fillsReader(w, 2);
+  let second = null;
+  w.clock.waits.push(() => {
+    if (second === null && awaitsLines(w).length === 1) second = w.session.close();
+  });
+  w.jumps((o) => o.closeRowAt && w.clock.now() >= o.closeRowAt + 30, () => w.order().closeRowAt + 540);
+  w.posts({ text: JS_SUMMARY, when: (o) => o.closeRowAt && w.clock.now() >= o.closeRowAt + 900 });
+  const summary = await w.session.close();
+  assert.ok(second !== null, 'a second close() waits');
+  assert.equal(await second, summary);
+  const { block, seconds } = firstPast(w, 600);
+  assert.equal(billed(w), 1);
+  assert.deepEqual(awaitsLines(w), [[CLOSE_AWAITS(w.sr.orderId, seconds, 2, CLOSE_SO_FAR(block, 1)), ECLog.WARNING]]);
+  assert.ok(seconds >= 600 && seconds < 610);
+  assert.equal(summary.success, true);
+  assert.equal(w.inputRows().length, 1, 'the second close() sends no close row');
+});
+
+test('the limit of CLOSE_AWAITS is limitSeconds of the parameter set in force at the approval, and the seconds of the entry\'s run allowance where none is', async (t) => {
+  for (const inForce of [true, false]) {
+    const w = await closing(t, { hours: 2 });
+    if (!w) return;
+    w.chain.model(w.record.contracts.matching).state.sets = [parameterSet({ effectAt: inForce ? 0 : w.order().approvedAt + 1, limit: 200 })];
+    w.runner.entry = { ...w.runner.entry, runAllowance: { seconds: 300, blocks: 0 } };
+    w.mine();
+    watch(w);
+    fillsReader(w, 2);
+    const limit = inForce ? 200 : 300;
+    w.jumps((o) => o.closeRowAt && w.clock.now() >= o.closeRowAt + 30, () => w.order().closeRowAt + limit - 60);
+    w.posts({ text: JS_SUMMARY, when: (o) => o.closeRowAt && w.clock.now() >= o.closeRowAt + 500 });
+    await w.session.close();
+    const { block, seconds } = firstPast(w, limit);
+    assert.deepEqual(awaitsLines(w), [[CLOSE_AWAITS(w.sr.orderId, seconds, 2, CLOSE_SO_FAR(block, billed(w))), ECLog.WARNING]], String(inForce));
+    assert.ok(seconds >= limit && seconds < limit + 10, String(inForce));
+  }
+});
+
+test('a reader whose settlementOf fails, or answers hoursBilled 0, gives CLOSE_AWAITS without the hours, the read told at DEBUG', async (t) => {
+  for (const fails of [true, false]) {
+    const w = await closing(t, { hours: 2 });
+    if (!w) return;
+    watch(w, { settlement: fails ? () => { throw new Error('503 Service Unavailable'); } : null });
+    w.jumps((o) => o.closeRowAt && w.clock.now() >= o.closeRowAt + 30, () => w.order().closeRowAt + 540);
+    w.posts({ text: JS_SUMMARY, when: (o) => o.closeRowAt && w.clock.now() >= o.closeRowAt + 700 });
+    await w.session.close();
+    const { block, seconds } = firstPast(w, 600);
+    assert.deepEqual(awaitsLines(w), [[CLOSE_AWAITS(w.sr.orderId, seconds, 2, ''), ECLog.WARNING]], String(fails));
+    const debug = w.events.filter(([message, level]) => level === ECLog.DEBUG && message.startsWith(`The settlement of order ${w.sr.orderId} was not read (`));
+    assert.equal(debug.length, 1, String(fails));
+    if (!fails) assert.equal(debug[0][0], `The settlement of order ${w.sr.orderId} was not read (the reader answers hoursBilled 0 and outcome 0 at block ${block})`);
+  }
+});
+
+test('a close row whose limit passes with less than 3,600 s of the order left tells no CLOSE_AWAITS, in the order\'s last hour or after its end', async (t) => {
+  const w = await closing(t, { hours: 2 });
+  if (!w) return;
+  w.mine(w.session.end - 3900 - w.clock.now());
+  fillsReader(w, 2);
+  watch(w);
+  w.jumps((o) => o.closeRowAt && w.clock.now() >= o.closeRowAt + 900, () => w.session.end + 20);
+  w.posts({ text: JS_SUMMARY, when: () => w.clock.now() >= w.session.end + 100 });
+  const summary = await w.session.close();
+  assert.ok(texts(w).includes(CLOSE_BILLS(w.sr.orderId, 2)));
+  assert.ok(w.order().resultAt > w.session.end);
+  const times = w.ends.map((n) => w.chain.blocks[n].timestamp);
+  assert.ok(times.some((at) => at >= w.order().closeRowAt + 600 && at < w.session.end), 'reads past the limit in the order\'s last hour');
+  assert.ok(times.some((at) => at >= w.session.end), 'reads after the order\'s end');
+  assert.deepEqual(awaitsLines(w), []);
+  assert.equal(summary.success, true);
+});
+
+test('a handle made of a session whose close row landed more than the limit before tells CLOSE_AWAITS at the first read of its close()\'s wait, and sends nothing', async (t) => {
+  const w = await closing(t, { hours: 2, create: false });
+  if (!w) return;
+  w.input(closeRow(w.sr.orderId));
+  w.mine();
+  fillsReader(w, 2);
+  w.mine(700);
+  const session = await EthernityCloudSession.create(w.runner, w.record);
+  watch(w);
+  w.posts({ text: JS_SUMMARY, when: (o) => w.clock.now() >= o.closeRowAt + 800 });
+  await session.close();
+  const [first] = w.ends;
+  assert.deepEqual(awaitsLines(w), [[CLOSE_AWAITS(w.sr.orderId, w.chain.blocks[first].timestamp - w.order().closeRowAt, 2, CLOSE_SO_FAR(first, billed(w))), ECLog.WARNING]]);
+  assert.equal(w.inputRows().length, 1);
+  assert.match(texts(w), /takes no close row \(its status is 2\): nothing was sent/);
+});
+
+test('a termination while close() waits past the limit lands, both calls answer the one summary of task code 43, no CLOSE_AWAITS follows, and a close() after it sends nothing', async (t) => {
+  const w = await closing(t, { hours: 2 });
+  if (!w) return;
+  fillsReader(w, 2);
+  let terminating = null;
+  w.clock.waits.push(() => {
+    if (terminating === null && awaitsLines(w).length === 1) terminating = w.session.terminate();
+  });
+  w.posts({ when: (o) => Boolean(o.terminatedAt), code: 43, text: '' });
+  const summary = await w.session.close();
+  assert.ok(terminating !== null, 'terminate() was called while close() waited');
+  assert.equal(await terminating, summary);
+  assert.equal(summary.resultTaskCodeInt, 43);
+  assert.ok(w.order().terminatedAt);
+  const told = w.events.findIndex(([message]) => message.startsWith(`Order ${w.sr.orderId} holds no result `));
+  assert.ok(told !== -1 && told < w.events.findIndex(([message]) => message === TERMINATED(w.sr.orderId)));
+  assert.equal(awaitsLines(w).length, 1);
+  const sent = w.chain.sentNames();
+  assert.equal(await w.session.close(), summary);
+  assert.equal(await w.session.close(false), null);
+  assert.equal(await w.session.terminate(), summary);
+  assert.deepEqual(w.chain.sentNames(), sent, 'nothing is sent once the summary is answered');
+});
+
+test('a close() that terminates the order for want of a row tells no CLOSE_AWAITS', async (t) => {
+  const w = await closing(t, { hours: 2, admitted: 2 });
+  if (!w) return;
+  const v = w.sr.suite2Outputs.answers.vectors;
+  w.input(hexToBytes(v.rows[0].row));
+  w.input(hexToBytes(v.rows[1].row));
+  w.mine();
+  w.posts({ when: (o) => o.terminatedAt && w.clock.now() >= o.terminatedAt + 700, code: 43, text: '' });
+  const summary = await w.session.close();
+  assert.equal(summary.resultTaskCodeInt, 43);
+  assert.match(texts(w), /leave no place for the close row, and the order is terminated/);
+  assert.deepEqual(awaitsLines(w), []);
+});
+
+test('orderCloseRowAt that answers 0 at a block of status 2, or fails, decides nothing: each read told at DEBUG, nothing at WARNING, CLOSE_AWAITS at the first read at which it answers', async (t) => {
+  for (const fault of ['zero', 'fail']) {
+    const w = await closing(t, { hours: 2 });
+    if (!w) return;
+    fillsReader(w, 2);
+    const at = () => w.order().closeRowAt;
+    let past = false;
+    let answered = null;
+    watch(w, {
+      closeRowAt: (number, real) => {
+        const due = Boolean(at()) && w.chain.blocks[number].timestamp >= at() + 600;
+        if (due && past) {
+          if (answered === null) answered = number;
+          return real();
+        }
+        if (due) past = true;
+        if (fault === 'fail') throw new Error('503 Service Unavailable');
+        return ZERO_TIME;
+      }
+    });
+    w.jumps((o) => o.closeRowAt && w.clock.now() >= o.closeRowAt + 30, () => w.order().closeRowAt + 540);
+    w.posts({ text: JS_SUMMARY, when: (o) => o.closeRowAt && w.clock.now() >= o.closeRowAt + 900 });
+    await w.session.close();
+    assert.ok(answered !== null, fault);
+    const seconds = w.chain.blocks[answered].timestamp - at();
+    assert.ok(seconds > 600, fault);
+    assert.deepEqual(warningsAfterClose(w), [[CLOSE_AWAITS(w.sr.orderId, seconds, 2, CLOSE_SO_FAR(answered, billed(w))), ECLog.WARNING]], fault);
+    const before = w.ends.slice(0, w.ends.indexOf(answered));
+    const failed = w.events.filter(([message, level]) => level === ECLog.DEBUG && message.startsWith(`Session ${w.sr.orderId}: a read failed (`)).map(([message]) => message);
+    assert.equal(failed.length, before.length, fault);
+    if (fault === 'zero') assert.deepEqual(failed, before.map((n) => `Session ${w.sr.orderId}: a read failed (orderCloseRowAt answers 0 at block ${n}); it is made again`));
+  }
+});
+
+test('orderCloseRowAt that answers 0 at every read for more than 60 s tells nothing at WARNING, and the summary is answered once the result lands', async (t) => {
+  const w = await closing(t, { hours: 2 });
+  if (!w) return;
+  watch(w, { closeRowAt: () => ZERO_TIME });
+  w.jumps((o) => o.closeRowAt && w.clock.now() >= o.closeRowAt + 100, () => w.order().closeRowAt + 540);
+  w.posts({ text: JS_SUMMARY, when: (o) => o.closeRowAt && w.clock.now() >= o.closeRowAt + 700 });
+  const summary = await w.session.close();
+  assert.ok(w.order().resultAt - w.order().closeRowAt >= 700);
+  assert.deepEqual(warningsAfterClose(w), []);
+  assert.ok(w.events.filter(([message, level]) => level === ECLog.DEBUG && message.includes('orderCloseRowAt answers 0 at block')).length > 12);
+  assert.equal(summary.success, true);
+});
+
+test('a close row whose nonce another transaction of the wallet takes while the node\'s result closes the session is lost by its effect; the row sent again is refused, and close() tells the refusal and answers the summary', async (t) => {
+  const w = await closing(t, { hours: 2 });
+  if (!w) return;
+  const stored = await w.stored({ text: JS_SUMMARY });
+  let taken = false;
+  w.chain.sendHooks.push((hash, handed, tx) => {
+    if (taken) return null;
+    taken = true;
+    const nonce = w.chain.nonces.get(WALLET.toLowerCase()) || 0;
+    const data = new ethers.Interface(TOKEN_ABI).encodeFunctionData('approve', [NODE, 1]);
+    const other = ethers.id('another transaction of the wallet');
+    w.chain.pool.set(other, { sender: WALLET.toLowerCase(), nonce, to: TOKEN, data, maxFee: null, gasPrice: 3000000n });
+    w.chain.transactions.set(other, { nonce, maxFee: null, block: null, to: TOKEN, data });
+    w.result(stored);
+    return tx.hash;
+  });
+  const summary = await w.session.close();
+  assert.ok(taken);
+  const id = w.sr.orderId;
+  const refused = w.events.filter(([message, level]) => level === ECLog.WARNING && message.startsWith(`The close row of session ${id}: the transaction was not taken (`));
+  assert.equal(refused.length, 1);
+  assert.ok(refused[0][0].includes('session not running'));
+  assert.ok(!texts(w).includes(`The close row of session ${id} is on the chain.`));
+  assert.ok(!texts(w).includes('takes no close row'));
+  assert.equal(w.order().closeRowAt || 0, 0);
+  assert.equal(w.order().sessionStatus, 3);
+  assert.equal(summary.success, true);
+});
+
+test('a close row refused "session not running", the node\'s result landed after the handle\'s read: close() tells the refusal, sends nothing more and answers the summary; refused at status 1 it ends close()', async (t) => {
+  const w = await closing(t, { hours: 2 });
+  if (!w) return;
+  const stored = await w.stored({ text: JS_SUMMARY });
+  const ready = w.session._ready.bind(w.session);
+  let reads = 0;
+  w.session._ready = async () => {
+    const state = await ready();
+    reads += 1;
+    if (reads === 1) {
+      w.result(stored);
+      w.mine();
+    }
+    return state;
+  };
+  const summary = await w.session.close();
+  const id = w.sr.orderId;
+  const refused = w.events.filter(([message, level]) => level === ECLog.WARNING && message.startsWith(`The close row of session ${id}: the transaction was not taken (`));
+  assert.equal(refused.length, 1);
+  assert.ok(refused[0][0].includes('session not running'));
+  assert.ok(!w.chain.sentNames().includes('addInput'));
+  assert.equal(reads, 2, 'the session is read again after the refusal');
+  assert.equal(summary.success, true);
+
+  const open = await closing(t, { hours: 2 });
+  walletOf(open, 'refuse');
+  await assert.rejects(open.session.close(), (e) => e instanceof SendRefused && e.reason === 'the wallet refused it');
+  assert.equal(open.order().sessionStatus, 1);
+  assert.equal(open.inputRows().length, 0);
+});
+
+test('close() without a wait returns once the close row landed and tells no CLOSE_AWAITS', async (t) => {
+  const w = await closing(t, { hours: 2 });
+  if (!w) return;
+  assert.equal(await w.session.close(false), null);
+  assert.ok(w.order().closeRowAt);
+  assert.deepEqual(w.inputRows(), [ethers.hexlify(closeRow(w.sr.orderId))]);
+  assert.ok(texts(w).includes(`The close row of session ${w.sr.orderId} is on the chain.`));
+  await w.clock.sleep(700);
+  assert.deepEqual(awaitsLines(w), []);
+});
+
+test('a session whose node posts its result with no close row: close() sends nothing, tells the line of status 3 and no CLOSE_AWAITS, and answers the summary', async (t) => {
+  const w = await closing(t, { hours: 2 });
+  if (!w) return;
+  w.result(await w.stored({ text: JS_SUMMARY }));
+  w.mine();
+  const summary = await w.session.close();
+  assert.match(texts(w), /takes no close row \(its status is 3\): nothing was sent/);
+  assert.deepEqual(w.inputRows(), []);
+  assert.deepEqual(awaitsLines(w), []);
+  assert.equal(summary.success, true);
+});
+
+test('a close row through a wallet that gives neither a hash nor a refusal, the node\'s result closing the session meanwhile: no landing is taken, and close() ends with the sender\'s error', async (t) => {
+  const w = await closing(t, { hours: 2 });
+  if (!w) return;
+  const stored = await w.stored({ text: JS_SUMMARY });
+  walletOf(w, 'nothing', () => w.result(stored));
+  const id = w.sr.orderId;
+  await assert.rejects(w.session.close(), (e) => !(e instanceof SendRefused) && !(e instanceof SendReverted)
+    && e.message.startsWith(`The close row of session ${id}: the wallet gave neither a transaction hash nor a refusal, and nothing of it stands on chain`));
+  assert.ok(!texts(w).includes(`The close row of session ${id} is on the chain.`));
+  assert.equal(w.order().sessionStatus, 3);
+  assert.equal(w.order().closeRowAt || 0, 0);
+});
+
+test('a close() whose read of the result ends with an error throws it, and a second close() reads again and answers the summary', async (t) => {
+  const w = await closing(t);
+  if (!w) return;
+  w.pricing.state.params = [...w.pricing.state.params];
+  w.pricing.state.params[10] = 60;
+  w.runner.setExpireOrders(false);
+  w.mine();
+  w.jumps((o) => o.closeRowAt, () => w.session.end + 30);
+  await assert.rejects(w.session.close(), (e) => e instanceof RequestError && e.message.includes('the setting expireOrders is off'));
+  w.result(await w.stored({ text: JS_SUMMARY }));
+  w.mine();
+  const summary = await w.session.close();
+  assert.equal(summary.success, true);
+  assert.equal(w.inputRows().length, 1, 'the second close() sends no close row');
 });

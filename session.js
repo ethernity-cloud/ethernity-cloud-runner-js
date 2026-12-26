@@ -9,9 +9,10 @@ import {
   closeRow, foldHead, inputRow, readInputRow, readOutputRow, startCheck, startHead
 } from './sessionRows.js';
 import { CHAIN_POLL_SECONDS, NotHeld } from './chainReads.js';
-import { runEnded } from './sends.js';
-import { SET_INPUT_BLOCKS, SET_INPUT_SECONDS, SET_MESSAGE_MAX_BYTES } from './contract/abi/poxAbi.js';
+import { SendRefused, SendReverted, runEnded } from './sends.js';
+import { READER_ABI, SET_INPUT_BLOCKS, SET_INPUT_SECONDS, SET_MESSAGE_MAX_BYTES } from './contract/abi/poxAbi.js';
 import { ECError, ECLog, taskStatusName } from './enums.js';
+import { providerMessage } from './utils.js';
 
 /**
  * Interactive session handle -- created by runner.runSession() /
@@ -62,10 +63,32 @@ export const SESSION_BYTES = 1073741824;
 export const NO_INPUT_STORAGE = "No IPFS API of the caller's own is set: a session's inputs are added to a Kubo RPC API the caller names " +
   'with initializeStorage(url, undefined, undefined, token), and no payload intake serves a network of this release. Nothing was sent.';
 
-// What is told of a session's order where a whole hour or more of it is left
-// before its close row is sent, and of the hours it buys: a spot order is
-// paid for the hours it was placed for unless it is terminated.
-export const CLOSED_PAID = (order, hours) => `Closed by its close row this order is paid for its ${hours} hours; terminate() ends it at the hours served, and so does terminateOrder(${order}).`;
+// What a session's spot order is billed (runner-terms.json rules.close): a
+// paying verdict without a bound bills one its data owner closed with a
+// close row and did not terminate from its placement to the latest of that
+// row's block time, the time of its session's last output row and the time
+// of its result, in whole hours rounded up, one hour at least and the booked
+// hours at most, and refunds the rest of the escrow; one that holds a result,
+// no close row and no termination the same to the time of its result, and
+// no hours where its session never started; one that holds no result, no
+// close row and no termination its booked hours; one its data owner
+// terminated to its termination, whatever close row it holds. Told by
+// runSession() once its handle is made, by attachSession() of an order it
+// read PROCESSING, and by close() before its close row where 3,600 s or more
+// of the order are left.
+export const CLOSE_BILLS = (order, hours) => `A paying verdict without a bound bills order ${order}: closed by its close row and not terminated, from its placement to the latest of that row, its session's last output row and its result, in whole hours rounded up, one at least and its ${hours} booked hours at most; with a result, no close row and no termination, the same to the time of its result, and no hours where its session never started; with no result, no close row and no termination, its ${hours} booked hours; terminated, to its termination, whatever close row it holds; and it refunds the rest of the escrow. terminate() ends the bill at the termination, and so does terminateOrder(${order}).`;
+// What close() with a wait tells once of an order whose session its close
+// row closed and that holds no result once the limit of a final result has
+// passed since that row's block time, `seconds` the chain time since it, while
+// 3,600 s or more of the order are left: a paying verdict bills such an order
+// to the latest of the close row, the last output row and the result, so its
+// bill runs on until the result. `soFar` is CLOSE_SO_FAR, or ''.
+export const CLOSE_AWAITS = (order, seconds, hours, soFar) => `Order ${order} holds no result ${seconds} s after its close row. A paying verdict without a bound bills it to the latest of that row, its session's last output row and its result, its ${hours} booked hours at most${soFar}. terminate() ends the bill at the termination, and so does terminateOrder(${order}).`;
+// The hours the reader's settlementOf answers at `block` of an order not
+// judged whose session its close row closed and that holds no result: from
+// its placement to the later of the close row's time and the last output
+// row's (PoxReader.settlementOf).
+export const CLOSE_SO_FAR = (block, billed) => `; at block ${block} the reader's settlementOf answers hoursBilled ${billed}, the hours to the later of the two rows, which each output row that lands and then the result move`;
 // What terminate() tells before the termination is sent; and of the lowest
 // input no output answers, on its way for `seconds` of `limit`, the seconds
 // past which it is late at a termination: `seconds` counted from the later
@@ -209,8 +232,9 @@ export class EthernityCloudSession {
   // copied here: the chain, the PoX and the account of the request, its
   // challenge, its trustedzone's certificate and key set, the storage its
   // files went to and the PoX it went through. Of the runner it reads its
-  // clock, whether it is closed and its entry's inputLimit; it calls its
-  // chainReads, sender, polled, keysOf, verifyProtocol, setInForce,
+  // clock, whether it is closed, its entry's inputLimit and its PoX
+  // contract's contracts at an address (pox.at); it calls its chainReads,
+  // sender, polled, keysOf, verifyProtocol, setInForce, resultLimit,
   // runAllowance, trustedZoneBuilds, keySetOf, terminateOrder, orderResult
   // and dispatchECEvent.
   constructor(runner, record) {
@@ -255,6 +279,17 @@ export class EthernityCloudSession {
     this.sending = Promise.resolve();
     this.sentBytes = 0;
     this.messageMax = null;
+    // The summary of the order's result the handle answers (_summaryOnce):
+    // the read in flight or answered, null before one and after one that
+    // ended with an error; whether one is answered.
+    this.summarizing = null;
+    this.summarized = false;
+    // The test of a waited close (_closeGuard): the close row's block time
+    // once orderCloseRowAt answered it, the limit of a final result in
+    // seconds once read, and whether CLOSE_AWAITS was told.
+    this.closeRowAt = null;
+    this.resultLimit = null;
+    this.awaitsTold = false;
   }
 
   // The handle of the session of `record`'s order: its hours and its end
@@ -858,14 +893,26 @@ export class EthernityCloudSession {
 
   /** Closes the session's inputs once this handle's sends before it have
       ended and a read holds every row (_ready): the close row (0x02 and the
-      order) through the runner's sender, its effect sessionOf's status 2 or
-      3, CLOSED_PAID told before it where a whole hour or more of the order
-      is left; where the rows bought leave no place for it among the inputs
-      the order is terminated instead (runner.terminateOrder); nothing is
-      sent to a session of status 2 or 3. With `wait` it answers the order's
-      result as the handle sums it up (_summary), else null. */
+      order) through the runner's sender, its effect orderCloseRowAt not 0 at
+      the block the send is judged at, CLOSE_BILLS told at WARNING before it
+      where 3,600 s or more of the order are left at the read's block; where
+      the rows bought leave no place for it among the inputs the order is
+      terminated instead (runner.terminateOrder); nothing is sent to a
+      session of status 2 or 3. A close row the sender refuses or that
+      reverts (SendRefused, SendReverted) has the session read again
+      (_ready): at status 2 or 3 the error's message is told at WARNING and
+      the call goes on as for a session found so, at status 1 the error is
+      thrown. With `wait` it then answers the order's result as the handle
+      sums it up (_summaryOnce), else null; the summary is not awaited behind
+      the handle's sends, so terminate() can be called meanwhile, and a
+      handle answers one summary: once it is answered, close() sends nothing
+      and answers it (null without `wait`). While close() waits for the
+      order's end it tells CLOSE_AWAITS once where the order holds no result
+      once the limit of a final result has passed since the close row
+      (_closeGuard). */
   close(wait = true) {
-    return this._queued(async () => {
+    const sent = this._queued(async () => {
+      if (this.summarized) return;
       const state = await this._ready();
       const id = this.orderId;
       if (state.status === 2 || state.status === 3) {
@@ -874,18 +921,35 @@ export class EthernityCloudSession {
         this.runner.dispatchECEvent(`Session ${id}: the rows of this purchase leave no place for the close row, and the order is terminated.`, ECLog.WARNING);
         await this.runner.terminateOrder(id);
       } else {
-        if (this.end - state.timestamp >= 3600) this.runner.dispatchECEvent(CLOSED_PAID(id, this.durationHours), ECLog.WARNING);
-        const pox = this.record.poxContract.getContract();
-        const reads = this.runner.chainReads();
-        await this.runner.sender().send({
-          what: `The close row of session ${id}`,
-          build: async () => ({ to: await pox.getAddress(), data: pox.interface.encodeFunctionData('addInput', [id, closeRow(id)]) }),
-          effect: async (block) => [2, 3].includes(Number((await reads.call(block, pox, 'sessionOf', id))[3]))
-        });
-        this.runner.dispatchECEvent(`The close row of session ${id} is on the chain.`);
+        if (this.end - state.timestamp >= 3600) this.runner.dispatchECEvent(CLOSE_BILLS(id, this.durationHours), ECLog.WARNING);
+        await this._sendClose();
       }
-      return wait ? this._summary() : null;
     });
+    return sent.then(() => (wait ? this._summaryOnce() : null));
+  }
+
+  // The close row's send (close): its effect orderCloseRowAt not 0 at the
+  // block the send is judged at. A send that ends with SendRefused or
+  // SendReverted has the session read again (_ready): at status 2 or 3 its
+  // message is told at WARNING, else it is thrown.
+  async _sendClose() {
+    const id = this.orderId;
+    const pox = this.record.poxContract.getContract();
+    const reads = this.runner.chainReads();
+    try {
+      await this.runner.sender().send({
+        what: `The close row of session ${id}`,
+        build: async () => ({ to: await pox.getAddress(), data: pox.interface.encodeFunctionData('addInput', [id, closeRow(id)]) }),
+        effect: async (block) => Number(await reads.call(block, pox, 'orderCloseRowAt', id)) !== 0
+      });
+    } catch (error) {
+      if (!(error instanceof SendRefused || error instanceof SendReverted)) throw error;
+      const state = await this._ready();
+      if (state.status !== 2 && state.status !== 3) throw error;
+      this.runner.dispatchECEvent(error.message, ECLog.WARNING);
+      return;
+    }
+    this.runner.dispatchECEvent(`The close row of session ${id} is on the chain.`);
   }
 
   /** Terminates the order (runner.terminateOrder) once this handle's sends
@@ -894,17 +958,86 @@ export class EthernityCloudSession {
       its way for fewer seconds than its limit at a termination, ON_ITS_WAY
       with those seconds and the limit's; the seconds count from the later of
       its input row's block time and the run's start (sessionOf's startedAt)
-      plus the order's run allowance. With `wait` it answers the order's
-      result as the handle sums it up (_summary), else null. */
+      plus the order's run allowance. With `wait` it then answers the order's
+      result as the handle sums it up (_summaryOnce), else null; the summary
+      is not awaited behind the handle's sends, so a close() that waits for
+      it does not hold the termination back, and both answer the handle's one
+      summary: once it is answered, terminate() sends nothing and answers it
+      (null without `wait`). */
   terminate(wait = true) {
-    return this._queued(async () => {
+    const sent = this._queued(async () => {
+      if (this.summarized) return;
       await this.read();
       this.runner.dispatchECEvent(TERMINATE_PAYS, ECLog.WARNING);
       const open = await this._openInput();
       if (open && open.seconds < open.limit.seconds) this.runner.dispatchECEvent(ON_ITS_WAY(open.position, open.seconds, open.limit.seconds), ECLog.WARNING);
       await this.runner.terminateOrder(this.orderId);
-      return wait ? this._summary() : null;
     });
+    return sent.then(() => (wait ? this._summaryOnce() : null));
+  }
+
+  // The handle's summary of the order's result (_summary), read once: a
+  // caller while it is read awaits that read, a caller after it is answered
+  // is given it; a read that ends with an error keeps nothing, and the next
+  // call reads again.
+  _summaryOnce() {
+    if (this.summarizing === null) {
+      this.summarizing = this._summary().then((summary) => {
+        this.summarized = true;
+        return summary;
+      }, (error) => {
+        this.summarizing = null;
+        throw error;
+      });
+    }
+    return this.summarizing;
+  }
+
+  // The test of a waited close at a read of the wait for the order's end
+  // (runner.orderEnd), `head` the read's head ({ number, timestamp }) and
+  // `session` sessionOf at its block: of a session at status 2 (its inputs
+  // closed by its close row, no result, no termination) with 3,600 s or more
+  // of the order left at the head's time, the close row's block time
+  // (orderCloseRowAt at that block, read until it answers and then kept; 0
+  // is no answer) and the limit of a final result (runner.resultLimit at the
+  // block of the first read that holds the close row's time, then kept); at
+  // the first such read at or past the close row's time plus the limit,
+  // CLOSE_AWAITS once a handle, at WARNING, with the hours the reader's
+  // settlementOf answers at that block (CLOSE_SO_FAR) where that read
+  // answers hoursBilled above 0 and outcome 0, else without them and the
+  // failure told at DEBUG. A read of the close row's time or of the limit
+  // that fails is told at DEBUG and made again at the wait's next read: it
+  // decides nothing, holds nothing back and is counted nowhere.
+  async _closeGuard(head, session) {
+    if (this.awaitsTold || Number(session[3]) !== 2 || this.end - head.timestamp < 3600) return;
+    const id = this.orderId;
+    const reads = this.runner.chainReads();
+    try {
+      if (this.closeRowAt === null) {
+        const at = Number(await reads.call(head.number, this.record.poxContract.getContract(), 'orderCloseRowAt', id));
+        if (at === 0) throw new Error(`orderCloseRowAt answers 0 at block ${head.number}`);
+        this.closeRowAt = at;
+      }
+      if (this.resultLimit === null) this.resultLimit = await this.runner.resultLimit(head.number, this.record, this.approvedAt);
+    } catch (error) {
+      if (error.code === ECError.CLOSED) throw error;
+      this.runner.dispatchECEvent(`Session ${id}: a read failed (${error.message}); it is made again`, ECLog.DEBUG);
+      return;
+    }
+    if (head.timestamp < this.closeRowAt + this.resultLimit) return;
+    this.awaitsTold = true;
+    let soFar = '';
+    try {
+      const reader = this.runner.pox.at(this.record.contracts.reader, READER_ABI);
+      const settled = await reads.call(head.number, reader, 'settlementOf', id);
+      const [billed, outcome] = [Number(settled[0]), Number(settled[5])];
+      if (billed === 0 || outcome !== 0) throw new Error(`the reader answers hoursBilled ${billed} and outcome ${outcome} at block ${head.number}`);
+      soFar = CLOSE_SO_FAR(head.number, billed);
+    } catch (error) {
+      if (error.code === ECError.CLOSED) throw error;
+      this.runner.dispatchECEvent(`The settlement of order ${id} was not read (${providerMessage(error)})`, ECLog.DEBUG);
+    }
+    this.runner.dispatchECEvent(CLOSE_AWAITS(id, head.timestamp - this.closeRowAt, this.durationHours, soFar), ECLog.WARNING);
   }
 
   // The figures of an own input's limit at a termination: inputSeconds and
@@ -943,8 +1076,9 @@ export class EthernityCloudSession {
   }
 
   // The order's result read with the keys of its request
-  // (runner.orderResult) once the order has ended, its session's rows read
-  // to the end, as the handle sums it up: getResultFromOrder's members, its
+  // (runner.orderResult, its wait for the order's end running the test of a
+  // waited close at each read, _closeGuard) once the order has ended, its
+  // session's rows read to the end, as the handle sums it up: getResultFromOrder's members, its
   // outputsCounted among them (field 10, the output rows the result counts;
   // null where the stored result fails a test or the field is absent or
   // outside its form), and unanswered, the handles of the input rows no
@@ -955,7 +1089,7 @@ export class EthernityCloudSession {
   // where no keys of the request are held, and for a session whose start
   // fails its test.
   async _summary() {
-    const read = await this.runner.orderResult(this.record);
+    const read = await this.runner.orderResult(this.record, (head, session) => this._closeGuard(head, session));
     if (read === null) return null;
     for (let reads = 0; ; reads += 1) {
       if (reads > 0) await this._pause();

@@ -14,7 +14,7 @@ import { abiOrSkip, specOrSkip } from './helpers/litvmSpec.js';
 import {
   APPROVALS_ABI, MATCHING_ABI, MATCH_READER_ABI, PARAM_EPOCH_SECONDS, PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS,
   POX_ABI, PRICING_ABI, READER_ABI, REGISTRY_ABI, SET_ALLOWANCE_BLOCKS, SET_ALLOWANCE_SECONDS, SET_EFFECT_AT,
-  SET_FILE_MAX_BYTES, SET_INPUT_BLOCKS, SET_INPUT_SECONDS, SET_MESSAGE_MAX_BYTES, STATE_REGISTRY_ABI
+  SET_FILE_MAX_BYTES, SET_INPUT_BLOCKS, SET_INPUT_SECONDS, SET_LIMIT_SECONDS, SET_MESSAGE_MAX_BYTES, STATE_REGISTRY_ABI
 } from '../contract/abi/poxAbi.js';
 import { TOKEN_ABI } from '../contract/abi/tokenAbi.js';
 
@@ -177,10 +177,22 @@ test('the positions the runner reads of params() and parameterSet(index) name th
   assert.equal(set[SET_EFFECT_AT], 'effectAt');
   assert.equal(set[SET_FILE_MAX_BYTES], 'fileMaxBytes');
   assert.equal(set[SET_MESSAGE_MAX_BYTES], 'messageMaxBytes');
+  assert.equal(set[SET_LIMIT_SECONDS], 'limitSeconds');
   assert.equal(set[SET_INPUT_SECONDS], 'inputSeconds');
   assert.equal(set[SET_INPUT_BLOCKS], 'inputBlocks');
   assert.equal(set[SET_ALLOWANCE_SECONDS], 'allowanceSeconds');
   assert.equal(set[SET_ALLOWANCE_BLOCKS], 'allowanceBlocks');
+});
+
+test('the close row\'s time a close reads, orderCloseRowAt, is its entry of abi-selectors.json and of the ABI file', (t) => {
+  const sel = specOrSkip(t, 'abi-selectors.json');
+  const files = filesOrSkip(t, ['EthernityImplementationV2_2_0.json']);
+  if (!sel || !files) return;
+  const signature = 'orderCloseRowAt(uint256)';
+  const fragment = new ethers.Interface(POX_ABI).getFunction(signature);
+  assert.equal(fragment.selector, '0x8bd01cf6');
+  assert.equal(sel.entries.find((e) => e.abi === 'EthernityImplementationV2_2_0.json' && e.signature === signature).selector, '0x8bd01cf6');
+  assert.deepEqual(json(fragment), json(files['EthernityImplementationV2_2_0.json'].getFunction(signature)));
 });
 
 test('the verdict of an order, its expiry, its reclaim and a sealed verdict the approvals contract holds are fragments of the release', () => {

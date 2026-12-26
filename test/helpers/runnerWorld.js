@@ -38,16 +38,19 @@ export const PARAMS = [10n ** 15n, 10n ** 16n, 5000n, 1n, 1n, 1n, 1, 1, 100, 640
 const model = (abi, state, views, sends = {}) => ({ iface: new ethers.Interface(abi), state, views, sends });
 
 // A parameter set of the matching: claims `claims`, fileMaxBytes `fileMax`,
-// the run's allowance `allowance` ([seconds, blocks]: by default those of the
-// first set of the bloxberg testnet's deployment of 2026-12-22), in force
-// from `effectAt`.
-export const parameterSet = ({ effectAt = 0, claims = false, fileMax = 104857600, startTimeout = 900, allowance = [600, 10] } = {}) => {
+// the limit of a final result in seconds `limit` (limitSeconds, above 0 as
+// in every set of the chain: by default the bloxberg testnet's row of
+// result-fields.json v6.limits.networks), the run's allowance `allowance`
+// ([seconds, blocks]: by default those of the first set of the bloxberg
+// testnet's deployment of 2026-12-22), in force from `effectAt`.
+export const parameterSet = ({ effectAt = 0, claims = false, fileMax = 104857600, startTimeout = 900, limit = 600, allowance = [600, 10] } = {}) => {
   const set = Array(40).fill(0);
   set[0] = effectAt;
   set[1] = claims;
   set[18] = startTimeout;
   set[30] = 20971520;
   set[31] = fileMax;
+  set[32] = limit;
   [set[36], set[37]] = allowance;
   return set;
 };
@@ -95,7 +98,9 @@ export const runnerWorld = ({ keySets, matching = true, version = '2.0', token =
     nodeTermsOf: (s, [node]) => (s.nodes && s.nodes[node.toLowerCase()] ? s.nodes[node.toLowerCase()].terms : [false, false, 0, 0, false, 0n, 0, false])
   });
   world.pricing = chain.deploy(NAMED.pricing, model(PRICING_ABI, { params: PARAMS, baseFee: false }, { params: (s) => [s.params], hasBaseFee: (s) => s.baseFee }));
-  // The reader: its quote, each order's settlementOf, and cheapestOffer over
+  // The reader: its quote, each order's settlementOf from `settlements`,
+  // which a test fills, zeros for an order no test filled (the PoX's
+  // reader's answer of an order it does not hold), and cheapestOffer over
   // the PoX's offers as PoxReader.cheapestOffer reads them: among DP
   // requests fromId to fromId + count - 1 (or the last), the AVAILABLE one
   // whose every resource is at least the ask's and whose GFLOPS are at most

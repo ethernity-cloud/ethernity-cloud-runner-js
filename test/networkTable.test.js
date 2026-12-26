@@ -72,6 +72,17 @@ test('each entry\'s run allowance is its network\'s row of result-fields.json v6
   }
 });
 
+test('each entry\'s run allowance in seconds is limitSeconds of its network\'s row of result-fields.json v6.limits.networks, else v6.limits.unlisted', (t) => {
+  const fields = specOrSkip(t, 'result-fields.json');
+  if (!fields) return;
+  const { networks, unlisted } = fields.v6.limits;
+  for (const [name, type] of ENTRIES) {
+    const entry = networkEntry(name, type);
+    const row = networks.find((r) => r.network === entry.specName) || unlisted;
+    assert.equal(entry.runAllowance.seconds, row.limitSeconds, `${name} ${type}`);
+  }
+});
+
 test('each entry\'s input limit is its network\'s row of result-fields.json v6.limits.networks, else v6.limits.unlisted', (t) => {
   const fields = specOrSkip(t, 'result-fields.json');
   if (!fields) return;

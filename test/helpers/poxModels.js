@@ -154,6 +154,7 @@ export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = 
     },
     orderResultDigest: (s, [id]) => (s.orders[Number(id)] && s.orders[Number(id)].resultDigest) || ethers.ZeroHash,
     orderTerminatedAt: (s, [id]) => (s.orders[Number(id)] && s.orders[Number(id)].terminatedAt) || 0,
+    orderCloseRowAt: (s, [id]) => (s.orders[Number(id)] && s.orders[Number(id)].closeRowAt) || 0,
     sessionOf: (s, [id]) => {
       const o = s.orders[Number(id)] || {};
       const rows = o.session || {};
@@ -268,9 +269,14 @@ export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = 
       const t = ctx.model(s.token).state;
       t.balances[ctx.from] = (t.balances[ctx.from] || 0n) + BigInt(amount);
     },
-    // The PoX's addInput: its refusals in their order; the row at the next
-    // position, the input head folded over it, InputRow; a row whose first
-    // byte is 0x02 closes the session's inputs.
+    // The PoX's addInput: its refusals in their order ("session inputs
+    // closed", "session not running", "allowed only for the order's
+    // requester", "rows above the purchase", "row invalid" for no byte or
+    // more than 512, and "close row invalid" for a row whose first byte is
+    // 0x02 that is not 9 or 13 bytes whose bytes 1 to 8 are the order),
+    // before anything is logged or written; the row at the next position,
+    // the input head folded over it, InputRow; the close row alone closes the
+    // session's inputs and records its block's time (orderCloseRowAt).
     addInput: (s, [id, row], ctx) => {
       const o = s.orders[Number(id)] || {};
       const status = o.sessionStatus || 0;
@@ -281,12 +287,16 @@ export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = 
       if (rows.inputs >= rows.admitted) throw new Revert('rows above the purchase');
       const bytes = ethers.getBytes(row);
       if (bytes.length === 0 || bytes.length > 512) throw new Revert('row invalid');
+      const close = bytes[0] === 0x02;
+      if (close && ((bytes.length !== 9 && bytes.length !== 13) || BigInt(ethers.hexlify(bytes.subarray(1, 9))) !== BigInt(id))) {
+        throw new Revert('close row invalid');
+      }
       const position = rows.inputs;
       ctx.emit('InputRow', [id, position, rows.lastInputBlock, rows.inputHead, row]);
       rows.inputHead = ethers.keccak256(ethers.concat([rows.inputHead, ethers.keccak256(row)]));
       rows.inputs += 1;
       rows.lastInputBlock = ctx.block;
-      if (bytes[0] === 0x02) o.sessionStatus = 2;
+      if (close) Object.assign(o, { sessionStatus: 2, closeRowAt: ctx.timestamp });
       return position;
     }
   }

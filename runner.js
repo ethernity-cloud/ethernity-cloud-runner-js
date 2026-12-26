@@ -29,7 +29,7 @@ import { NoStateRegistry, StateRegistry, keyHash, registryAddress } from './stat
 import { MAX_ENTRIES, REFUSED, REPLACED, SAVED, entryRefusal, standingOf, versionOf, walletRefusal } from './resultStates.js';
 import { numberOf } from './jsonText.js';
 import { StateCache, parseResultEnvelope, textResult } from './stateCache.js';
-import { CLOSED_PAID, EthernityCloudSession } from './session.js';
+import { CLOSE_BILLS, EthernityCloudSession } from './session.js';
 import {
   ECEvent,
   ECStatus,
@@ -46,7 +46,7 @@ import {
 import PoxContract, { deploymentOf } from './contract/operation/poxContract.js';
 import {
   APPROVALS_ABI, PARAM_EPOCH_SECONDS, PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS, PRICING_ABI, READER_ABI, REGISTRY_ABI,
-  SET_ALLOWANCE_BLOCKS, SET_ALLOWANCE_SECONDS, SET_EFFECT_AT
+  SET_ALLOWANCE_BLOCKS, SET_ALLOWANCE_SECONDS, SET_EFFECT_AT, SET_LIMIT_SECONDS
 } from './contract/abi/poxAbi.js';
 import { CHAIN_POLL_SECONDS, ChainReads, Clock, Highest, NodeError, NotHeld, challengeOf, requestOf, requestStrings } from './chainReads.js';
 import { FeeCeilingError, SendRefused, SendReverted, Sender, runEnded } from './sends.js';
@@ -267,6 +267,15 @@ const overdue = (figures, started, terminated, lastOutputAt) => {
     if (terminated && terminated + figures.epochSeconds < due) due = terminated + figures.epochSeconds;
   }
   return { due, lateAt: figures.judgingSeconds ? due + figures.judgingSeconds : null, holdsRow: lastOutputAt !== 0 };
+};
+
+// The parameter set of `sets` (the PoxMatching's, in their order) an order
+// approved at `approvedAt` is held to: the newest whose effectAt is at or
+// before `approvedAt`; null where none is.
+const inForce = (sets, approvedAt) => {
+  const held = sets.filter((set) => Number(set[SET_EFFECT_AT]) <= approvedAt);
+  if (held.length === 0) return null;
+  return held.reduce((a, b) => (Number(b[SET_EFFECT_AT]) > Number(a[SET_EFFECT_AT]) ? b : a));
 };
 
 // Field `index` of a result string as a plain decimal, null where it is
@@ -1495,11 +1504,22 @@ class EthernityCloudRunner extends EventTarget {
 
   // What was decided of order `orderId`, read at one block, nothing sent:
   // the reader's settlementOf ({ hoursBilled, workWei, feesWei,
-  // chainPaidWei, refundWei, outcome }: 0 not judged yet, its figures then
-  // those a verdict that pays would give, 1 validated, 2 invalidated, 3
-  // expired, 4 rejected, 5 reclaimed; outcomeName its name) and the PoX's
-  // verdictOf (verdictWord, the low 24 bits of the verdict's word, and
-  // judgedAt, its time; 0 and 0 for none). The figures in wei are bigints.
+  // chainPaidWei, refundWei, outcome }: 0 not judged yet, 1 validated, 2
+  // invalidated, 3 expired, 4 rejected, 5 reclaimed; outcomeName its name)
+  // and the PoX's verdictOf (verdictWord, the low 24 bits of the verdict's
+  // word, and judgedAt, its time; 0 and 0 for none). For an order no verdict
+  // has judged (outcome 0) hoursBilled is what a verdict that pays the order
+  // with no bound would bill on the record as it stands. A session's spot
+  // order that holds no termination answers its duration, the booked hours,
+  // until its session holds a close row or the order a result, and from then
+  // on the hours from its placement to the latest of the close row's time,
+  // its last output row's and its result's, rounded up, one at least and the
+  // duration at most, so that each output row that lands after the close
+  // row, and then the result, moves the answer; a session with no close row
+  // answers its duration until its result lands and the hours to its result
+  // from then on; an order that ended before its session's start answers 0,
+  // and a terminated one the hours to its termination (IPoxReader
+  // settlementOf). The figures in wei are bigints.
   async settlement(orderId) {
     const [pox, reads] = await this.poxReads();
     const head = await this.polled(() => reads.head());
@@ -2067,8 +2087,10 @@ class EthernityCloudRunner extends EventTarget {
   // a sealed verdict of it (VERDICT_HELD); an order whose session holds an
   // output row is not expired before its late end (VALIDATORS_JUDGE). With
   // expireOrders off the wait ends with a RequestError naming the order as
-  // live (EXPIRY_OFF).
-  async orderEnd(record, reads) {
+  // live (EXPIRY_OFF). `watch`, where given, is called at each read of an
+  // order that has not ended with the read's head and sessionOf at its block
+  // (the test of a waited close, session._closeGuard), and is awaited.
+  async orderEnd(record, reads, watch = null) {
     const pox = record.poxContract.getContract();
     const id = record.orderId;
     const status = new Highest();
@@ -2099,6 +2121,7 @@ class EthernityCloudRunner extends EventTarget {
         const outcome = Number(await this.polled(() => reads.call(head.number, pox, 'settlementOutcome', id)));
         return { head: head.number, resultAt: 0, resultBlock: 0, outcome };
       }
+      if (watch !== null) await watch(head, session);
       if (readStatus === ORDER_PROCESSING && !resultBlock) {
         figures = figures || await this.polled(() => this.endFigures(reads, head.number, record));
         const { due, lateAt, holdsRow } = overdue(figures, started, terminated, Number(session[8]));
@@ -2347,14 +2370,23 @@ class EthernityCloudRunner extends EventTarget {
 
   // The parameter set an order approved at `approvedAt` is held to: of the
   // PoxMatching the PoX names, read at `block`, the newest set whose
-  // effectAt is at or before `approvedAt`; null where it names none or no
-  // set is in force then.
+  // effectAt is at or before `approvedAt` (inForce); null where it names none
+  // or no set is in force then.
   async setInForce(block, record, approvedAt) {
     if (!record.contracts) await this.verifyProtocol(record);
-    const sets = await this.polled(() => this.termsReads(record).parameterSets(block));
-    const inForce = sets.filter((set) => Number(set[SET_EFFECT_AT]) <= approvedAt);
-    if (inForce.length === 0) return null;
-    return inForce.reduce((a, b) => (Number(b[SET_EFFECT_AT]) > Number(a[SET_EFFECT_AT]) ? b : a));
+    return inForce(await this.polled(() => this.termsReads(record).parameterSets(block)), approvedAt);
+  }
+
+  // The limit of a final result of an order of `record` approved at
+  // `approvedAt`, in seconds: limitSeconds of the parameter set in force
+  // then (inForce), the PoxMatching's sets read once at `block`, else the
+  // seconds of the network's run allowance, which result-fields.json
+  // v6.limits.networksRule states equal to the network's limitSeconds. A
+  // read that fails throws its error, and nothing here reads it again.
+  async resultLimit(block, record, approvedAt) {
+    if (!record.contracts) await this.verifyProtocol(record);
+    const set = inForce(await this.termsReads(record).parameterSets(block), approvedAt);
+    return set === null ? this.entry.runAllowance.seconds : Number(set[SET_LIMIT_SECONDS]);
   }
 
   // The result's members of its end's row `endRow` (resultReport.rowOf; null
@@ -2395,15 +2427,16 @@ class EthernityCloudRunner extends EventTarget {
   // outputHead, landedAt; [] and three nulls on an order with no stored
   // result and on a stored result that fails a test) stand beside them. A
   // figure of a member is a Number, or its decimal text where JavaScript
-  // does not write it back, and no member is a bigint.
-  async orderResult(record) {
+  // does not write it back, and no member is a bigint. `watch` is the wait's
+  // (orderEnd).
+  async orderResult(record, watch = null) {
     const keys = await this.foundKeys(record);
     if (!keys) {
       this.dispatchECEvent(`The signer of the result of order ${record.orderId} cannot be checked: no keys of its request are held. The result is not read.`, ECLog.ERROR);
       return null;
     }
     const reads = this.chainReads();
-    const end = await this.orderEnd(record, reads);
+    const end = await this.orderEnd(record, reads, watch);
     const answer = {
       success: false,
       contractAddress: record.poxContract.deployment ? record.poxContract.deployment.token : null,
@@ -3022,7 +3055,8 @@ class EthernityCloudRunner extends EventTarget {
    * request's input string names a session of suite 2 (v4s:), so the
    * enclaves stay alive for the order duration and take inputs and give
    * outputs as rows of the order's session. Resolves
-   * once the order is PROCESSING; use the returned EthernityCloudSession to
+   * once the order is PROCESSING, its handle made and session.CLOSE_BILLS
+   * told at WARNING; use the returned EthernityCloudSession to
    * sendInput / pollOutputs / close. The settings are run()'s.
    */
   async runSession(resources, secureLockEnclave, code, nodeAddress = '', trustedZoneEnclave = null, options = {}) {
@@ -3040,7 +3074,7 @@ class EthernityCloudRunner extends EventTarget {
       await this.untilApproved(record);
       this.dispatchECEvent(`Session order ${record.orderId} is processing`);
       const session = await EthernityCloudSession.create(this, record);
-      this.dispatchECEvent(CLOSED_PAID(record.orderId, session.durationHours), ECLog.WARNING);
+      this.dispatchECEvent(CLOSE_BILLS(record.orderId, session.durationHours), ECLog.WARNING);
       return session;
     } catch (error) {
       this.handleError(error);
@@ -3063,8 +3097,9 @@ class EthernityCloudRunner extends EventTarget {
    * the key set its inputs are sealed to are those of the build of that
    * name under which the session's start verifies (trustedZoneBuilds). An
    * OPEN order is approved, or, where its end lies too near to run, rejected
-   * and its request cancelled (NoNodeError), as attachTask does. The handle
-   * reads through the runner's storage; without an IPFS API of the caller's
+   * and its request cancelled (NoNodeError), as attachTask does. Of an order
+   * it read PROCESSING, or approved, session.CLOSE_BILLS is told at WARNING
+   * once the handle is made. The handle reads through the runner's storage; without an IPFS API of the caller's
    * own it sends no input (session.NO_INPUT_STORAGE). Its handles() are the
    * order's input rows.
    */
@@ -3096,6 +3131,7 @@ class EthernityCloudRunner extends EventTarget {
     if (!keys) throw new RequestError(KEYS_NOT_HELD(id, openResultKeyStore().location()), id, Number(orderId));
     [record.clientChallenge, record.seed] = [keys.clientChallenge, keys.seed];
     const status = Number(await this.polled(() => reads.call(head.number, pox, 'getOrderStatus', orderId), reads));
+    let processing = status === ORDER_PROCESSING;
     if (status === ORDER_OPEN) {
       if (await this.tooLate(reads, record)) {
         await this.reject(record.orderId);
@@ -3103,8 +3139,11 @@ class EthernityCloudRunner extends EventTarget {
         throw new NoNodeError(`Order ${record.orderId} ends too near to run: it is rejected, and request ${id} was cancelled; its escrow is in your balance inside the PoX.`, id, record.orderId);
       }
       await this.approveTask(record);
+      processing = true;
     }
-    return EthernityCloudSession.create(this, record);
+    const session = await EthernityCloudSession.create(this, record);
+    if (processing) this.dispatchECEvent(CLOSE_BILLS(record.orderId, session.durationHours), ECLog.WARNING);
+    return session;
   }
 
   /**
