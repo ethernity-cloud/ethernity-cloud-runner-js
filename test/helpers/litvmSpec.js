@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 export const LITVM_ENV = 'POX_SMART_CONTRACT_LITVM';
 // The commit of pox-smart-contract-litvm whose spec/ and abi/ the tests read:
 // the specification of the PoX 2.0 release.
-export const SPEC_COMMIT = '8c985f84';
+export const SPEC_COMMIT = 'b1a313b7';
 export const MANIFEST = 'MANIFEST.sha256';
 export const REPOSITORY = fileURLToPath(new URL('../..', import.meta.url));
 // The directory under which each commit's local copies stand, one folder a

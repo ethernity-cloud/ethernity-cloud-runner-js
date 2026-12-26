@@ -115,6 +115,8 @@ test('textIsField2 holds the result digests of proof-tags.json vectors.digests w
     assert.equal(await textIsField2({ ...given, text: utf8Bytes(v.plaintext) }), true, v.name);
     assert.equal(await textIsField2({ ...given, resultDigestKey: hexToBytes(key) }), true, v.name);
     assert.equal(await textIsField2({ ...given, resultDigestKey: key.toUpperCase() }), true, v.name);
+    assert.equal(await textIsField2({ ...given, resultDigestKey: `0x${key}` }), true, v.name);
+    assert.equal(await textIsField2({ ...given, resultDigestKey: `0x${key.toUpperCase()}` }), true, v.name);
     for (const changed of [
       { chainId: v.chainId + 1 }, { pox: `0x${'5b'.repeat(20)}` }, { orderId: v.orderId + 1 }, { taskWallet: `0x${'5c'.repeat(20)}` },
       { resultDigestKey: other }, { field2: createHash('sha256').update(utf8Bytes(v.plaintext)).digest('hex') }, { text: `${v.plaintext} ` },
@@ -127,7 +129,7 @@ test('textIsField2 holds the result digests of proof-tags.json vectors.digests w
   const [v] = results;
   const given = { text: v.plaintext, field2: v.digest, resultDigestKey: key, chainId: v.chainId, pox: v.pox, orderId: v.orderId, taskWallet: v.taskWallet };
   for (const refused of [
-    { text: null }, { text: 7 }, { resultDigestKey: `0x${key}` }, { resultDigestKey: key.slice(2) }, { resultDigestKey: new Uint8Array(31) }, { resultDigestKey: null },
+    { text: null }, { text: 7 }, { resultDigestKey: key.slice(2) }, { resultDigestKey: new Uint8Array(31) }, { resultDigestKey: null },
     { pox: v.pox.slice(2) }, { pox: null }, { taskWallet: `${v.taskWallet}0` }, { orderId: -1 }, { orderId: 2n ** 64n }, { orderId: 1.5 }, { orderId: '7' },
     { chainId: -1n }, { chainId: 2n ** 256n }, { chainId: '31337' }
   ]) {

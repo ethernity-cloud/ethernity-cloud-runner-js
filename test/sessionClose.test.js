@@ -28,6 +28,22 @@ const PY_SUMMARY = '{"session": "v1", "reason": "CLOSED", "seen": 2, "processed"
 
 const fold = (head, row) => ethers.keccak256(ethers.concat([head, ethers.keccak256(row)]));
 
+test('runner-terms.json rules.close bills a session\'s spot order by a paying verdict without a bound to the latest of its close row, its last output row and its result', (t) => {
+  const terms = specOrSkip(t, 'runner-terms.json');
+  if (!terms) return;
+  for (const clause of [
+    'is billed by a paying verdict without a bound',
+    'to the latest of the block time of that row, the time of the session\'s last output row and the time of the order\'s result',
+    'in whole hours rounded up, one hour at least and the booked hours at most',
+    'one that holds a result, no close row and no termination is billed the same to the time of its result',
+    'and no hours where its session never started',
+    'one that holds no result, no close row and no termination is billed its booked hours',
+    'one its data owner terminates is billed to its termination, whatever close row it holds'
+  ]) {
+    assert.ok(terms.rules.close.includes(clause), clause);
+  }
+});
+
 // A started session of the vectors' start, its trustedzone's key set
 // key-set.json's; `w.posts(settings)` makes the node post the order's result
 // (storedOf's `settings`, field 9 the fold of the session's output rows

@@ -45,7 +45,7 @@ export const resultDigest = (key, order, bytes) => hmac('SHA-256', key, concatBy
 // digest and equals none.
 export const fieldIsDigest = (field, digest) => typeof field === 'string' && DIGEST_TEXT.test(field) && equalBytes(hexToBytes(field), digest);
 
-const KEY_TEXT = /^[0-9a-fA-F]{64}$/;
+const KEY_TEXT = /^(0x)?[0-9a-fA-F]{64}$/;
 const ADDRESS_TEXT = /^0x[0-9a-fA-F]{40}$/;
 
 // The whole number `value`, a safe integer or a bigint, of 0 to `max`, as a
@@ -64,10 +64,10 @@ const wholeOf = (value, max) => {
 // stored transaction): how a party that holds the key holds a result's text
 // to field 2 (result-fields.json v6t.field2.readers), with no runner and no
 // key store. `text` is a string, taken as its UTF-8, or a Uint8Array, taken
-// as it stands; `resultDigestKey` 64 hex digits or 32 bytes; `pox` and
-// `taskWallet` 0x and 40 hex digits; `orderId` a whole number of 0 to
-// 2^64 - 1 and `chainId` one of 0 to 2^256 - 1, each a safe integer or a
-// bigint. It answers of the keyed form alone: a fixed text of
+// as it stands; `resultDigestKey` 64 hex digits of either case, 0x before
+// them or not, or 32 bytes; `pox` and `taskWallet` 0x and 40 hex digits;
+// `orderId` a whole number of 0 to 2^64 - 1 and `chainId` one of 0 to
+// 2^256 - 1, each a safe integer or a bigint. It answers of the keyed form alone: a fixed text of
 // resultReport.FIXED_TEXTS under its code is told by its SHA-256 and needs
 // no key. TypeError for an argument outside its form, but for `field2`: a
 // field 2 that is not 64 lower-case hex digits answers false.
@@ -79,7 +79,7 @@ export const textIsField2 = async ({ text, field2, resultDigestKey: key, chainId
   let keyBytes;
   if (key instanceof Uint8Array && key.length === KEY_BYTES) keyBytes = key;
   else if (typeof key === 'string' && KEY_TEXT.test(key)) keyBytes = hexToBytes(key);
-  else throw new TypeError('textIsField2 takes resultDigestKey, 64 hex digits or 32 bytes');
+  else throw new TypeError('textIsField2 takes resultDigestKey, 64 hex digits, 0x before them or not, or 32 bytes');
   for (const [name, address] of [['pox', pox], ['taskWallet', taskWallet]]) {
     if (typeof address !== 'string' || !ADDRESS_TEXT.test(address)) throw new TypeError(`textIsField2 takes ${name}, 0x and 40 hex digits`);
   }
