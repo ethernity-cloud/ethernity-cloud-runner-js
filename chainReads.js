@@ -75,6 +75,17 @@ const nodeAnswer = (error) => {
 // data "Reverted 0x…").
 const namesRevert = (answer) => [answer.message, answer.data].some((text) => typeof text === 'string' && /revert/i.test(text));
 
+// Whether `error` is a revert of the contract: a CALL_EXCEPTION (eth_call,
+// eth_estimateGas) that carries revert data or whose node's answer names a
+// revert. An answer of a block the answering replica does not hold (notHeld)
+// and an error that carries no node's answer are none.
+export const isRevert = (error) => {
+  if (!error || error.code !== 'CALL_EXCEPTION' || notHeld(error)) return false;
+  if (error.data != null) return true;
+  const answer = nodeAnswer(error);
+  return answer !== null && namesRevert(answer);
+};
+
 // The node's message of a node's error answer to a read or a send that is no
 // revert and not of a block a replica does not hold, null for every other
 // error: a CALL_EXCEPTION that carries revert data, or whose answer names a

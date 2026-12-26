@@ -9,12 +9,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
-import { Chain, Replica, TestClock, rpcError } from './helpers/chainStandIn.js';
+import { Chain, Replica, TestClock, revertError, rpcError } from './helpers/chainStandIn.js';
 import { poxModel, tokenModel } from './helpers/poxModels.js';
 import { POX_ABI } from '../contract/abi/poxAbi.js';
 import { TOKEN_ABI } from '../contract/abi/tokenAbi.js';
 import { ChainReads, Highest, NotHeld, requestOf } from '../chainReads.js';
-import { CHAIN_STILL, HANDOVER_REFUSED, NO_RECEIPT, SendRefused, SendReverted, Sender, FeeCeilingError } from '../sends.js';
+import { CHAIN_STILL, HANDOVER_REFUSED, NO_RECEIPT, POLL_SECONDS, SendRefused, SendReverted, Sender, FeeCeilingError } from '../sends.js';
 import { ECError, networkEntry } from '../enums.js';
 import { cidv1Raw } from '../ipfs.js';
 import EthernityCloudRunner from '../runner.js';
@@ -261,6 +261,107 @@ test('an estimate a replica behind reverts is made again and the add sent once: 
   assert.ok(estimates >= 2);
   assert.equal(ours(w).length, 1);
   assert.equal(requests(w), 1);
+});
+
+// Answers `w`'s requests through `answered(method, params, index)` first: an
+// error it throws is the node's answer; undefined goes on to the chain's.
+const answering = (w, answered) => {
+  const answer = w.chain.answer.bind(w.chain);
+  w.chain.answer = (method, params, index) => {
+    answered(method, params, index);
+    return answer(method, params, index);
+  };
+};
+const ADD_SELECTOR = pox.getFunction('addDORequestV2').selector;
+
+test('an estimate, and the replay of an estimate that reverted, a replica answers header not found once are no revert: made again, one hand-over, one request', async () => {
+  for (const first of [rpcError(-32000, 'header not found'), revertError('token transfer failed')]) {
+    const w = world();
+    let estimates = 0;
+    let replays = 0;
+    answering(w, (method, params) => {
+      if (method === 'eth_estimateGas') {
+        estimates += 1;
+        if (estimates === 1) throw first;
+      }
+      if (method === 'eth_call' && String(params[0].data).startsWith(ADD_SELECTOR)) {
+        replays += 1;
+        if (replays === 1) throw rpcError(-32000, 'header not found');
+      }
+    });
+    const landed = await w.sender.send(add(w));
+    assert.ok(landed.receipt !== null, first.message);
+    assert.ok(estimates >= 2, first.message);
+    assert.equal(ours(w).length, 1, first.message);
+    assert.equal(new Set(w.chain.sent).size, 1, first.message);
+    assert.equal(requests(w), 1, first.message);
+  }
+});
+
+test('a pending count that fails is read again every POLL_SECONDS outside the lock of the nonces: the send lands at the nonce of the third read, and another runner\'s send is not held meanwhile', async () => {
+  const w = world();
+  const otherKey = `0x${'12'.repeat(32)}`;
+  const other = new ethers.Wallet(otherKey).address.toLowerCase();
+  const token = w.chain.model(TOKEN);
+  token.state.balances[other] = 10n ** 21n;
+  token.state.allowances[`${other}|${POX.toLowerCase()}`] = 10n ** 21n;
+  w.chain.mine();
+  const counts = [];
+  let failures = 0;
+  answering(w, (method, params) => {
+    if (method !== 'eth_getTransactionCount' || params[1] !== 'pending') return;
+    const account = String(params[0]).toLowerCase();
+    counts.push(account);
+    if (account === WALLET.toLowerCase() && failures < 2) {
+      failures += 1;
+      throw rpcError(-32005, 'the node is out of its request quota');
+    }
+  });
+  const second = new Sender({ provider: w.provider, signer: new ethers.Wallet(otherKey, w.provider), entry: w.entry, clock: w.clock });
+  const [landed, otherLanded] = await Promise.all([w.sender.send(add(w)), second.send(add(w, OTHER_CID, second))]);
+  const mine = counts.map((account, i) => [account, i]).filter(([account]) => account === WALLET.toLowerCase()).map(([, i]) => i);
+  assert.equal(mine.length, 3);
+  assert.ok(counts.indexOf(other) < mine[2], 'the other runner\'s count is read before the third read of the first');
+  assert.equal(w.chain.transactions.get(landed.transactionHash).nonce, 0);
+  assert.equal(w.chain.transactions.get(otherLanded.transactionHash).nonce, 0);
+  assert.ok(w.clock.slept.includes(POLL_SECONDS));
+  assert.equal(requests(w), 2);
+});
+
+test('a read of the head\'s base fee that fails once on an entry of EIP-1559 is made again: one request', async () => {
+  const address = `0x${'b1'.repeat(20)}`;
+  const w = world({ entry: networkEntry('POLYGON', 'TESTNET'), chainId: 80002, baseFee: 30n * 10n ** 9n, address, tokenAddress: `0x${'c1'.repeat(20)}` });
+  let estimated = false;
+  let failed = false;
+  answering(w, (method) => {
+    if (method === 'eth_estimateGas') estimated = true;
+    if (method === 'eth_getBlockByNumber' && estimated && !failed) {
+      failed = true;
+      throw rpcError(-32005, 'the node is out of its request quota');
+    }
+  });
+  const landed = await w.sender.send(add(w));
+  assert.ok(failed);
+  assert.ok(landed.receipt !== null);
+  assert.equal(ours(w).length, 1);
+  assert.equal(requests(w), 1);
+});
+
+test('close() while the pending count or the head\'s base fee fails ends the send with ECError.CLOSED: nothing sent', async () => {
+  for (const failing of ['eth_getTransactionCount', 'eth_getBlockByNumber']) {
+    const address = `0x${'b1'.repeat(20)}`;
+    const w = world({ entry: networkEntry('POLYGON', 'TESTNET'), chainId: 80002, baseFee: 30n * 10n ** 9n, address, tokenAddress: `0x${'c1'.repeat(20)}` });
+    let estimated = false;
+    answering(w, (method, params) => {
+      if (method === 'eth_estimateGas') estimated = true;
+      if (estimated && method === failing && (failing !== 'eth_getTransactionCount' || params[1] === 'pending')) throw rpcError(-32005, 'the node is out of its request quota');
+    });
+    const end = w.clock.now() + 60;
+    w.sender.ended = () => w.clock.now() >= end;
+    await assert.rejects(w.sender.send(add(w)), (e) => e.code === ECError.CLOSED && e.message === 'The run has ended: nothing more is sent.', failing);
+    assert.deepEqual(w.chain.sent, [], failing);
+    assert.equal(requests(w), 0, failing);
+  }
 });
 
 test('two runners of one process on one wallet take two nonces: two requests', async () => {

@@ -8,7 +8,7 @@ import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { ECLog, ECStatus } from '../enums.js';
 import { POX_ABI } from '../contract/abi/poxAbi.js';
-import { CHAIN_POLL_SECONDS, NodeError, nodeErrorMessage } from '../chainReads.js';
+import { CHAIN_POLL_SECONDS, NodeError, isRevert, nodeErrorMessage } from '../chainReads.js';
 import { SendRefused } from '../sends.js';
 import { providerMessage } from '../utils.js';
 import { rpcError, revertError } from './helpers/chainStandIn.js';
@@ -73,7 +73,7 @@ test('a first hand-over that meets a node\'s error is told by the runner, and no
   assert.ok(w.events.some(([message, level]) => message === told && level === ECLog.WARNING));
 });
 
-test('a node\'s error answer is told apart from a revert and from a block a replica does not hold', async () => {
+test('a node\'s error answer is told apart from a revert and from a block a replica does not hold, and a revert from both (isRevert)', async () => {
   const w = runnerWorld();
   const reads = w.runner.chainReads();
   const contract = new ethers.Contract(w.pox.address, POX_ABI, w.provider);
@@ -104,6 +104,24 @@ test('a node\'s error answer is told apart from a revert and from a block a repl
     return answer(method, params, index);
   };
   await assert.rejects(reads.head(), (e) => e instanceof NodeError && e.read === 'the block latest' && e.nodeMessage === MESSAGE);
+  // A revert is a CALL_EXCEPTION with revert data or a node's answer that
+  // names one; a block the replica does not hold and another node's error
+  // are none.
+  const calls = [
+    [revertError('The order id does not exist'), true], [rpcError(-32000, 'execution reverted'), true],
+    [rpcError(-32015, 'VM execution error.', 'Reverted 0x08c379a0'), true], [rpcError(-32000, 'header not found'), false], [rpcError(-32005, MESSAGE), false]
+  ];
+  for (const [answered, reverts] of calls) {
+    w.chain.answer = (method, params, index) => {
+      if (method === 'eth_call') throw answered;
+      return answer(method, params, index);
+    };
+    const thrown = await w.provider.call({ to: w.pox.address, data: pox.encodeFunctionData('getOrderStatus', [7]) }).then(() => null, (e) => e);
+    assert.equal(thrown.code, 'CALL_EXCEPTION', answered.message);
+    assert.equal(isRevert(thrown), reverts, answered.message);
+  }
+  assert.equal(isRevert(ethers.makeError('missing revert data', 'CALL_EXCEPTION', { data: null, info: { error: new TypeError('Failed to fetch') } })), false);
+  assert.equal(isRevert(ethers.makeError('missing revert data', 'CALL_EXCEPTION', { data: null })), false);
   // A browser wallet relays a node's error under its own; a fetch that
   // failed carries no node's answer, relayed or not.
   const relayed = (data) => ethers.makeError('missing revert data', 'CALL_EXCEPTION', { data: null, info: { error: { code: -32603, message: 'Internal JSON-RPC error.', data } } });

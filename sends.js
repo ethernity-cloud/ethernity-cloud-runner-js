@@ -19,19 +19,26 @@
 //    reverts is refused only where the call reverts at that head too
 //    (SendRefused with the revert's reason); an estimate a replica behind
 //    answered says nothing, and it is made again at the next poll, as are an
-//    estimate no node answered and a read of the head that failed. Another
-//    error the node answers to the estimate is told (ESTIMATE_ANSWERED) and
-//    thrown as it is: nothing is sent.
+//    estimate no node answered and a read of the head that failed. The
+//    estimate and its replay revert only where the error is a CALL_EXCEPTION
+//    that carries revert data or whose node's answer names a revert
+//    (chainReads.isRevert): an answer of a block the answering replica does
+//    not hold is none. Another error the node answers to the estimate is
+//    told (ESTIMATE_ANSWERED) and thrown as it is: nothing is sent.
 // 2. Where the program holds the key (a signer with a signingKey), the nonce
-//    is chosen under a lock of the process for each chain and account: the
-//    larger of the wallet's pending count and one past the highest nonce of a
-//    send open there, so the runners of one program on one wallet take two
-//    nonces. The transaction is signed, and its hash and bytes kept, before
-//    the bytes are handed over with provider.send. Another signer (a browser
-//    wallet) gives a hash or an error: through sendUncheckedTransaction where
-//    it has it; an error whose info.sendTransactionHash is set is a hash. Its
-//    nonce is read from eth_getTransactionByHash once a node answers; until
-//    then the receipt and the effect alone decide.
+//    is chosen under the one lock of the process's nonces: the larger of the
+//    wallet's pending count and one past the highest nonce of a send open on
+//    the chain and the account, so the runners of one program on one wallet
+//    take two nonces. The read of the newest block's base fee for the fees
+//    and the pending count are made again every POLL_SECONDS while they
+//    fail, the run's end between two tries; the pause between two reads of
+//    the count is taken outside the lock. The transaction is signed, and its
+//    hash and bytes kept, before the bytes are handed over with
+//    provider.send. Another signer (a browser wallet) gives a hash or an
+//    error: through sendUncheckedTransaction where it has it; an error whose
+//    info.sendTransactionHash is set is a hash. Its nonce is read from
+//    eth_getTransactionByHash once a node answers; until then the receipt and
+//    the effect alone decide.
 // 3. Not taken, and only then an error of the send (SendRefused): the
 //    wallet's own refusal (ACTION_REJECTED), an estimate that reverts at the
 //    head too, the fee ceiling (FeeCeilingError), a hand-over no node
@@ -66,7 +73,7 @@
 //    the send. The wait ends where the run ends (`ended()`): an Error whose
 //    code is ECError.CLOSED, naming the hash handed over.
 import { ethers } from 'ethers';
-import { ChainReads, Clock, nodeErrorMessage } from './chainReads.js';
+import { ChainReads, Clock, isRevert, nodeErrorMessage } from './chainReads.js';
 import { ECError } from './enums.js';
 import { providerMessage } from './utils.js';
 
@@ -272,14 +279,30 @@ export class Sender {
     return [BigInt(this.entry.maxFeePerGasGwei) * 10n ** 9n, "the network's default"];
   }
 
+  // The newest block's base fee (null on a chain without one), its read
+  // made again every POLL_SECONDS while it fails, the run's end between two
+  // tries.
+  async headBaseFee() {
+    for (;;) {
+      this.ensureRunning();
+      try {
+        return (await this.reads.head()).baseFee;
+      } catch (error) {
+        // A read that fails decides nothing: it is made again.
+      }
+      await this.clock.sleep(POLL_SECONDS);
+    }
+  }
+
   // The fee fields of a send of a key the program holds: on a network whose
   // entry says EIP-1559 type 2, the priority fee and a maxFeePerGas of the
-  // base fee and a tenth of it, plus the priority fee, refused above the
-  // ceiling (FeeCeilingError); elsewhere the entry's gas price.
+  // base fee (`baseFee`, else the newest block's, headBaseFee) and a tenth
+  // of it, plus the priority fee, refused above the ceiling
+  // (FeeCeilingError); elsewhere the entry's gas price.
   async feeFields(baseFee = null) {
     if (!this.entry.eip1559) return { type: 0, gasPrice: this.entry.gasPriceWei };
     const [ceiling, source] = this.feeCeiling();
-    const base = baseFee ?? (await this.reads.head()).baseFee ?? 0n;
+    const base = baseFee ?? (await this.headBaseFee()) ?? 0n;
     const priority = BigInt(this.entry.priorityFeeGwei) * 10n ** 9n;
     const maxFeePerGas = (base * 11n) / 10n + priority;
     if (maxFeePerGas > ceiling) {
@@ -292,11 +315,13 @@ export class Sender {
   // before it. An estimate that reverts where the call reverts at that head
   // too is SendRefused; one whose call does not is made again at the next
   // poll, as are an estimate no node answered and a read of the head that
-  // failed. Another error the node answers to the estimate is told
-  // (ESTIMATE_ANSWERED) and thrown as it is: nothing is sent.
+  // failed. The estimate and its replay revert only where chainReads.isRevert
+  // holds: an answer of a block the answering replica does not hold, and an
+  // error that carries no node's answer, are none. Another error the node
+  // answers to the estimate is told (ESTIMATE_ANSWERED) and thrown as it is:
+  // nothing is sent.
   async estimate(send, call) {
     const from = await this.account();
-    const reverts = (error) => error.code === 'CALL_EXCEPTION' && nodeErrorMessage(error) === null;
     for (;;) {
       this.ensureRunning();
       let head = null;
@@ -315,11 +340,11 @@ export class Sender {
             this.told(ESTIMATE_ANSWERED(send.what, answered));
             throw estimated;
           }
-          if (reverts(estimated)) {
+          if (isRevert(estimated)) {
             try {
               await this.provider.call({ from, ...call, blockTag: head });
             } catch (reverted) {
-              if (reverts(reverted)) throw new SendRefused(send.what, providerMessage(reverted));
+              if (isRevert(reverted)) throw new SendRefused(send.what, providerMessage(reverted));
             }
           }
         }
@@ -334,16 +359,30 @@ export class Sender {
 
   // The largest of the pending count, `least` and one past the highest
   // nonce of a send open in this process on the chain and the account, kept
-  // open.
-  chooseNonce(least) {
-    return underNonceLock(async () => {
-      const pending = await this.reads.count(await this.account(), 'pending');
-      const held = OPEN.get(this.key()) || new Set();
-      OPEN.set(this.key(), held);
-      const nonce = Math.max(pending, least, ...[...held].map((n) => n + 1));
-      held.add(nonce);
-      return nonce;
-    });
+  // open, chosen under the lock of the nonces. A read of the pending count
+  // that fails is made again every POLL_SECONDS, the run's end between two
+  // tries; the pause is taken outside the lock, which is one for every chain
+  // and account of the process.
+  async chooseNonce(least) {
+    const account = await this.account();
+    for (;;) {
+      this.ensureRunning();
+      const nonce = await underNonceLock(async () => {
+        let pending;
+        try {
+          pending = await this.reads.count(account, 'pending');
+        } catch (error) {
+          return null;
+        }
+        const held = OPEN.get(this.key()) || new Set();
+        OPEN.set(this.key(), held);
+        const chosen = Math.max(pending, least, ...[...held].map((n) => n + 1));
+        held.add(chosen);
+        return chosen;
+      });
+      if (nonce !== null) return nonce;
+      await this.clock.sleep(POLL_SECONDS);
+    }
   }
 
   close(opened) {
