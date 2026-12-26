@@ -17,11 +17,12 @@ import {
   KEM_MLKEM768_X25519, aesGcmSeal, bytesToHex, concatBytes, decapsulate, encapsulate, hexToBytes, keySchedule, nonceOf, utf8Bytes
 } from '../suite2Crypto.js';
 import { cidPointer, unixfsCid } from '../ipfs.js';
-import { outputTagMessage, proofKey } from '../proofTags.js';
+import { outputRowDigest, outputTagMessage, proofKey } from '../proofTags.js';
 import { readOutputRow, foldHead } from '../sessionRows.js';
 import { OUTPUT_HEADER_BYTES, OUTPUT_OBJECT_MAX_BYTES, outputSealInfo, readOutputObject } from '../outputSeal.js';
 import { BACK_MAX_BYTES, openResult } from '../resultSeal.js';
-import { OBJECT_WAIT_SECONDS, PROGRAM_ENDED_TEXT, SESSION_ERROR_CODE_NAMES, programEnded, sessionCodeName } from '../session.js';
+import { resultDigestKey } from '../taskDigest.js';
+import { OBJECT_WAIT_SECONDS, PROGRAM_ENDED_TEXT, SESSION_ERROR_CODE_NAMES, endedNotice, programEnded, sessionCodeName } from '../session.js';
 
 const hex = (bytes) => `0x${bytesToHex(bytes)}`;
 const sha256Hex = (bytes) => `0x${createHash('sha256').update(bytes).digest('hex')}`;
@@ -122,7 +123,8 @@ const readings = async (t, f) => {
     'header-order-8': editedEnvelope((b) => be(b, 12, 8n, 8)),
     'chain-31338': stored0,
     'ct-bit': editedEnvelope((b) => { b[OUTPUT_HEADER_BYTES + ENC + 3] ^= 0x01; }),
-    'other-checksum': stored0
+    'other-checksum': stored0,
+    'plaintext-sha256': stored0
   };
   for (const r of v.rows) if (!(r.name in objects)) objects[r.name] = r.header ? await storedOf(r, publicKey, v.pox) : null;
   const read = [];
@@ -130,7 +132,9 @@ const readings = async (t, f) => {
     const object = objects[c.name];
     const order = { chainId: c.chainId, pox: v.pox, orderId: c.orderId, taskWallet: v.session.taskWallet };
     const row = await readOutputRow({ row: hexToBytes(c.row), position: c.position, key, order });
-    const opened = row.why ? null : await readOutputObject({ row, object, orderId: c.orderId, position: c.position, chainId: c.chainId, pox: v.pox, seed });
+    const opened = row.why ? null : await readOutputObject({
+      row, object, orderId: c.orderId, position: c.position, chainId: c.chainId, pox: v.pox, seed, key, taskWallet: v.session.taskWallet
+    });
     read.push({ c, object, read: row, opened });
   }
   return read;
@@ -140,7 +144,8 @@ test('every reading of output-seal.json vectors.readings, accepted and refused, 
   const f = fixtures(t);
   if (!f) return;
   const cases = await readings(t, f);
-  assert.equal(cases.length, 22);
+  assert.equal(cases.length, 23);
+  assert.deepEqual(cases.filter(({ c }) => c.expected.why === 'checksum').map(({ c }) => c.name), ['other-checksum', 'plaintext-sha256']);
   for (const { c, object, read, opened } of cases) {
     if (c.object === null) assert.equal(object, null, c.name);
     else assert.equal(sha256Hex(object), c.object.sha256, c.name);
@@ -164,7 +169,10 @@ test('an output\'s object read as result.txt fails its form (vectors.readings.as
   const { os, seed } = f;
   const o0 = os.vectors.rows.find((r) => r.name === 'output-0');
   const object = new TextEncoder().encode(o0.storedObject);
-  const got = await openResult(object, { cid: unixfsCid(object), orderId: 7, seed, chainId: 31337, pox: os.vectors.pox, field2: o0.sha256.slice(2) });
+  const got = await openResult(object, {
+    cid: unixfsCid(object), orderId: 7, seed, chainId: 31337, pox: os.vectors.pox, field2: o0.sha256.slice(2),
+    resultDigestKey: await resultDigestKey(specOrSkip(t, 'session-rows.json').suite2Session.challenge), taskWallet: os.vectors.session.taskWallet, code: null
+  });
   assert.deepEqual(got, os.vectors.readings.asResult.expected);
 });
 
@@ -194,13 +202,25 @@ test('an error row\'s code is named by the notices\' table, else by the task cod
   assert.equal(SESSION_ERROR_CODE_NAMES[os.writer.outsideCode], 'output-malformed');
   assert.equal(SESSION_ERROR_CODE_NAMES[handover.texts.notAnswered.code], 'not answered before the session ended');
   assert.equal(PROGRAM_ENDED_TEXT, os.notices.programEnded.text);
-  const ended = { status: 'error', code: 4, sha256: hexToBytes(os.notices.programEnded.sha256) };
-  assert.equal(sha256Hex(utf8Bytes(PROGRAM_ENDED_TEXT)), os.notices.programEnded.sha256);
+  const v = os.vectors;
+  const key = hexToBytes(v.session.proofKey);
+  const order = { chainId: v.chainId, pox: v.pox, orderId: v.orderId, taskWallet: v.session.taskWallet };
+  assert.deepEqual(os.notices.programEnded.vectors.map((x) => x.position), [0, 1, 8]);
+  for (const { position, digest } of os.notices.programEnded.vectors) {
+    assert.equal(hex(await outputRowDigest(key, order, position, utf8Bytes(PROGRAM_ENDED_TEXT))), digest, String(position));
+    const read = { why: null, status: 'error', code: 4, sha256: hexToBytes(digest) };
+    assert.equal(await endedNotice(read, key, order, position), true, String(position));
+    assert.equal(await endedNotice(read, key, order, position + 1), false, String(position));
+    assert.equal(await endedNotice({ ...read, status: 'ok' }, key, order, position), false, String(position));
+  }
+  const sha256Row = { why: null, status: 'error', code: 4, sha256: hexToBytes(sha256Hex(utf8Bytes(PROGRAM_ENDED_TEXT))) };
+  assert.equal(await endedNotice(sha256Row, key, order, 0), false);
+  const ended = { why: null, status: 'error', code: 4, programEnded: true };
   assert.equal(programEnded(ended), true);
   assert.equal(sessionCodeName(ended), 'program-ended');
-  assert.equal(sessionCodeName({ status: 'error', code: 4, sha256: new Uint8Array(32) }), 'BASE_EXCEPTION');
-  assert.equal(sessionCodeName({ status: 'error', code: 50, sha256: new Uint8Array(32) }), 'input-malformed');
-  assert.equal(sessionCodeName({ status: 'ok', code: 0, sha256: new Uint8Array(32) }), null);
+  assert.equal(sessionCodeName({ why: null, status: 'error', code: 4, programEnded: false }), 'BASE_EXCEPTION');
+  assert.equal(sessionCodeName({ why: null, status: 'error', code: 50, programEnded: false }), 'input-malformed');
+  assert.equal(sessionCodeName({ why: null, status: 'ok', code: 0, programEnded: false }), null);
 });
 
 test('a row whose object is not served yet waits with the rows after it, and is given as not served OBJECT_WAIT_SECONDS of chain time after it was found so', async (t) => {

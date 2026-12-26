@@ -246,7 +246,7 @@ test('a program that ended before its session opened ends awaitOutput and termin
     const w = await closing(t);
     if (!w) return;
     w.session.setTerminateEnded(terminates);
-    w.output(await w.row(0, { ack: NO_INPUT_ACK, status: 'error', code: 4, sha256: ethers.getBytes(ethers.sha256(ethers.toUtf8Bytes(PROGRAM_ENDED_TEXT))) }));
+    w.output(await w.row(0, { ack: NO_INPUT_ACK, status: 'error', code: 4, sha256: await w.digest(0, PROGRAM_ENDED_TEXT) }));
     w.mine();
     await assert.rejects(w.session.awaitOutput(w.handle(0), 60), (e) => e instanceof SessionError && e.reason === 'program-ended' && e.code === 4);
     assert.equal(Boolean(w.order().terminatedAt), terminates);

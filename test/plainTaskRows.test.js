@@ -110,7 +110,7 @@ test('a 39 over the limit of an answer on a plain order with rows is answerLate,
   const r = specOrSkip(t, 'result-fields.json');
   if (!r) return;
   const { answerLate } = r.v6.limits.texts;
-  const late = await plainOf(t, ROWS.slice(0, 1), { code: 39, text: answerLate.text });
+  const late = await plainOf(t, ROWS.slice(0, 1), { code: 39, text: answerLate.text, ownEnd: true });
   assert.equal(await late.w.runner.getOrderResult(late.record).then(() => null, (error) => error), null);
   const structured = late.w.runner.getStructuredResult();
   assert.deepEqual([structured.report.row, structured.report.sentAgain, structured.outputsCounted], ['answerLate', true, 1]);

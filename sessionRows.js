@@ -1,15 +1,19 @@
 // The rows of a suite-2 session (pox-smart-contract-litvm spec/session-rows.json,
 // spec/matching.md section 20): the start's attestation, read by its DER
 // signature, its length and its tag; output rows of version 2 (119 bytes),
-// read by their length, their version and their tag at their position; the
-// order's input rows, read as the trustedzone reads them; the runner's input
-// rows of version 2 (114 bytes, 0x03 first) with their checksum and their
-// tag, and its close row. No reader tests a row's signature: the PoX took it
-// over the row and the fold of the commits the row carries, which the
-// OutputRow log does not hold (signature.digestRule).
+// read by their length, their version and their tag at their position, each
+// carrying in its bytes 47 to 78 the output row's digest of its plaintext
+// (proofTags.outputRowDigest), which the reading of its object checks
+// (outputSeal.readOutputObject); the order's input rows, read as the
+// trustedzone reads them; the runner's input rows of version 2 (114 bytes,
+// 0x03 first) with the input row's digest of their plaintext
+// (proofTags.inputRowDigest) and their tag, and its close row. No reader
+// tests a row's signature: the PoX took it over the row and the fold of the
+// commits the row carries, which the OutputRow log does not hold
+// (signature.digestRule).
 import { ethers } from 'ethers';
 import jsrsasign from 'jsrsasign';
-import { beBytes, bytesToHex, concatBytes, readBe, sha256, utf8Bytes } from './suite2Crypto.js';
+import { beBytes, bytesToHex, concatBytes, readBe, utf8Bytes } from './suite2Crypto.js';
 import { inputTagMessage, outputTagMessage, startTagMessage, tag, tagVerifies } from './proofTags.js';
 
 export const OUTPUT_ROW_BYTES = 119;
@@ -119,15 +123,11 @@ export const startHead = ({ chainId, pox, orderId, taskWallet, attestation }) =>
 // A direction's head after `row`: keccak256(head || keccak256(row)).
 export const foldHead = (head, row) => ethers.keccak256(ethers.concat([head, ethers.keccak256(row)]));
 
-// The checksum of an input row of the runner, its bytes 17 to 48: the
-// SHA-256 of the input's plaintext `plaintext` (spec/session-rows.json
-// layouts.inputV2). It is computed here alone.
-export const inputChecksum = (plaintext) => sha256(plaintext);
-
 // The runner's input row of version 2: 0x03, seq (8), the order (8), the
-// checksum of the input's plaintext (32, inputChecksum), the pointer kind
-// and digest of its sealed object (1 and 32), and the row's tag (32): 114
-// bytes.
+// checksum, the input row's digest of the input's plaintext at its seq under
+// the order's proof key (32, proofTags.inputRowDigest; layouts.inputV2), the
+// pointer kind and digest of its sealed object (1 and 32), and the row's tag
+// (32): 114 bytes.
 export const inputRow = async ({ seq, checksum, kind, digest, key, order }) => {
   const fields = concatBytes(Uint8Array.of(INPUT_ROW_VERSION), beBytes(seq, 8), beBytes(order.orderId, 8), checksum, Uint8Array.of(kind), digest);
   return concatBytes(fields, await tag(key, inputTagMessage(order, fields)));

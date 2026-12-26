@@ -6,6 +6,7 @@
 // the CID Kubo's add gives its bytes (one raw block up to 262,144 bytes, else
 // a balanced UnixFS tree).
 import { cidPointer, unixfsCid } from './ipfs.js';
+import { outputRowDigest } from './proofTags.js';
 import { BACK_MAX_BYTES } from './resultSeal.js';
 import {
   AEAD_AES_256_GCM,
@@ -24,7 +25,6 @@ import {
   keySchedule,
   nonceOf,
   readBe,
-  sha256,
   suite2Label
 } from './suite2Crypto.js';
 
@@ -55,12 +55,15 @@ const formOk = (b) =>
 // sessionRows.js): `row` the row's fields (sessionRows
 // readOutputRow), `object` the bytes served under the row's pointer (null
 // where none were served), the order, the row's position, the chain and the
-// PoX, and the result key's `seed`. { why: null, plaintext } of an object
-// that opens; { why: null, plaintext: null } of a row with no object; else
-// { why } with the first test that fails: pointerKind, pointer (the bytes
-// served are not the object the row names: not an answer yet), hex, form,
-// orderId, position, lengths, aead, checksum.
-export const readOutputObject = async ({ row, object, orderId, position, chainId, pox, seed }) => {
+// PoX, the result key's `seed`, the order's proof key `key` and the task
+// wallet its start names. { why: null, plaintext } of an object that opens;
+// { why: null, plaintext: null } of a row with no object; else { why } with
+// the first test that fails: pointerKind, pointer (the bytes served are not
+// the object the row names: not an answer yet), hex, form, orderId,
+// position, lengths, aead, checksum (the row's bytes 47 to 78 are not the
+// output row's digest of the plaintext at its position, proofTags
+// outputRowDigest, compared as its 32 bytes).
+export const readOutputObject = async ({ row, object, orderId, position, chainId, pox, seed, key, taskWallet }) => {
   if (row.digest.every((b) => b === 0)) return { why: null, plaintext: null };
   if (row.kind !== 2 && row.kind !== 3) return { why: 'pointerKind' };
   const served = object === null ? null : cidPointer(unixfsCid(object));
@@ -83,6 +86,6 @@ export const readOutputObject = async ({ row, object, orderId, position, chainId
     plaintext = null;
   }
   if (plaintext === null) return { why: 'aead' };
-  if (!equalBytes(await sha256(plaintext), row.sha256)) return { why: 'checksum' };
+  if (!equalBytes(await outputRowDigest(key, { chainId, pox, orderId, taskWallet }, position, plaintext), row.sha256)) return { why: 'checksum' };
   return { why: null, plaintext };
 };

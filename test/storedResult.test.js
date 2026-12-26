@@ -175,11 +175,12 @@ const signedStored = async (result, key, chainId, to, orderId, rest, gasLimit = 
 
 test('the stored result above the bound is the agent\'s of 2769 bytes, read as any stored result', async (t) => {
   const a = agentOrSkip(t);
-  const v5 = specOrSkip(t, 'result-v5.json');
-  if (!a || !v5) return;
+  if (!a) return;
   const above = a.v.result.aboveBound;
-  const plain = v5.examples.plain.result.split(':');
-  const body = ['v6t', ...plain.slice(1, 13), `etny-cu-delivered-gflops=${'7'.repeat(above.digits)}`, ...plain.slice(14), '0', '0', '0', '0', '0', '30001190'].join(':');
+  // The session result's fields before its tag, field 13 padded with sevens.
+  const fields = a.v.result.session.result.split(':').slice(0, -1);
+  fields[13] = `etny-cu-delivered-gflops=${'7'.repeat(above.digits)}`;
+  const body = fields.join(':');
   const cid = a.v.result.session.resultTxtCid;
   const tagHex = bytesToHex(await tag(a.key, await resultTagMessage(a.order, utf8Bytes(body), pointerOf(cid))));
   const stored = await signedStored(`${body}:${tagHex}`, a.rows.session.taskWalletPrivateKey, a.order.chainId, a.order.pox, a.order.orderId, utf8Bytes(cid), (1n << BigInt(8 * above.gasLimitBytes)) - 1n);

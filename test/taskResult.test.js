@@ -6,11 +6,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import EthernityCloudRunner, { MONEY_BACK } from '../runner.js';
-import { ECLog, ECStatus, ZERO_CHECKSUM } from '../enums.js';
+import { ECLog, ECStatus } from '../enums.js';
 import { sha256 } from '../crypto.js';
 import * as ipfsClient from '../ipfs.js';
-import { hexToBytes } from '../suite2Crypto.js';
+import { bytesToHex, hexToBytes, utf8Bytes } from '../suite2Crypto.js';
 import { readSuitePrefix } from '../suitePrefix.js';
+import { requestDigest, requestDigestKey } from '../taskDigest.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import { API, Kubo } from './helpers/kubo.js';
@@ -109,7 +110,12 @@ test('a run on the chain ends telling where the unused escrow goes, whatever its
   }
 });
 
-test('an input dataset is stored sealed as an input of suite 2 and named with its sha256', async (t) => {
+// A request's client challenge of these tests' own.
+const CHALLENGE = 'c1'.repeat(32);
+// The input's digest of `text` under the request digest key of CHALLENGE.
+const inputDigest = async (text) => bytesToHex(await requestDigest(await requestDigestKey(CHALLENGE), 'input', utf8Bytes(text)));
+
+test('an input dataset is stored sealed as an input of suite 2 and named with its digest under the request digest key', async (t) => {
   const ks = specOrSkip(t, 'key-set.json');
   if (!ks) return;
   const kubo = new Kubo().install(t);
@@ -118,6 +124,7 @@ test('an input dataset is stored sealed as an input of suite 2 and named with it
   const runner = new EthernityCloudRunner('LOCAL');
   const record = {
     ...runner.newRecord({ inputData: 'the dataset' }),
+    clientChallenge: CHALLENGE,
     storage,
     terms: { fileMaxBytes: 104857600, settings: { allowLargeFiles: false } },
     chainId: 31337n,
@@ -128,18 +135,19 @@ test('an input dataset is stored sealed as an input of suite 2 and named with it
     trustedZone: { name: null, imageHash: null, certificate: null, keySet: { publicKey: hexToBytes(ks.vectors.images.trustedzone.publicKey), keyVersion: 1 } }
   };
   const metadata = await runner.getV3InputMedata(record);
-  assert.equal(metadata, `v4:${record.inputCid}:${sha256('the dataset')}`);
+  assert.equal(metadata, `v4:${record.inputCid}:${await inputDigest('the dataset')}`);
   assert.deepEqual(readSuitePrefix(metadata), { suite: 2, session: false });
   assert.match(record.inputCid, /^bafkrei[a-z2-7]{52}$/);
   assert.deepEqual([...kubo.files().keys()], [record.inputCid]);
 });
 
-test('no input, or a session, is the empty input metadata of suite 2', async () => {
+test('no input, or a session, is the empty input metadata of suite 2, the input\'s digest of the empty plaintext', async () => {
   const runner = new EthernityCloudRunner('LOCAL');
-  const task = runner.newRecord();
-  assert.equal(await runner.getV3InputMedata(task), `v4::${ZERO_CHECKSUM}`);
-  const session = runner.newRecord({ inputData: 'ignored by a session', session: true });
-  assert.equal(await runner.getV3InputMedata(session), `v4s::${ZERO_CHECKSUM}`);
+  const empty = await inputDigest('');
+  const task = { ...runner.newRecord(), clientChallenge: CHALLENGE };
+  assert.equal(await runner.getV3InputMedata(task), `v4::${empty}`);
+  const session = { ...runner.newRecord({ inputData: 'ignored by a session', session: true }), clientChallenge: CHALLENGE };
+  assert.equal(await runner.getV3InputMedata(session), `v4s::${empty}`);
   assert.deepEqual(readSuitePrefix(await runner.getV3InputMedata(session)), { suite: 2, session: true });
   assert.equal(session.inputCid, '');
 });

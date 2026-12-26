@@ -46,10 +46,42 @@ export const ANSWER_LATE = 'SESSION_RELAY_FAULT: a finished answer was not on th
 export const INPUT_LATE = 'SESSION_RELAY_FAULT: session input <p> was not delivered within the limit.';
 export const ANSWER_UNREAD = 'CHAIN_UNAVAILABLE: the limit of a finished answer passed while the chain was not read.';
 export const INPUT_UNREAD = 'CHAIN_UNAVAILABLE: the limit of session input <p> passed while the chain was not read.';
+// The text of a 47 of a read of the chain that no attempt answered, and of a
+// 32 of a challenge that holds no result key (result-fields.json
+// v6t.field2.fixedTexts).
+export const READ_UNANSWERED = 'CHAIN_UNAVAILABLE: a read of the chain was not answered by the leave point; the task is not run.';
+export const NO_RESULT_KEY_TEXT = 'CONFIG_ERROR: the challenge of a suite-2 order holds no result key of the form; the task is not run.';
 // The input rows of a session a field 2 is held to by position: the first
 // 1,024, the rows the validators' members read and no more
 // (result-fields.json v6.membersChecks.rowBound, v6.limits.textsRule).
 export const INPUT_ROW_BOUND = 1024;
+// The fixed texts of the trustedzone's own ends (result-fields.json
+// v6t.field2.fixedTexts), in the file's order: { code, text }, or
+// { code, form } of a text that names an input row's position <p>. Field 2
+// of a result over one of them, where the trustedzone itself ended the order
+// under its code, is the SHA-256 of the text; of every other result the
+// result's digest under the result digest key (taskDigest.resultDigest).
+export const FIXED_TEXTS = Object.freeze([
+  ...RUN_TEXTS.map((text) => ({ code: 62, text })),
+  { code: 39, text: ANSWER_LATE },
+  { code: 39, form: INPUT_LATE },
+  { code: 47, text: ANSWER_UNREAD },
+  { code: 47, form: INPUT_UNREAD },
+  { code: 47, text: READ_UNANSWERED },
+  { code: 32, text: NO_RESULT_KEY_TEXT }
+].map((entry) => Object.freeze(entry)));
+
+// Whether `text` is the text of an entry of FIXED_TEXTS under the task code
+// `code`, or an entry's form under `code` with <p> a plain decimal ("0", or
+// a digit 1 to 9 followed by digits) below INPUT_ROW_BOUND.
+export const fixedTextOf = (code, text) => FIXED_TEXTS.some((entry) => {
+  if (entry.code !== code) return false;
+  if (entry.text !== undefined) return text === entry.text;
+  const [before, after] = entry.form.split('<p>');
+  if (text.length < before.length + after.length || !text.startsWith(before) || !text.endsWith(after)) return false;
+  const position = text.slice(before.length, text.length - after.length);
+  return /^(0|[1-9][0-9]*)$/.test(position) && BigInt(position) < BigInt(INPUT_ROW_BOUND);
+});
 // The codes of a failure of the program or of its request that is paid.
 const range = (from, to) => Array.from({ length: to - from + 1 }, (_, i) => from + i);
 export const PROGRAM_CODES = [...range(1, 8), ...range(21, 32), 35, 36, 38, 60];
@@ -143,8 +175,8 @@ export const limitText = (field2, [answer, form], inputs) => {
 // its stored result that fails (null: none); `code` its task code; `slClass`
 // field 17 (null where it states none, read as a developer's securelock);
 // `run` field 20 (a bigint, or storedResult.runBlock's { invalid }); `field2`
-// the SHA-256 of its text; `inputs` field 8; `unsafe` whether the network is
-// an -unsafe one. Null for a code without a row.
+// field 2 of its result string; `inputs` field 8; `unsafe` whether the
+// network is an -unsafe one. Null for a code without a row.
 export const rowOf = (reading, code, slClass, run, field2, inputs, unsafe) => {
   if (reading !== null) {
     if (unsafe && WAIVED_TESTS.includes(reading)) return ROWS_BY_NAME.waived;

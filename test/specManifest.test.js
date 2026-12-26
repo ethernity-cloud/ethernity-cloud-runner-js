@@ -22,7 +22,7 @@ const RUNNER_FILES = [
   'reserved-prefixes.json', 'session-rows.json', 'runner-terms.json', 'ledger.json', 'output-seal.json',
   'agent-objects.json', 'contract-blocks.json', 'challenge-line.json', 'challenge-binding.json', 'challenge-blob.json',
   'key-set.json', 'suite2-envelope.json', 'proof-tags.json', 'result-seal.json', 'execution-spec.json',
-  'verdict-word.json', 'gas-table.json', 'handover.json', 'result-v5.json', 'session-commits.json'
+  'verdict-word.json', 'gas-table.json', 'handover.json', 'capability-record.json', 'result-v5.json', 'session-commits.json'
 ];
 // The consumer's cell of the README's table that names the runners.
 const RUNNERS_ROW = '| ethernity-cloud-runner-py, ethernity-cloud-runner-js |';

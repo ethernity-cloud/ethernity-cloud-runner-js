@@ -2,10 +2,11 @@
 // suite-2 key as an envelope of kind 0x04 naming the order, added to the
 // caller's own IPFS API under the CID the runner gives its bytes before its
 // row is sent, and its input row of version 2 (114 bytes, 0x03, the seq the
-// enclave expects, the order, the checksum of its plaintext, the pointer of
-// its sealed object and the tag under the order's proof key and the start's
-// task wallet) sent through the runner's sender; the handle the order and
-// the row's position; what refuses an input before anything is sent. The
+// enclave expects, the order, the input row's digest of its plaintext at its
+// seq, the pointer of its sealed object and the tag under the order's proof
+// key and the start's task wallet) sent through the runner's sender; the
+// handle the order and the row's position; what refuses an input before
+// anything is sent. The
 // chain is the stand-in (test/helpers/sessionWorld.js), its PoX's addInput
 // the contract's; the API is the Kubo stand-in (kubo.js).
 import { test } from 'node:test';
@@ -21,8 +22,8 @@ import { bytesToHex, hexToBytes, readBe, sha256, utf8Bytes } from '../suite2Cryp
 import {
   DEFAULT_MESSAGE_MAX_BYTES, EthernityCloudSession, MAX_SESSION_MESSAGES, NO_INPUT_STORAGE, SEND_CUTOFF_SECONDS, SESSION_BYTES, SessionError, sizeText
 } from '../session.js';
-import { inputRow, inputChecksum } from '../sessionRows.js';
-import { inputTagMessage, proofKey, tagVerifies } from '../proofTags.js';
+import { inputRow } from '../sessionRows.js';
+import { inputRowDigest, inputTagMessage, proofKey, tagVerifies } from '../proofTags.js';
 
 // A started session of suite2Session's start, its trustedzone's key set
 // key-set.json's trustedzone image's, admitting `admitted` rows.
@@ -73,7 +74,7 @@ test('an input is sealed as kind 0x04 for its order, added to the caller\'s API 
     assert.equal(row[0], 0x03);
     assert.equal(readBe(row, 1, 8), BigInt(seq));
     assert.equal(readBe(row, 9, 8), BigInt(w.sr.orderId));
-    assert.equal(bytesToHex(row.subarray(17, 49)), bytesToHex(await inputChecksum(utf8Bytes(text))));
+    assert.equal(bytesToHex(row.subarray(17, 49)), bytesToHex(await inputRowDigest(w.key, w.order, seq, utf8Bytes(text))));
     assert.equal(row[49], 2);
     const cid = ipfs.pointerCid(2, row.subarray(50, 82));
     const envelope = files.get(cid);
@@ -86,6 +87,18 @@ test('an input is sealed as kind 0x04 for its order, added to the caller\'s API 
   const another = await EthernityCloudSession.create(w.runner, w.record);
   assert.deepEqual(await another.sendInput('third'), { orderId: w.sr.orderId, position: 2 });
   assert.equal(readBe(w.rows()[2], 1, 8), 2n, 'a handle made later writes the seq after the order\'s rows');
+});
+
+test('an input row\'s checksum is the input row\'s digest of its text at its seq: the same text at another seq has another', async (t) => {
+  const w = await inputSession(t);
+  if (!w) return;
+  await w.session.sendInput('the same text');
+  await w.session.sendInput('the same text');
+  const [first, second] = w.rows();
+  for (const [seq, row] of [[0, first], [1, second]]) {
+    assert.equal(bytesToHex(row.subarray(17, 49)), bytesToHex(await inputRowDigest(w.key, w.order, seq, utf8Bytes('the same text'))), String(seq));
+  }
+  assert.notEqual(bytesToHex(first.subarray(17, 49)), bytesToHex(second.subarray(17, 49)));
 });
 
 test('an input of 260,432 bytes is one raw block (kind 2); one byte more is a UnixFS tree (kind 3)', async (t) => {
@@ -158,7 +171,7 @@ test('past MAX_SESSION_MESSAGES inputs of the order, counted over its rows, noth
   const w = await inputSession(t, { admitted: MAX_SESSION_MESSAGES + 4 });
   if (!w) return;
   for (let seq = 0; seq < MAX_SESSION_MESSAGES; seq += 1) {
-    w.input(await inputRow({ seq, checksum: await inputChecksum(utf8Bytes(`input ${seq}`)), kind: 2, digest: await sha256(utf8Bytes(`object ${seq}`)), key: w.key, order: w.order }));
+    w.input(await inputRow({ seq, checksum: await inputRowDigest(w.key, w.order, seq, utf8Bytes(`input ${seq}`)), kind: 2, digest: await sha256(utf8Bytes(`object ${seq}`)), key: w.key, order: w.order }));
   }
   w.mine();
   await assert.rejects(w.session.sendInput('one more'), (e) => e instanceof SessionError && /holds its 256 messages/.test(e.message));

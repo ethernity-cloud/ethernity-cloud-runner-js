@@ -14,9 +14,8 @@ import { API, CAT, Kubo } from './kubo.js';
 import { EthernityCloudSession } from '../../session.js';
 import { cidv1Raw } from '../../ipfs.js';
 import { imageString, inputString } from '../../suitePrefix.js';
-import { ZERO_CHECKSUM } from '../../enums.js';
 import { beBytes, concatBytes, utf8Bytes } from '../../suite2Crypto.js';
-import { outputTagMessage, proofKey, tag } from '../../proofTags.js';
+import { outputRowDigest, outputTagMessage, proofKey, tag } from '../../proofTags.js';
 import { OUTPUT_STATUS } from '../../sessionRows.js';
 
 export const NODE = ethers.getAddress(`0x${'22'.repeat(20)}`);
@@ -43,7 +42,7 @@ export const sessionWorld = async (t, {
   await w.runner.initializeStorage(API);
   const now = w.chain.blocks[w.chain.head].timestamp;
   const { state } = w.pox;
-  const strings = [imageString(IMAGE_CID, TRUSTEDZONE, COMPOSE_CID, CHALLENGE_CID), `v4:${CHALLENGE_CID}:${'0'.repeat(64)}`, inputString({ checksum: ZERO_CHECKSUM, session: true }), ''];
+  const strings = [imageString(IMAGE_CID, TRUSTEDZONE, COMPOSE_CID, CHALLENGE_CID), `v4:${CHALLENGE_CID}:${'0'.repeat(64)}`, inputString({ checksum: '1'.repeat(64), session: true }), ''];
   w.chain.actions.push((ctx) => {
     state.requests.push({
       owner: WALLET.toLowerCase(), hours, status: 1, escrow: 10n ** 18n, taken: 0n, createdAt: ctx.timestamp, createdBlock: ctx.block, session: true,
@@ -76,6 +75,9 @@ export const sessionWorld = async (t, {
   // and `sha256`, tagged under the proof key of the vectors' challenge.
   const key = await proofKey(sr.suite2Session.challenge);
   const order = { chainId: sr.chainId, pox: sr.pox, orderId, taskWallet: sr.session.taskWallet };
+  // The output row's digest of `text` at `position` under that key and the
+  // order's head.
+  w.digest = (position, text) => outputRowDigest(key, order, position, utf8Bytes(text));
   w.row = async (position, { ack, status = 'ok', code = 0, sha256 = new Uint8Array(32) }) => {
     const fields = concatBytes(Uint8Array.of(0x02), beBytes(ack, 8), Uint8Array.of(STATUS[status]), beBytes(code, 4), Uint8Array.of(2), new Uint8Array(32), sha256, beBytes(1200 + position, 8));
     return concatBytes(fields, await tag(key, outputTagMessage(order, position, fields)));

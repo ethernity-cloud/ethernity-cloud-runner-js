@@ -9,20 +9,19 @@
 // result names, until two hours of chain time after the result.
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
 import { ethers } from 'ethers';
 import { POX } from './helpers/runnerWorld.js';
 import { API, CAT, Kubo } from './helpers/kubo.js';
-import { resultString, signedStored, storedOf, taskKey } from './helpers/resultStandIn.js';
+import { field2Of, resultString, signedStored, storedOf, taskKey } from './helpers/resultStandIn.js';
 import { CHAIN, at, newKeys, orderOf, posts } from './helpers/orderWorld.js';
-import { runOf, worldOrSkip } from './helpers/flowWorld.js';
+import { CODE, OPTIONS, runOf, worldOrSkip } from './helpers/flowWorld.js';
 import { ECLog, ECStatus } from '../enums.js';
 import { ETHERNITY_GATEWAY, PUBLIC_GATEWAY, Storage, unixfsCid } from '../ipfs.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
-import { utf8Bytes } from '../suite2Crypto.js';
-import { NO_RESULT_KEY, NO_RESULT_KEY_TEXT, NO_RESULT_TEXT, NOT_SERVED, RESULT_READ_SECONDS, STARTED } from '../runner.js';
-
-const sha256Hex = (data) => createHash('sha256').update(data).digest('hex');
+import { bytesToHex, utf8Bytes } from '../suite2Crypto.js';
+import { requestDigest, requestDigestKey } from '../taskDigest.js';
+import { NO_RESULT_KEY_TEXT } from '../resultReport.js';
+import { NO_RESULT_KEY, NO_RESULT_TEXT, NOT_SERVED, RESULT_READ_SECONDS, STARTED } from '../runner.js';
 
 after(() => configureResultKeyStore());
 beforeEach(() => configureResultKeyStore({ store: new MemoryResultKeyStore() }));
@@ -94,7 +93,7 @@ test('a text no endpoint serves is asked for two hours of chain time and the cod
 test('a text that does not open is told with its test and the code stands', async (t) => {
   const { w, record, keys } = await orderOf(t);
   const { resultTxt, cid } = await storedOf(newKeys(), 0, CHAIN, POX);
-  const result = await resultString({ keys, orderId: 0, chainId: CHAIN, pox: POX, code: 0, textSha256: sha256Hex('Hello, World!'), cid });
+  const result = await resultString({ keys, orderId: 0, chainId: CHAIN, pox: POX, code: 0, field2: await field2Of(keys, 0, CHAIN, POX, 'Hello, World!'), cid });
   await posts(w, keys, { stored: await signedStored(result, taskKey(keys.clientChallenge), CHAIN, POX, 0, cid) });
   w.kubo.serve(CAT, cid, resultTxt);
   const read = await w.runner.getResultFromOrder(record);
@@ -104,9 +103,18 @@ test('a text that does not open is told with its test and the code stands', asyn
   assert.equal(read.resultNote, 'its result.txt does not open (aead)');
 });
 
+test('a text whose field 2 is its SHA-256 and not its digest under the result digest key does not open (checksum), and the code stands', async (t) => {
+  const { w, record, keys } = await orderOf(t);
+  const { resultTxt, cid } = await posts(w, keys, { ownEnd: true });
+  w.kubo.serve(CAT, cid, resultTxt);
+  const read = await w.runner.getResultFromOrder(record);
+  assert.deepEqual([read.resultReading, read.resultTaskCodeInt, read.result, read.resultValue], [null, 0, null, null]);
+  assert.equal(read.resultNote, 'its result.txt does not open (checksum)');
+});
+
 test('a result that names no object is told by its code', async (t) => {
   const first = await orderOf(t);
-  await posts(first.w, first.keys, { code: 32, text: NO_RESULT_KEY_TEXT, storedObject: false });
+  await posts(first.w, first.keys, { code: 32, text: NO_RESULT_KEY_TEXT, storedObject: false, ownEnd: true });
   const read = await first.w.runner.getResultFromOrder(first.record);
   assert.deepEqual([read.resultTaskCodeInt, read.resultValue, read.resultNote], [32, null, NO_RESULT_KEY]);
   assert.deepEqual(first.w.kubo.asked, []);
@@ -175,6 +183,19 @@ test('a run reads its order\'s result', async (t) => {
   const cid = [...w.kubo.served.get(CAT).keys()][0];
   assert.equal(w.kubo.asked[0], `${CAT}?arg=${cid}`);
   assert.equal(w.runner.getStructuredResult().resultReading, null);
+});
+
+test('a run\'s request strings hold the payload\'s and the input\'s digest under the request digest key of its own challenge, and its result opens', async (t) => {
+  const w = await worldOrSkip(t);
+  if (!w) return;
+  w.result = { code: 0, text: 'hello' };
+  assert.equal(await runOf(w, { options: { ...OPTIONS, inputData: 'the dataset' } }), null);
+  assert.equal(await w.runner.getResult(), 'hello');
+  const key = await requestDigestKey(w.records[0].clientChallenge);
+  const [, payload, input] = w.pox.state.requests[0].strings;
+  assert.equal(payload.split(':')[2], bytesToHex(await requestDigest(key, 'payload', utf8Bytes(CODE))));
+  assert.equal(input.split(':')[2], bytesToHex(await requestDigest(key, 'input', utf8Bytes('the dataset'))));
+  assert.equal(input.split(':')[1], w.records[0].inputCid);
 });
 
 test('one round asks each endpoint once in its order and holds the bytes to the CID', async (t) => {

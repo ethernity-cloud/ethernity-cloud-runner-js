@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { ethers } from 'ethers';
 import EthernityCloudRunner, { LIST_REQUESTS_EXTRA_HOURS } from '../runner.js';
-import { ECAddress, ZERO_CHECKSUM } from '../enums.js';
+import { ECAddress } from '../enums.js';
 import { ORDER_CANCELED, ORDER_OPEN, REQUEST_AVAILABLE, REQUEST_BOOKED, REQUEST_CANCELED } from '../requestTerms.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 import { pointerCid } from '../ipfs.js';
@@ -23,6 +23,9 @@ import { specOrSkip } from './helpers/litvmSpec.js';
 
 const OTHER = ethers.getAddress(`0x${'44'.repeat(20)}`);
 const rawCid = (text) => pointerCid(2, createHash('sha256').update(text).digest());
+// A checksum's place in the strings of a request the test adds, whose value
+// nothing reads.
+const FILLER = '1'.repeat(64);
 
 beforeEach(() => configureResultKeyStore({ store: new MemoryResultKeyStore() }));
 after(() => configureResultKeyStore());
@@ -42,7 +45,7 @@ const listingWorld = async (t) => {
 // A request of `owner` the test adds in the next block, mined, with
 // `strings` and no escrow.
 const addRequest = (w, owner = WALLET, strings = null) => {
-  const given = strings || [`v3:QmImage:tz:QmCompose:${rawCid('other')}:`, `v4::${ZERO_CHECKSUM}`, `v4::${ZERO_CHECKSUM}`, ''];
+  const given = strings || [`v3:QmImage:tz:QmCompose:${rawCid('other')}:`, `v4::${FILLER}`, `v4::${FILLER}`, ''];
   w.chain.actions.push((ctx) => {
     const { requests } = w.pox.state;
     const id = requests.length;
@@ -139,7 +142,7 @@ test('the default hours are the longest order and a day', async (t) => {
 test("a session's request is told, and one whose keys the store does not hold is told so", async (t) => {
   const w = await listingWorld(t);
   if (!w) return;
-  addRequest(w, WALLET, [`v3:QmImage:tz:QmCompose:${rawCid('session')}:`, `v4::${ZERO_CHECKSUM}`, `v4s::${ZERO_CHECKSUM}`, '']);
+  addRequest(w, WALLET, [`v3:QmImage:tz:QmCompose:${rawCid('session')}:`, `v4::${FILLER}`, `v4s::${FILLER}`, '']);
   later(w, 60);
   const [entry] = await listed(w, { hours: 1 });
   assert.deepEqual([entry.session, entry.keysHeld], [true, false]);

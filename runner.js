@@ -10,7 +10,8 @@ import {
   READ_RETRY_MS
 } from './utils.js';
 import { sha256 } from './crypto.js';
-import { utf8Bytes } from './suite2Crypto.js';
+import { bytesToHex, utf8Bytes } from './suite2Crypto.js';
+import { requestDigest, requestDigestKey, resultDigestKey } from './taskDigest.js';
 import { KIND, challengeLine, challengeLineRefs, sealEnvelope } from './suite2Envelope.js';
 import { challengeBlob } from './challengeBlob.js';
 import { RESULT_TXT_MAX_BYTES, newResultKey, openResult } from './resultSeal.js';
@@ -22,7 +23,7 @@ import { imageString, inputString, payloadString, readSuitePrefix, reservedPrefi
 import {
   OUTPUTS_FIELD, OUTPUT_HEAD_FIELD, PLAIN_STATUS, SESSION_STATUS_FIELD, fieldRefusal, readResult, runBlock, statedRows
 } from './storedResult.js';
-import { ROWS_BY_NAME, rowOf, told } from './resultReport.js';
+import { NO_RESULT_KEY_TEXT, ROWS_BY_NAME, rowOf, told } from './resultReport.js';
 import { resolveWalletContext } from './walletContext.js';
 import { NoStateRegistry, StateRegistry, keyHash, registryAddress } from './stateRegistry.js';
 import { MAX_ENTRIES, REFUSED, REPLACED, SAVED, entryRefusal, standingOf, versionOf, walletRefusal } from './resultStates.js';
@@ -33,7 +34,6 @@ import {
   ECEvent,
   ECStatus,
   ECLog,
-  ZERO_CHECKSUM,
   ECAddress,
   ECError,
   ECNetworkTable,
@@ -184,12 +184,12 @@ const cachedStands = (entry, state) => (entry.cid && state.cid ? entry.cid === s
 // How long, in chain time from the result's time (orderResultAt), its
 // result.txt is asked for; after it the result is given with its code alone.
 export const RESULT_READ_SECONDS = 7200;
-// The text the trustedzone signs under code 32 where the challenge holds no
-// result key of the form (spec challenge-blob.json trustedzone.texts
-// noResultKey), and what the runner tells of such a result; what it tells of
-// another result that names no object.
-export const NO_RESULT_KEY_TEXT = 'CONFIG_ERROR: the challenge of a suite-2 order holds no result key of the form; the task is not run.';
-export const NO_RESULT_KEY = 'The challenge of this request holds no result key: a defect of the request.';
+// What the runner tells of a result under code 32 over
+// resultReport.NO_RESULT_KEY_TEXT, the text the trustedzone signs where the
+// challenge holds no result key of the form (spec challenge-blob.json
+// trustedzone.texts noResultKey); what it tells of another result that names
+// no object.
+export const NO_RESULT_KEY ='The challenge of this request holds no result key: a defect of the request.';
 export const NO_RESULT_TEXT = 'the node stored no result text';
 export const NOT_SERVED = (order) => `its result.txt was not served within ${RESULT_READ_SECONDS} s of chain time after the result: the result is given with its code, and attachTask(${order}) reads it later`;
 export const STARTED = "The node's enclave has started.";
@@ -1979,28 +1979,34 @@ class EthernityCloudRunner extends EventTarget {
     return imageString(record.secureLock.imageHash, record.trustedZone.name, record.secureLock.compose, cid);
   }
 
-  // The payload string, v4:<CID>:<SHA-256 of the code>, the code sealed as a
-  // payload (kind 0x02).
+  // The payload string, v4:<CID>:<the payload's digest>, the code sealed as
+  // a payload (kind 0x02); the digest is the request's digest of the bytes
+  // sealRequestFile seals under the request digest key of the record's
+  // client challenge (taskDigest.requestDigest), derived here and held
+  // nowhere.
   async getV3CodeMetadata(record, code) {
-    const scriptChecksum = sha256(code);
+    const digest = await requestDigest(await requestDigestKey(record.clientChallenge), 'payload', utf8Bytes(String(code)));
     record.codeCid = await this.sealRequestFile(record, code, KIND.payload);
     this.dispatchECEvent(`Sealed code: ${record.codeCid}`);
-    return payloadString(record.codeCid, scriptChecksum);
+    return payloadString(record.codeCid, bytesToHex(digest));
   }
 
-  // The input string: v4s::<SHA-256 of nothing> for a session, which takes
-  // its inputs as rows; v4::<SHA-256 of nothing> for a task without an input
-  // dataset; else v4:<CID>:<SHA-256 of the input>, the dataset sealed as an
-  // input (kind 0x03). ZERO_CHECKSUM is the SHA-256 of the empty input.
+  // The input string: v4s::<the input's digest of the empty plaintext> for a
+  // session, which takes its inputs as rows; v4::<the same> for a task
+  // without an input dataset; else v4:<CID>:<the input's digest>, the dataset
+  // sealed as an input (kind 0x03). The digest is the request's digest under
+  // the request digest key of the record's client challenge
+  // (taskDigest.requestDigest), derived here and held nowhere.
   async getV3InputMedata(record) {
+    const key = await requestDigestKey(record.clientChallenge);
     if (record.session || !record.inputData) {
       record.inputCid = '';
-      return inputString({ checksum: ZERO_CHECKSUM, session: record.session });
+      return inputString({ checksum: bytesToHex(await requestDigest(key, 'input', new Uint8Array(0))), session: record.session });
     }
-    const inputChecksum = sha256(record.inputData);
+    const digest = await requestDigest(key, 'input', utf8Bytes(String(record.inputData)));
     record.inputCid = await this.sealRequestFile(record, record.inputData, KIND.input);
     this.dispatchECEvent(`Sealed input: ${record.inputCid}`);
-    return inputString({ cid: record.inputCid, checksum: inputChecksum });
+    return inputString({ cid: record.inputCid, checksum: bytesToHex(digest) });
   }
 
   // The keys of `record`'s request (keysOf), null where none is kept or the
@@ -2235,8 +2241,12 @@ class EthernityCloudRunner extends EventTarget {
   // of the request is asked for it in rounds CHAIN_POLL_SECONDS apart
   // (ipfs.Storage.getFileContent: the caller's own API, the network's
   // gateway, the public one), each round's answer held to the CID, until
-  // RESULT_READ_SECONDS of chain time after `resultAt` (NOT_SERVED); bytes
-  // that do not open are told with the reader's test they fail.
+  // RESULT_READ_SECONDS of chain time after `resultAt` (NOT_SERVED); its
+  // field 2 is held to the result digest key of `keys`' client challenge
+  // with the task wallet the stored transaction's signer, and to a fixed text
+  // only under the task code of a stored result every test of which stands
+  // (`reading.why` null); bytes that do not open are told with the reader's
+  // test they fail.
   async resultText(reads, reading, keys, record, resultAt, fields) {
     if (reading.cid === null) {
       if (reading.code === 32n && fields.length > 2 && fields[2] === sha256(NO_RESULT_KEY_TEXT, true)) return [null, NO_RESULT_KEY];
@@ -2251,7 +2261,8 @@ class EthernityCloudRunner extends EventTarget {
       if (content !== null) {
         this.progress = ECEvent.VERIFYING;
         const opened = await openResult(content, {
-          cid: reading.cid, orderId: record.orderId, seed: keys.seed, chainId: record.chainId, pox: record.pox, field2: fields.length > 2 ? fields[2] : ''
+          cid: reading.cid, orderId: record.orderId, seed: keys.seed, chainId: record.chainId, pox: record.pox, field2: fields.length > 2 ? fields[2] : '',
+          resultDigestKey: await resultDigestKey(keys.clientChallenge), taskWallet: reading.read.signer, code: reading.why === null ? Number(reading.code) : null
         });
         return opened.why === null ? [opened.result, null] : [null, `its result.txt does not open (${opened.why})`];
       }
@@ -2864,11 +2875,11 @@ class EthernityCloudRunner extends EventTarget {
 
   // The CID of the request's payload (kind 0x02) or input (0x03), sealed to
   // the trustedzone's suite-2 key bound to the request's account, chain, PoX
-  // and challenge, through the storage of `record`'s request; nothing of it
-  // is held in the held cache. A sealed file above the bound of a file the
-  // terms read (checkTerms) is refused before it is stored,
-  // requestTerms.LARGE_FILE its text, unless options.allowLargeFiles, where
-  // that text is told and record.largeFiles is set.
+  // and challenge, through the storage of `record`'s request. A sealed file
+  // above the bound of a file the terms read (checkTerms) is refused before
+  // it is stored, requestTerms.LARGE_FILE its text, unless
+  // options.allowLargeFiles, where that text is told and record.largeFiles
+  // is set.
   async sealRequestFile(record, plaintext, kind) {
     const envelope = await sealEnvelope({
       kind,

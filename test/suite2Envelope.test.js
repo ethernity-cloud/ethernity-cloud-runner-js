@@ -11,6 +11,7 @@ import { labelAccount, labelBytes } from './helpers/labelBytes.js';
 import { cidv1Raw } from '../ipfs.js';
 import { KEM_MLKEM1024_P384, bytesToHex, encapsulate, hexToBytes, keySchedule, readBe, sha256, utf8Bytes } from '../suite2Crypto.js';
 import { KIND, challengeLine, challengeLineRefs, envelopeHeader, sealEnvelope, sealInfo } from '../suite2Envelope.js';
+import { requestDigest, requestDigestKey } from '../taskDigest.js';
 
 const hex = (bytes) => `0x${bytesToHex(bytes)}`;
 const randomnessOf = (label) => labelBytes('suite2-envelope', `${label} randomness`, 80);
@@ -91,7 +92,7 @@ test('the payload bound to the account, chain, PoX and challenge: vectors.payloa
   assert.equal(account, f.v.accounts.customer);
   const challengeDigest = hexToBytes(f.v.challenge.challengeDigest);
   const plaintext = labelBytes('suite2-envelope', 'payload', 1024);
-  assert.equal(bytesToHex(await sha256(plaintext)), p.checksum);
+  assert.equal(bytesToHex(await requestDigest(await requestDigestKey(f.v.challenge.plaintext), 'payload', plaintext)), p.checksum);
   const header = envelopeHeader({ kind: KIND.payload, keyVersion: f.keyVersion, orderId: 0, ctLen: plaintext.length + 16 });
   const info = sealInfo({ chainId: f.chainId, pox: f.pox, header, account, challengeDigest });
   assert.equal(hex(info), p.info);

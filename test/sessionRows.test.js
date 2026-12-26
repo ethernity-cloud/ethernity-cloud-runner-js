@@ -12,12 +12,12 @@ import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import { labelBytes } from './helpers/labelBytes.js';
-import { KEMS, KEM_MLKEM1024_P384, bytesToHex, hexToBytes, utf8Bytes, sha256 } from '../suite2Crypto.js';
+import { KEMS, KEM_MLKEM1024_P384, bytesToHex, hexToBytes, utf8Bytes } from '../suite2Crypto.js';
 import { KIND, sealEnvelope } from '../suite2Envelope.js';
 import { cidPointer, unixfsCid } from '../ipfs.js';
-import { outputTagMessage, proofKey, startTagMessage, tag } from '../proofTags.js';
+import { inputRowDigest, outputRowDigest, outputTagMessage, proofKey, startTagMessage, tag } from '../proofTags.js';
 import {
-  OUTPUT_STATUS, closeRow, foldHead, inputChecksum, inputRow, readInputRow, readOutputRow, startCheck, startHead
+  OUTPUT_STATUS, closeRow, foldHead, inputRow, readInputRow, readOutputRow, startCheck, startHead
 } from '../sessionRows.js';
 
 const hex = (bytes) => `0x${bytesToHex(bytes)}`;
@@ -97,7 +97,7 @@ test('every output row of suite2Session: its tag\'s message of 190 bytes and its
     assert.equal(read.status, o.status);
     assert.equal(read.code, o.code);
     assert.equal(read.block, BigInt(o.block));
-    if (o.content !== '') assert.equal(bytesToHex(read.sha256), bytesToHex(await sha256(utf8Bytes(o.content))));
+    if (o.content !== '') assert.equal(bytesToHex(read.sha256), bytesToHex(await outputRowDigest(key, order, o.position, utf8Bytes(o.content))));
     assert.equal((await readOutputRow({ row, position: o.position + 1, key, order })).why, 'tag', 'the tag holds the position');
     assert.equal(head, o.previousHead);
     head = foldHead(head, row);
@@ -159,14 +159,14 @@ test('the rows of suite2Inputs.list: an input taken, one outside the layouts by 
   assert.equal(head, sr.suite2Inputs.list.head);
 });
 
-test('the runner\'s input row of version 2, its checksum and its tag: suite2Inputs.accepted input-v2', async (t) => {
+test('the runner\'s input row of version 2, its checksum the input row\'s digest and its tag: suite2Inputs.accepted input-v2', async (t) => {
   const s = sessionOf(t);
   if (!s) return;
   const { sr, order } = s;
   const key = await proofKey(sr.suite2Session.challenge);
   const v1 = hexToBytes(sr.session.inputs[0].row);
   const c = sr.suite2Inputs.accepted.find((x) => x.name === 'input-v2');
-  const checksum = await inputChecksum(utf8Bytes(sr.session.inputs[0].content));
+  const checksum = await inputRowDigest(key, order, 0, utf8Bytes(sr.session.inputs[0].content));
   assert.equal(bytesToHex(checksum), bytesToHex(hexToBytes(c.row).subarray(17, 49)));
   const row = await inputRow({ seq: 0, checksum, kind: v1[49], digest: v1.subarray(50, 82), key, order });
   assert.equal(hex(row), c.row);

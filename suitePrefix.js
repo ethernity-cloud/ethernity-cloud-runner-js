@@ -28,10 +28,12 @@ export const readSuitePrefix = (text) => {
 // six fields of which the last is empty.
 export const imageString = (image, trustedZone, compose, challengeCid) => `${IMAGE_PREFIX}:${image}:${trustedZone}:${compose}:${challengeCid}:`;
 
-// The payload string of suite 2: v4:<payload CID>:<SHA-256 of the payload>.
+// The payload string of suite 2: v4:<payload CID>:<the payload's digest>,
+// the digest under the request digest key of the request's client challenge
+// (taskDigest.requestDigest) as 64 lower-case hex digits.
 export const payloadString = (cid, checksum) => `${SUITE2_PREFIX}:${cid}:${checksum}`;
 
-// The input string of suite 2: v4:<input CID>:<SHA-256 of the input>, the
-// CID empty for a request without an input; v4s: for a session, which takes
-// its inputs as rows.
+// The input string of suite 2: v4:<input CID>:<the input's digest>, the CID
+// empty and the digest of the empty plaintext for a request without an
+// input; v4s: for a session, which takes its inputs as rows.
 export const inputString = ({ cid = '', checksum, session = false }) => `${SUITE2_PREFIX}${session ? 's' : ''}:${cid}:${checksum}`;

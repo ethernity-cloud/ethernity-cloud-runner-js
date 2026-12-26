@@ -1,12 +1,12 @@
 import { ethers } from 'ethers';
 import * as ipfsClient from './ipfs.js';
 import { KIND, sealEnvelope } from './suite2Envelope.js';
-import { utf8Bytes } from './suite2Crypto.js';
-import { proofKey } from './proofTags.js';
+import { equalBytes, utf8Bytes } from './suite2Crypto.js';
+import { inputRowDigest, outputRowDigest, proofKey } from './proofTags.js';
 import { openResultKeyStore } from './resultKeyStore.js';
 import { OUTPUT_OBJECT_MAX_BYTES, readOutputObject } from './outputSeal.js';
 import {
-  closeRow, foldHead, inputChecksum, inputRow, readInputRow, readOutputRow, startCheck, startHead
+  closeRow, foldHead, inputRow, readInputRow, readOutputRow, startCheck, startHead
 } from './sessionRows.js';
 import { CHAIN_POLL_SECONDS, NotHeld } from './chainReads.js';
 import { runEnded } from './sends.js';
@@ -176,13 +176,23 @@ export const SESSION_ERROR_CODE_NAMES = {
 
 // The text of the notice of a program that ended before its session opened,
 // whose code is the program's: a reader tells it by its row's bytes 47 to
-// 78, the SHA-256 of this text (spec/output-seal.json notices.programEnded).
+// 78, the output row's digest of this text's UTF-8 at the row's position
+// under the order's proof key and head (proofTags.outputRowDigest;
+// spec/output-seal.json notices.rule, notices.programEnded).
 export const PROGRAM_ENDED_TEXT = "SESSION_PROGRAM_ENDED: the program ended before its session opened; its code is this row's.";
-const PROGRAM_ENDED_SHA256 = ethers.sha256(ethers.toUtf8Bytes(PROGRAM_ENDED_TEXT));
 
-// Whether the row read `read` (sessionRows.readOutputRow) is the notice of a
-// program that ended before its session opened.
-export const programEnded = (read) => read.status === 'error' && ethers.hexlify(read.sha256) === PROGRAM_ENDED_SHA256;
+// Whether the row read `read` (sessionRows.readOutputRow) at `position` is
+// the notice of a program that ended before its session opened: its reading
+// stands, its status is error and its bytes 47 to 78 are the output row's
+// digest of PROGRAM_ENDED_TEXT at that position under the proof key `key`
+// and the head of `order`.
+export const endedNotice = async (read, key, order, position) =>
+  read.why === null && read.status === 'error' && equalBytes(read.sha256, await outputRowDigest(key, order, position, utf8Bytes(PROGRAM_ENDED_TEXT)));
+
+// Whether the row read `read` is the notice of a program that ended before
+// its session opened, as the read of its row found (endedNotice, kept on the
+// reading as programEnded).
+export const programEnded = (read) => read.programEnded === true;
 
 // The name of the code of an error row read `read`: program-ended for the
 // notice of a program that ended before its session opened, else by
@@ -304,8 +314,10 @@ export class EthernityCloudSession {
 
   // The read: the head, then sessionOf and orderTerminatedAt at its block;
   // the start once the state names one (in its startBlock, verified); the
-  // rows of each direction the state names past those held (walkRows); then
-  // the outputs of the rows held (give). A read that fails, or that a
+  // rows of each direction the state names past those held (walkRows), each
+  // output row's reading holding whether it is the notice of a program that
+  // ended before its session opened (endedNotice); then the outputs of the
+  // rows held (give). A read that fails, or that a
   // replica answers for a block it does not hold, keeps what is held, and
   // the next read is made again.
   async _read() {
@@ -341,6 +353,7 @@ export class EthernityCloudSession {
       const order = this._order(this.start.taskWallet);
       for (const row of outputs) {
         row.read = await readOutputRow({ row: row.row, position: row.position, key: this.proofKey, order });
+        row.read.programEnded = await endedNotice(row.read, this.proofKey, order, row.position);
         this.outputRows.push(row);
         this.outputHead = foldHead(this.outputHead, row.row);
       }
@@ -434,7 +447,10 @@ export class EthernityCloudSession {
       const none = read.digest.every((b) => b === 0);
       const cid = none ? null : ipfsClient.pointerCid(read.kind, read.digest);
       const object = cid === null ? null : await this._fetchObject(cid);
-      const opened = await readOutputObject({ row: read, object, orderId: this.orderId, position, chainId: this.record.chainId, pox: this.record.pox, seed: this.resultSeed });
+      const opened = await readOutputObject({
+        row: read, object, orderId: this.orderId, position, chainId: this.record.chainId, pox: this.record.pox, seed: this.resultSeed,
+        key: this.proofKey, taskWallet: this.start.taskWallet
+      });
       if (opened.why === 'pointer') {
         if (!this.objectWait || this.objectWait.position !== position) this.objectWait = { position, since: state.timestamp };
         if (state.timestamp < this.objectWait.since + OBJECT_WAIT_SECONDS) return;
@@ -587,10 +603,11 @@ export class EthernityCloudSession {
       API nothing is sent (NO_INPUT_STORAGE). A sealed input above the bound
       of a message, or past SESSION_BYTES of this handle's inputs together,
       is told (sizeText) and sent. Its row of version 2 (the seq, the order,
-      its checksum, the pointer of its object and its tag) goes through the
-      runner's sender, its effect an InputRow of the order with equal bytes,
-      found by the walk; the handle is the position of the InputRow in its
-      receipt, or of the row the effect found. */
+      the input row's digest of its plaintext at its seq under the order's
+      proof key, proofTags.inputRowDigest, the pointer of its object and its
+      tag) goes through the runner's sender, its effect an InputRow of the
+      order with equal bytes, found by the walk; the handle is the position
+      of the InputRow in its receipt, or of the row the effect found. */
   sendInput(data) {
     return this._queued(() => this._send(String(data)));
   }
@@ -659,8 +676,9 @@ export class EthernityCloudSession {
     if (told) this.runner.dispatchECEvent(told, ECLog.WARNING);
     const cid = await storage.uploadToIPFS(envelope);
     const pointer = ipfsClient.cidPointer(cid);
+    const order = this._order(this.start.taskWallet);
     const row = await inputRow({
-      seq, checksum: await inputChecksum(plaintext), kind: pointer.kind, digest: pointer.digest, key: this.proofKey, order: this._order(this.start.taskWallet)
+      seq, checksum: await inputRowDigest(this.proofKey, order, seq, plaintext), kind: pointer.kind, digest: pointer.digest, key: this.proofKey, order
     });
     const pox = this.record.poxContract.getContract();
     const before = { count: state.inputs, head: this.inputHead };

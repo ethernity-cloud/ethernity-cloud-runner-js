@@ -358,8 +358,6 @@ export const resolveNetworkWord = (networkAddress, chainId) => {
   return { entry: networkEntry(chosen, 'TESTNET') };
 };
 
-export const ZERO_CHECKSUM = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
-
 export const ECError = {
   // No node placed an order on the DO request within the wait; the request
   // was cancelled and its escrow is in the wallet's balance inside the PoX.

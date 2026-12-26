@@ -1,10 +1,11 @@
-// The tags of a suite-2 order (pox-smart-contract-litvm spec/proof-tags.json):
-// HMAC-SHA-256 under the order's proof key, HKDF-SHA-256 of RFC 5869 over the
-// client challenge's bytes with a salt of 32 zero bytes. Each tag's message
+// The tags of a suite-2 order and the digests of its rows' plaintexts
+// (pox-smart-contract-litvm spec/proof-tags.json): HMAC-SHA-256 under the
+// order's proof key, HKDF-SHA-256 of RFC 5869 over the client challenge's
+// bytes with a salt of 32 zero bytes. Each tag's and each digest's message
 // begins with the order's head: its label and 0x00, the chain id (32 bytes),
 // the PoX (20), the order (8) and the task wallet its start names (20). The
-// runner checks the start's tag, each output row's tag and the result's tag,
-// and tags the input rows it writes.
+// runner checks the start's tag, each output row's tag and digest and the
+// result's tag, and writes each input row's digest and tag.
 import { beBytes, addressBytes, concatBytes, equalBytes, hexToBytes, hmac, sha256, suite2Label, utf8Bytes } from './suite2Crypto.js';
 
 const HASH_BYTES = 32;
@@ -48,6 +49,18 @@ export const outputTagMessage = (order, position, row) =>
 // An input row's message: the head of ecld-s2-input and its bytes 0 to 81,
 // 176 bytes.
 export const inputTagMessage = (order, row) => concatBytes(orderHead('ecld-s2-input', order), row.subarray(0, 82));
+
+// An output row's digest, its bytes 47 to 78: HMAC-SHA-256 under the proof
+// key `key` over the head of ecld-s2-output-digest, the row's position (8)
+// and the output's plaintext (session-rows.json layouts.outputV2).
+export const outputRowDigest = (key, order, position, plaintext) =>
+  hmac('SHA-256', key, concatBytes(orderHead('ecld-s2-output-digest', order), beBytes(position, 8), plaintext));
+
+// An input row's digest, its bytes 17 to 48: HMAC-SHA-256 under the proof key
+// `key` over the head of ecld-s2-input-digest, the row's seq (8) and the
+// input's plaintext (session-rows.json layouts.inputV2).
+export const inputRowDigest = (key, order, seq, plaintext) =>
+  hmac('SHA-256', key, concatBytes(orderHead('ecld-s2-input-digest', order), beBytes(seq, 8), plaintext));
 
 // The result's message: the head of ecld-s2-result, the SHA-256 of the
 // body's bytes `body` (the result string up to and without its last colon)

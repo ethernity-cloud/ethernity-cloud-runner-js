@@ -19,6 +19,8 @@ import { SendReverted } from '../sends.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 import { entrySealed } from '../entrySeal.js';
 import { pointerCid, unixfsCid } from '../ipfs.js';
+import { bytesToHex } from '../suite2Crypto.js';
+import { requestDigest, requestDigestKey } from '../taskDigest.js';
 import { placeOrder } from './helpers/poxModels.js';
 import { COMPOSE_CID, IMAGE_CID, NAMED, POX, SECURELOCK, TOKEN, TRUSTEDZONE, WALLET, parameterSet, runnerWorld } from './helpers/runnerWorld.js';
 import { API } from './helpers/kubo.js';
@@ -284,9 +286,10 @@ test('a balance inside the PoX that pays the whole escrow is drawn on alone: not
   assert.ok(!w.events.some(([message]) => message.startsWith('Approving the PoX')));
 });
 
-test('an allowance at or above what the add pulls and below the escrow is not approved again, and what the add leaves of it stands', async (t) => {
+test('an allowance at or above what the add pulls and below the escrow is not approved again, and what the add leaves of it stands: the sends of runner-terms.json allowance-covers-the-pull', async (t) => {
   const w = await worldOrSkip(t);
-  if (!w) return;
+  const terms = specOrSkip(t, 'runner-terms.json');
+  if (!w || !terms) return;
   w.pox.state.ledger[WALLET.toLowerCase()] = 2n * ETHER;
   const pulled = ESCROW - 2n * ETHER;
   w.chain.model(TOKEN).state.allowances[ALLOWANCE] = pulled + 5n;
@@ -294,6 +297,11 @@ test('an allowance at or above what the add pulls and below the escrow is not ap
   assert.ok(pulled + 5n < ESCROW);
   assert.equal(await runOf(w), null);
   assert.deepEqual(w.chain.sentNames(), ['addDORequestV2', '_approveOrder']);
+  // The sends before the order's approval: runner-terms.json
+  // allowance-covers-the-pull, the add alone.
+  const covered = terms.cases.find((c) => c.name === 'allowance-covers-the-pull');
+  assert.equal(covered.settings.allowanceCovers, true);
+  assert.deepEqual(w.chain.sentNames().slice(0, w.chain.sentNames().indexOf('_approveOrder')), covered.expected.sends);
   assert.equal(w.chain.model(TOKEN).state.allowances[ALLOWANCE], 5n);
   assert.equal(w.chain.model(TOKEN).state.balances[WALLET.toLowerCase()], 10n ** 24n - pulled);
 });
@@ -576,7 +584,8 @@ test('each run and each session seals a challenge of its own, of 64 lower-case h
   const challenges = [...w.records.map((record) => record.clientChallenge), session.record.clientChallenge];
   for (const challenge of challenges) assert.match(challenge, /^[0-9a-f]{64}$/);
   assert.equal(new Set(challenges).size, 3);
-  assert.equal(w.pox.state.requests[2].strings[2], 'v4s::e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+  const empty = await requestDigest(await requestDigestKey(session.record.clientChallenge), 'input', new Uint8Array(0));
+  assert.equal(w.pox.state.requests[2].strings[2], `v4s::${bytesToHex(empty)}`);
 });
 
 // ---- cancelRequest ----

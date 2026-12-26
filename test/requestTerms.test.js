@@ -36,7 +36,7 @@ const replayed = (c, bounds) => {
 test('every case of runner-terms.json gives its add or its refusal, the minimum score refused by its name', (t) => {
   const file = specOrSkip(t, 'runner-terms.json');
   if (!file) return;
-  assert.equal(file.cases.length, 33);
+  assert.equal(file.cases.length, 34);
   assert.equal(file.cases.filter((c) => c.name === 'version-1.2').length, 0);
   let replays = 0;
   for (const c of file.cases) {
@@ -56,7 +56,7 @@ test('every case of runner-terms.json gives its add or its refusal, the minimum 
     }
     replays += 1;
   }
-  assert.equal(replays, 32);
+  assert.equal(replays, 33);
 });
 
 test('the defaults of a run are runner-terms.json rules.defaults', (t) => {
@@ -79,7 +79,7 @@ test('the execution object\'s keys and defaults are execution-spec.json\'s schem
 test('each validation case of execution-spec.json is refused with its message', (t) => {
   const spec = specOrSkip(t, 'execution-spec.json');
   if (!spec) return;
-  assert.equal(spec.validationCases.length, 11);
+  assert.equal(spec.validationCases.length, 13);
   for (const c of spec.validationCases) {
     assert.throws(() => executionObject(c.input), (e) => e instanceof TermsRefused && e.reason === c.error, c.name);
   }

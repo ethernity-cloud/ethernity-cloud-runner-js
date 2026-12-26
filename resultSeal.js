@@ -6,6 +6,8 @@
 // BACK_MAX_BYTES bytes of result from the securelock (handover.json
 // objects.backMaxBytes), so a result.txt holds at most RESULT_TXT_MAX_BYTES.
 import { unixfsCid } from './ipfs.js';
+import { fixedTextOf } from './resultReport.js';
+import { fieldIsDigest, resultDigest } from './taskDigest.js';
 import {
   AEAD_AES_256_GCM,
   KDF_HKDF_SHA384,
@@ -16,7 +18,6 @@ import {
   addressBytes,
   aesGcmOpen,
   beBytes,
-  bytesToHex,
   concatBytes,
   decapsulate,
   hexToBytes,
@@ -55,20 +56,36 @@ const formOk = (b) =>
   Number(readBe(b, 9, 2)) === AEAD_AES_256_GCM &&
   b[11] === MODE_BASE;
 
+// Whether the bytes `plaintext` are the UTF-8 of a fixed text under `code`
+// (resultReport.fixedTextOf).
+const fixedText = (plaintext, code) => {
+  try {
+    return fixedTextOf(code, utf8.decode(plaintext));
+  } catch (error) {
+    return false;
+  }
+};
+
 // The reading of the bytes `resultTxt` (a Uint8Array) read where the stored
 // result of order `orderId` on chain `chainId` and PoX `pox` names the CID
 // `cid`, with the result key's `seed`, against `field2`, field 2 of the result
-// string (the SHA-256 of the result in lower-case hex), by the reader's tests
-// in their order (result-seal.json reader.tests): pointer, the bytes give
-// `cid` by the pointer rule (ipfs.unixfsCid), a failure no answer yet; hex,
-// lower-case hex of whole bytes; form, the magic, the format, kem_id, kdf_id,
-// aead_id and mode; orderId, the order; lengths, encLen 1,120, ctLen at least
-// 16 and the envelope's length; aead, decapsulation, the key schedule and the
-// AEAD; checksum, the plaintext's SHA-256 as lower-case hex equal to
-// `field2`; utf8, the plaintext UTF-8, a byte order mark a character of it.
-// { why: null, result } with the result's text, or { why } with the first
-// test that fails.
-export const openResult = async (resultTxt, { cid, orderId, seed, chainId, pox, field2 }) => {
+// string, by the reader's tests in their order (result-seal.json
+// reader.tests): pointer, the bytes give `cid` by the pointer rule
+// (ipfs.unixfsCid), a failure no answer yet; hex, lower-case hex of whole
+// bytes; form, the magic, the format, kem_id, kdf_id, aead_id and mode;
+// orderId, the order; lengths, encLen 1,120, ctLen at least 16 and the
+// envelope's length; aead, decapsulation, the key schedule and the AEAD;
+// checksum, `field2` is the result's digest of the plaintext under
+// `resultDigestKey`, the result digest key of the request's client
+// challenge, with the order's head, `taskWallet` the signer of the stored
+// transaction (taskDigest.resultDigest), or, where `code` is not null (the
+// task code of a stored result every test of which stands), the plaintext is
+// a text of resultReport.FIXED_TEXTS under that code (fixedTextOf) and
+// `field2` its SHA-256; utf8, the plaintext UTF-8, a byte order mark a
+// character of it. Each digest is compared as its 32 bytes
+// (taskDigest.fieldIsDigest). { why: null, result } with the result's text,
+// or { why } with the first test that fails.
+export const openResult = async (resultTxt, { cid, orderId, seed, chainId, pox, field2, resultDigestKey, taskWallet, code }) => {
   if (unixfsCid(resultTxt) !== cid) return { why: 'pointer' };
   if (resultTxt.length % 2 !== 0 || !resultTxt.every(isLowerHex)) return { why: 'hex' };
   const b = hexToBytes(new TextDecoder().decode(resultTxt));
@@ -86,7 +103,8 @@ export const openResult = async (resultTxt, { cid, orderId, seed, chainId, pox, 
     plaintext = null;
   }
   if (plaintext === null) return { why: 'aead' };
-  if (bytesToHex(await sha256(plaintext)) !== field2) return { why: 'checksum' };
+  const keyed = fieldIsDigest(field2, await resultDigest(resultDigestKey, { chainId, pox, orderId, taskWallet }, plaintext));
+  if (!keyed && !(code !== null && fixedText(plaintext, code) && fieldIsDigest(field2, await sha256(plaintext)))) return { why: 'checksum' };
   try {
     return { why: null, result: utf8.decode(plaintext) };
   } catch (error) {

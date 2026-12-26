@@ -202,7 +202,35 @@ test('an answer that cannot come ends the wait by its reason, read at one block'
   assert.equal((await reasonOf(closed, closed.handle(0)))[0], 'closed');
 
   const ended = await started(t);
-  ended.output(await ended.row(0, { ack: NO_INPUT_ACK, status: 'error', code: 4, sha256: ethers.getBytes(ethers.sha256(ethers.toUtf8Bytes(PROGRAM_ENDED_TEXT))) }));
+  ended.output(await ended.row(0, { ack: NO_INPUT_ACK, status: 'error', code: 4, sha256: await ended.digest(0, PROGRAM_ENDED_TEXT) }));
   ended.mine();
   assert.deepEqual((await reasonOf(ended, ended.handle(0))).slice(0, 2), ['program-ended', 4]);
+});
+
+test('the notice of a program that ended before its session opened is told by the output row\'s digest of its text at the row\'s position (output-seal.json notices.programEnded)', async (t) => {
+  const os = specOrSkip(t, 'output-seal.json');
+  const w = await started(t);
+  if (!os || !w) return;
+  assert.equal(PROGRAM_ENDED_TEXT, os.notices.programEnded.text);
+  for (const { position, digest } of os.notices.programEnded.vectors) {
+    assert.equal(ethers.hexlify(await w.digest(position, PROGRAM_ENDED_TEXT)), digest, String(position));
+  }
+  const ended = await started(t);
+  ended.output(await ended.row(0, { ack: NO_INPUT_ACK, status: 'error', code: 4, sha256: await ended.digest(0, PROGRAM_ENDED_TEXT) }));
+  ended.mine();
+  const [notice] = await ended.session.pollOutputs();
+  assert.deepEqual([notice.position, notice.name, notice.code], [0, 'program-ended', 4]);
+  await assert.rejects(ended.session.awaitOutput(ended.handle(0), 60), (e) => e instanceof SessionError && e.reason === 'program-ended' && e.code === 4);
+  // The digest made for position 0 in a row at position 1, its tag made for
+  // position 1, and the SHA-256 of the text: no notice, each named by its
+  // code, and the wait for an answer goes on.
+  for (const [position, sha256] of [[1, await w.digest(0, PROGRAM_ENDED_TEXT)], [0, ethers.getBytes(ethers.sha256(ethers.toUtf8Bytes(PROGRAM_ENDED_TEXT)))]]) {
+    const other = await started(t);
+    if (position === 1) other.output(await other.row(0, { ack: 7n }));
+    other.output(await other.row(position, { ack: NO_INPUT_ACK, status: 'error', code: 4, sha256 }));
+    other.mine();
+    const given = await other.session.pollOutputs();
+    assert.deepEqual([given[position].position, given[position].name], [position, 'BASE_EXCEPTION'], String(position));
+    assert.equal(await other.session.awaitOutput(other.handle(0), 30), null, String(position));
+  }
 });
