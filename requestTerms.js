@@ -192,9 +192,10 @@ const refuseUnread = (object, known, where) => {
 };
 
 // The settings of a run's `resources` and `options` (null: the defaults),
-// for a session's request where `session` is true. TermsRefused for a key
-// the release does not read, by its name, for an execution object outside
-// its schema, for a setting that is no whole number of 0 or more and for a
+// for a session's request where `session` is true, with `mode`, the
+// execution object's ('task' or 'session'). TermsRefused for a key the
+// release does not read, by its name, for an execution object outside its
+// schema, for a setting that is no whole number of 0 or more and for a
 // switch that is no boolean. A setting given stands before the execution
 // object's value of it.
 export const settingsOf = (resources, options, session) => {
@@ -226,6 +227,7 @@ export const settingsOf = (resources, options, session) => {
     instances: figure('validators', r.validators, 1),
     hours,
     session,
+    mode: execution.mode,
     headroom: execution.headroomPercent,
     bid: figure('maxPricePerCuHourWei', v2.maxPricePerCuHourWei, null),
     maxGflops: figure('maxGflops', v2.maxGflops, execution.maxGflops),

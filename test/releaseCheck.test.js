@@ -10,8 +10,10 @@ import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import { IMAGE_CID, NAMED, POX, SECURELOCK, TOKEN, TRUSTEDZONE, ZONE_CID, parameterSet, runnerWorld } from './helpers/runnerWorld.js';
+import { CODE, OPTIONS, flowWorld } from './helpers/flowWorld.js';
 import { KeySetRefusedError } from '../keySet.js';
-import { CLAIMS_ON, NO_COMMITS, STILL_OPEN, TermsRefused, imageKey, settingsOf } from '../requestTerms.js';
+import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
+import { CLAIMS_ON, MIN_GAS_LEVEL, NO_COMMITS, STILL_OPEN, TermsRefused, imageKey, settingsOf } from '../requestTerms.js';
 import { RELEASE_POINTERS } from '../runner.js';
 import { ECAddress, ECLog } from '../enums.js';
 import { noPox } from '../contract/operation/poxContract.js';
@@ -211,5 +213,57 @@ test('quoteTask refuses a setting the release does not read before any read', as
   const world = runnerWorld();
   world.chain.served.length = 0;
   await assert.rejects(world.runner.quoteTask({ cpus: 1 }, SECURELOCK), (e) => e instanceof TermsRefused && e.reason === 'resources holds "cpus", which this release does not read');
+  assert.deepEqual(world.chain.served, []);
+});
+
+// Resources of `mode` for 2 hours and 5 inputs.
+const twoHours = (mode) => ({ execution: { mode, durationHours: 2, session: { expectedInputs: 5 } } });
+
+test('quoteTask quotes resources of mode session as runSession() takes them: the session\'s relaysPerHour and chain fee, and the escrow its add pulls', async (t) => {
+  const ks = specOrSkip(t, 'key-set.json');
+  if (!ks) return;
+  configureResultKeyStore({ store: new MemoryResultKeyStore() });
+  t.after(() => configureResultKeyStore());
+  const w = await flowWorld(t, ks, { post: false });
+  const quote = await w.runner.quoteTask(twoHours('session'), SECURELOCK, OPTIONS);
+  assert.deepEqual(w.chainFeesAsked.at(-1), [3, 2, MIN_GAS_LEVEL, true, 0, 0]);
+  assert.equal(quote.parts.chain, w.chainFee + w.sessionFee + 3n * w.relayFee);
+  const asked = w.chainFeesAsked.length;
+  const task = await w.runner.quoteTask(twoHours('task'), SECURELOCK, OPTIONS);
+  assert.deepEqual(w.chainFeesAsked.slice(asked), [[0, 2, MIN_GAS_LEVEL, false, 0, 0]]);
+  assert.equal(task.parts.chain, w.chainFee);
+  assert.equal(quote.escrowWei - task.escrowWei, w.sessionFee + 3n * w.relayFee);
+  assert.deepEqual(w.chain.sent, []);
+  await w.runner.runSession(twoHours('session'), SECURELOCK, CODE, '', null, OPTIONS);
+  assert.equal(w.pox.state.requests[0].escrow, quote.escrowWei);
+  assert.ok(w.events.some(([message]) => message.startsWith(`The escrow: ${quote.escrowWei} wei,`)));
+});
+
+test('each session case of execution-spec.json relays.cases is quoted with its relaysPerHour', async (t) => {
+  const spec = specOrSkip(t, 'execution-spec.json');
+  if (!spec) return;
+  const world = runnerWorld({ keySets: specOrSkip(t, 'key-set.json') });
+  const cases = spec.relays.cases.filter((c) => c.mode === 'session');
+  assert.ok(cases.length > 0);
+  for (const c of cases) {
+    const resources = { execution: { mode: 'session', durationHours: c.durationHours, session: { expectedInputs: c.expectedInputs }, esr: { expectedCommits: c.expectedCommits } } };
+    const quote = await world.runner.quoteTask(resources, SECURELOCK);
+    assert.deepEqual(world.chainFeesAsked.at(-1), [c.relaysPerHour, c.durationHours, MIN_GAS_LEVEL, true, c.expectedCommits, 0], c.name);
+    assert.equal(quote.parts.chain, world.chainFee + world.sessionFee + BigInt(c.relaysPerHour) * world.relayFee, c.name);
+  }
+});
+
+test('quoteTask refuses a session\'s resources that buy fewer than two rows with runSession()\'s refusal, before any read', async () => {
+  const world = runnerWorld();
+  world.chain.served.length = 0;
+  const resources = { execution: { mode: 'session', durationHours: 1 } };
+  const options = { v2: { relaysPerHour: 1 } };
+  const quoted = await world.runner.quoteTask(resources, SECURELOCK, options).then(() => null, (e) => e);
+  assert.ok(quoted instanceof TermsRefused);
+  assert.match(quoted.message, /1 x 1 = 1 here, and a session takes 2 at least/);
+  assert.deepEqual(world.chain.served, []);
+  const run = await world.runner.runSession(resources, SECURELOCK, 'code', '', null, options).then(() => null, (e) => e);
+  assert.ok(run instanceof TermsRefused);
+  assert.equal(run.message, quoted.message);
   assert.deepEqual(world.chain.served, []);
 });

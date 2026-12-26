@@ -54,13 +54,15 @@ export const parameterSet = ({ effectAt = 0, claims = false, fileMax = 104857600
 
 // The escrow the PoX takes for an add: the work of the bid over the ceiling
 // or the pricing's default, the fees of 5, 2 and the publishers' per cent,
-// and the chain fee of the world.
+// and the chain fee of the world for the add's terms, a session's where its
+// input string names one (world.chainFeeOf).
 const escrowOfAdd = (world) => (args, s, ctx) => {
-  const [, maxGflops, duration, , bid] = args;
+  const [, maxGflops, duration, , bid, relaysPerHour, gasLevel, commits, newKeys, , , metadata3] = args;
   const gflops = BigInt(maxGflops) || BigInt(ctx.model(NAMED.pricing).state.params[17]);
   const work = (BigInt(bid) * gflops * BigInt(duration)) / 100n;
   const [t, sl] = world.publisherFees;
-  return work + (work * 5n) / 100n + (work * 2n) / 100n + (work * BigInt(t)) / 100n + (work * BigInt(sl)) / 100n + world.chainFee;
+  const chainFee = world.chainFeeOf(relaysPerHour, duration, gasLevel, String(metadata3).startsWith('v4s:'), commits, newKeys);
+  return work + (work * 5n) / 100n + (work * 2n) / 100n + (work * BigInt(t)) / 100n + (work * BigInt(sl)) / 100n + chainFee;
 };
 
 // `chainId` and `pox`: the chain and the PoX's address, the runner given
@@ -69,7 +71,14 @@ const escrowOfAdd = (world) => (args, s, ctx) => {
 export const runnerWorld = ({ keySets, matching = true, version = '2.0', token = TOKEN, suites = 2, chainId = 8995, pox: poxAddress = POX } = {}) => {
   const clock = new TestClock();
   const chain = new Chain(clock, chainId);
-  const world = { clock, chain, publisherFees: [10, 0], chainFee: 10n ** 15n, price: 5n * 10n ** 18n };
+  const world = { clock, chain, publisherFees: [10, 0], chainFee: 10n ** 15n, sessionFee: 10n ** 14n, relayFee: 10n ** 13n, price: 5n * 10n ** 18n };
+  // The chain fee of a request's terms: chainFee, and sessionFee more for a
+  // session's request and relayFee more for each row an hour buys. Each
+  // asking of chainFeeOf is kept in chainFeesAsked as [relaysPerHour, hours,
+  // gasLevel, session, commits, newKeys].
+  world.chainFeeOf = (relaysPerHour, hours, gasLevel, session, commits, newKeys) =>
+    world.chainFee + (session ? world.sessionFee : 0n) + BigInt(relaysPerHour) * world.relayFee;
+  world.chainFeesAsked = [];
   const tokenModelOf = chain.deploy(TOKEN, tokenModel());
   tokenModelOf.state.balances[WALLET.toLowerCase()] = 10n ** 24n;
   const named = { ...NAMED, matching: matching ? NAMED.matching : ethers.ZeroAddress };
@@ -78,7 +87,10 @@ export const runnerWorld = ({ keySets, matching = true, version = '2.0', token =
     NETWORK_FEE_PERCENT: () => 5,
     VALIDATOR_FEE_PERCENT: () => 2,
     publisherFees: () => world.publisherFees,
-    chainFeeOf: () => [world.chainFee, 0n, 21000n],
+    chainFeeOf: (s, [relaysPerHour, hours, gasLevel, session, commits, newKeys]) => {
+      world.chainFeesAsked.push([Number(relaysPerHour), Number(hours), BigInt(gasLevel), Boolean(session), Number(commits), Number(newKeys)]);
+      return [world.chainFeeOf(relaysPerHour, hours, gasLevel, session, commits, newKeys), 0n, 21000n];
+    },
     recordOf: (s, [node]) => (s.nodes && s.nodes[node.toLowerCase()] ? s.nodes[node.toLowerCase()].record : [0n, 0, 0, 0, false, 0, ethers.ZeroHash, []]),
     nodeTermsOf: (s, [node]) => (s.nodes && s.nodes[node.toLowerCase()] ? s.nodes[node.toLowerCase()].terms : [false, false, 0, 0, false, 0n, 0, false])
   });

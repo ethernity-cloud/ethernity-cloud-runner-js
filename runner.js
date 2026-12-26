@@ -308,6 +308,16 @@ export const OPEN_REQUESTS_SECONDS = 7200;
 // the inputs (session-rows.json bounds.admitted), so one input and the close
 // row.
 export const SESSION_ROWS_LEAST = 2;
+
+// Refuses a session's settings (requestTerms.settingsOf with `session`
+// true) that buy fewer than SESSION_ROWS_LEAST rows in each direction: the
+// refusal of runSession() and of quoteTask() before any read.
+const refuseSessionRows = (settings) => {
+  const rows = settings.relaysPerHour * settings.hours;
+  if (rows < SESSION_ROWS_LEAST) {
+    throw new TermsRefused(`a session's request buys relaysPerHour x its hours rows in each direction, ${settings.relaysPerHour} x ${settings.hours} = ${rows} here, and a session takes ${SESSION_ROWS_LEAST} at least: an input and the close row`);
+  }
+};
 // The requests the runners of this process hold, as '<chain id>|<pox>|<id>'.
 const HELD_REQUESTS = new Set();
 
@@ -768,10 +778,21 @@ class EthernityCloudRunner extends EventTarget {
   // which a listed node matches (null where the PoX names no PoxMatching or
   // no node is listed); escrowWei and its parts (requestTerms.escrowOf);
   // servingGas, the gas units of the chain fee (chainFeeOf's third value) }.
-  // requestTerms.TermsRefused for settings the release does not take, before
-  // any read; a read that fails throws its error.
+  // The execution object's mode tells the request quoted (runner-terms.json
+  // rules.quote): resources of mode session are quoted as runSession() takes
+  // them, a session's request, with the session's relaysPerHour
+  // (execution-spec.json relays) and the chain fee chainFeeOf answers with
+  // session true, so that escrowWei is what the session's add pulls; any
+  // other as run() takes them, a task's request. requestTerms.TermsRefused
+  // for settings the release does not take, and for a session's that buy
+  // fewer than SESSION_ROWS_LEAST rows (refuseSessionRows), before any read;
+  // a read that fails throws its error.
   async quoteTask(resources, secureLock, options = {}) {
-    const terms = settingsOf(resources, options, false);
+    let terms = settingsOf(resources, options, false);
+    if (terms.mode === 'session') {
+      terms = settingsOf(resources, options, true);
+      refuseSessionRows(terms);
+    }
     await this.resolveNetworkContext();
     const trustedZone = this.selectTrustedZone(options && options.trustedZoneEnclave);
     const record = this.newRecord({ secureLock, trustedZone });
@@ -3154,10 +3175,7 @@ class EthernityCloudRunner extends EventTarget {
   // the wallet's connection.
   async _submission(resources, secureLockEnclave, code, nodeAddress, trustedZoneEnclave, options, session) {
     const settings = settingsOf(resources, options, session);
-    const rows = settings.relaysPerHour * settings.hours;
-    if (session && rows < SESSION_ROWS_LEAST) {
-      throw new TermsRefused(`a session's request buys relaysPerHour x its hours rows in each direction, ${settings.relaysPerHour} x ${settings.hours} = ${rows} here, and a session takes ${SESSION_ROWS_LEAST} at least: an input and the close row`);
-    }
+    if (session) refuseSessionRows(settings);
     const inputData = session || options.inputData == null ? null : options.inputData;
     this.refuseRequest(code, inputData);
     // Disambiguate the shared word of the IoTeX and the LitVM testnets from
