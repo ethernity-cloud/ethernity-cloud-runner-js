@@ -372,6 +372,29 @@ export const resultOrder = (pox, orderId, stored, ctx) => {
   ctx.emit(pox.address, 'OrderResult', [orderId, ethers.toUtf8String(stored)]);
 };
 
+// The low 24 bits of the word of a LIVE verdict (spec/verdict-word.json):
+// the flags REFUND and LIVE and, in bits 8 to 11, the fault LIVENESS.
+export const LIVE_WORD = 0x403;
+
+// A LIVE verdict on the PROCESSING order `orderId` of `pox` in the block of
+// `ctx`, as the PoX's _judge leaves it: the order CANCELED with outcome 2,
+// the verdict's block where a result's stands and no time of a result
+// (orderResultAt answers 0 and that block), its session closed where it
+// started (closeSession), its escrow in its data owner's ledger balance (the
+// stand-in credits the whole of it), the word and the block's time
+// (verdictOf). No OrderResult is logged.
+export const liveVerdict = (pox, orderId, ctx) => {
+  const s = pox.state;
+  const o = s.orders[Number(orderId)];
+  if (o.status !== 1) throw new Error('order not judgeable');
+  const r = s.requests[o.request];
+  Object.assign(o, { status: 3, outcome: 2, resultBlock: ctx.block });
+  closeSession(o);
+  s.ledger[low(o.owner)] = (s.ledger[low(o.owner)] || 0n) + r.escrow;
+  r.escrow = 0n;
+  s.verdicts[Number(orderId)] = [LIVE_WORD, ctx.timestamp];
+};
+
 // The state registry at `address`: each (enclave, key hash) its pointer's
 // kind and digest, its version and the block of its last commit (getState;
 // zeros for a key never committed), the registry's commit sequence and the

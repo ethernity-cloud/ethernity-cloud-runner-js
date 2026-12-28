@@ -10,8 +10,9 @@
 //   an empty list.
 // - An event is read in the block the state names, in that block alone: a
 //   request's strings in getDORequestStamp(id).createdBlock, a result in
-//   orderResultAt(orderId).blockNumber. No log, or more than one, is no
-//   answer (ChainReads.logAt throws NotHeld).
+//   orderResultAt(orderId).blockNumber where its time is not 0 (with the time
+//   0 the order holds no result, whatever the block). No log, or more than
+//   one, is no answer (ChainReads.logAt throws NotHeld).
 // - What was read stays: a count or an order's status below one already read
 //   is a replica behind and is dropped (Highest).
 // - Time is the chain's: the timestamp of B.

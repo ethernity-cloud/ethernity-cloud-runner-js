@@ -3,11 +3,11 @@
 // request on a runner of a Kubo API of the caller's own (kubo.js), whose
 // keys it holds in memory; and its node, which starts the order and posts its
 // result (poxModels.startOrder, resultOrder) at times of the test's clock.
-// And an order another process placed, whose keys the key ring holds, for
-// attachTask.
+// A LIVE verdict on an order (judgedLive). And an order another process
+// placed, whose keys the key ring holds, for attachTask.
 import { ethers } from 'ethers';
 import { NAMED, POX, WALLET, runnerWorld } from './runnerWorld.js';
-import { placeOrder, resultOrder, startOrder } from './poxModels.js';
+import { liveVerdict, placeOrder, resultOrder, startOrder } from './poxModels.js';
 import { API, CAT, Kubo } from './kubo.js';
 import { storedOf, taskKey } from './resultStandIn.js';
 import { cidv1Raw } from '../../ipfs.js';
@@ -53,6 +53,19 @@ export const at = (w, seconds, action) => {
     }
   });
 };
+
+// How long, in the test's seconds after a LIVE verdict (judgedLive), a wait
+// for the order's end runs before the runner is closed under it.
+export const LIVE_WAIT_SECONDS = 900;
+
+// A LIVE verdict on order `orderId` of the world `w` in the next block
+// (poxModels.liveVerdict), and the runner's close() LIVE_WAIT_SECONDS after
+// it: a wait that has not ended by then ends with the error of a closed
+// runner.
+export const judgedLive = (w, orderId) => w.chain.actions.push((ctx) => {
+  liveVerdict(w.pox, orderId, ctx);
+  at(w, LIVE_WAIT_SECONDS, () => w.runner.close());
+});
 
 // A request of the wallet in the world `w` (orderOf's), the keys `keys` kept
 // in the runner's key ring under its challenge's CID, its challenge and

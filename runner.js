@@ -2218,20 +2218,24 @@ class EthernityCloudRunner extends EventTarget {
   // The wait for the end of the order of `record`: getOrderStatus,
   // orderStartedAt, orderResultAt, orderTerminatedAt and sessionOf read at
   // one block every CHAIN_POLL_SECONDS, the head read first; STARTED is told
-  // once with the start's time. Ends where orderResultAt names a block at or
-  // below the head ({ head, resultAt, resultBlock, outcome: null }), or where
-  // the order is CANCELED with no result ({ head, resultAt: 0, resultBlock:
-  // 0, outcome }, its settlementOutcome at that block). A status below one
-  // already read is a replica behind and is passed over. A PROCESSING order
-  // past its deadline (overdue) is expired (expire) where expireOrders is
-  // on, at a head at least CANCEL_AFTER_SECONDS of chain time past the first
-  // one read beyond the deadline, and not while the approvals contract holds
-  // a sealed verdict of it (VERDICT_HELD); an order whose session holds an
-  // output row is not expired before its late end (VALIDATORS_JUDGE). With
-  // expireOrders off the wait ends with a RequestError naming the order as
-  // live (EXPIRY_OFF). `watch`, where given, is called at each read of an
-  // order that has not ended with the read's head and sessionOf at its block
-  // (the test of a waited close, session._closeGuard), and is awaited.
+  // once with the start's time. The time of orderResultAt tells whether the
+  // order holds a result: of an order a LIVE verdict ended while it ran it
+  // answers the time 0 and the block of that verdict, which holds no
+  // OrderResult, and of any other order with no result 0 and 0. Ends where
+  // the time is not 0 and the block at or below the head ({ head, resultAt,
+  // resultBlock, outcome: null }), or where the order is CANCELED with no
+  // result ({ head, resultAt: 0, resultBlock: 0, outcome }, its
+  // settlementOutcome at that block). A status below one already read is a
+  // replica behind and is passed over. A PROCESSING order past its deadline
+  // (overdue) is expired (expire) where expireOrders is on, at a head at
+  // least CANCEL_AFTER_SECONDS of chain time past the first one read beyond
+  // the deadline, and not while the approvals contract holds a sealed verdict
+  // of it (VERDICT_HELD); an order whose session holds an output row is not
+  // expired before its late end (VALIDATORS_JUDGE). With expireOrders off the
+  // wait ends with a RequestError naming the order as live (EXPIRY_OFF).
+  // `watch`, where given, is called at each read of an order that has not
+  // ended with the read's head and sessionOf at its block (the test of a
+  // waited close, session._closeGuard), and is awaited.
   async orderEnd(record, reads, watch = null) {
     const pox = record.poxContract.getContract();
     const id = record.orderId;
@@ -2258,13 +2262,13 @@ class EthernityCloudRunner extends EventTarget {
         told = true;
         this.dispatchECEvent(`${STARTED} Order ${id}, at ${started}.`, ECLog.INFO);
       }
-      if (resultBlock && resultBlock <= head.number) return { head: head.number, resultAt, resultBlock, outcome: null };
-      if (readStatus === ORDER_CANCELED && !resultBlock) {
+      if (resultAt && resultBlock <= head.number) return { head: head.number, resultAt, resultBlock, outcome: null };
+      if (readStatus === ORDER_CANCELED && !resultAt) {
         const outcome = Number(await this.polled(() => reads.call(head.number, pox, 'settlementOutcome', id)));
         return { head: head.number, resultAt: 0, resultBlock: 0, outcome };
       }
       if (watch !== null) await watch(head, session);
-      if (readStatus === ORDER_PROCESSING && !resultBlock) {
+      if (readStatus === ORDER_PROCESSING && !resultAt) {
         figures = figures || await this.polled(() => this.endFigures(reads, head.number, record));
         const { due, lateAt, holdsRow } = overdue(figures, started, terminated, Number(session[8]));
         if (head.timestamp >= due) {
@@ -2606,7 +2610,7 @@ class EthernityCloudRunner extends EventTarget {
       outputHead: null,
       landedAt: null
     };
-    if (end.resultBlock === 0) {
+    if (end.resultAt === 0) {
       const ended = ENDED_UNRESULTED[end.outcome] || `its settlement outcome is ${end.outcome}`;
       this.dispatchECEvent(`Order ${record.orderId} was canceled without a result: ${ended}.`, ECLog.WARNING);
       const endRow = end.outcome === 2 || end.outcome === 3 ? ROWS_BY_NAME.ended : null;

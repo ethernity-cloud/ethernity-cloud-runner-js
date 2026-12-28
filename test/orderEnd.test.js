@@ -5,8 +5,9 @@
 // block 60 s of chain time past the first read beyond it, with a notice first
 // on a chain with a base fee and both within the order's gas price cap, which
 // a wallet that signs itself is given as their fee; an order whose session
-// holds a row judged by the validators first; a verdict
-// the approvals contract holds; the setting expireOrders; terminateOrder,
+// holds a row judged by the validators first; a verdict the approvals
+// contract holds; an order a LIVE verdict ended, whose block orderResultAt
+// answers beside the time 0; the setting expireOrders; terminateOrder,
 // settlement, ledgerBalance, withdraw, reclaim; attachTask, which approves
 // nothing without the keys of its request (naming the call that serves it)
 // or with a file nobody serves, and whose order too near its end is
@@ -15,7 +16,7 @@
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
-import { CHAIN, NODE, at, newKeys, orderOf } from './helpers/orderWorld.js';
+import { CHAIN, NODE, at, judgedLive, newKeys, orderOf } from './helpers/orderWorld.js';
 import { KEY, POX, WALLET } from './helpers/runnerWorld.js';
 import { placeOrder, resultOrder, startOrder } from './helpers/poxModels.js';
 import { CAT } from './helpers/kubo.js';
@@ -34,6 +35,7 @@ import { utf8Bytes } from '../suite2Crypto.js';
 
 const OTHER = ethers.getAddress(`0x${'44'.repeat(20)}`);
 const CAP = 2000000n;
+const REFUNDED_LIVE = 'the validators refunded the order while it ran';
 
 after(() => configureResultKeyStore());
 beforeEach(() => configureResultKeyStore({ store: new MemoryResultKeyStore() }));
@@ -227,14 +229,34 @@ test('a verdict the approvals contract holds is waited for and decides', async (
       judged = true;
       w.chain.actions.push(() => {
         delete w.approvals.state.held[0];
-        Object.assign(order, { status: 3, outcome: 2 });
       });
+      judgedLive(w, 0);
     }
   });
   const result = await w.runner.getResultFromOrder(record);
   assert.deepEqual(sent(w), []);
   assert.ok(w.events.some(([message]) => message === `Order 0: ${VERDICT_HELD}`));
-  assert.deepEqual([result.ended, result.outcome], ['the validators refunded the order while it ran', 2]);
+  assert.deepEqual([result.ended, result.outcome], [REFUNDED_LIVE, 2]);
+});
+
+test('an order a LIVE verdict ended while it ran, of which orderResultAt answers the time 0 and the verdict\'s block, ends the wait at once with its refund and no result', async (t) => {
+  for (const started of [true, false]) {
+    const { w, record, keys } = await orderOf(t);
+    if (started) w.chain.actions.push((ctx) => startOrder(w.pox, 0, new ethers.Wallet(taskKey(keys.clientChallenge)).address, ctx));
+    at(w, 60, () => judgedLive(w, 0));
+    const result = await w.runner.getResultFromOrder(record);
+    const [time, block] = (await w.runner.chainReads().call(w.chain.head, record.poxContract.getContract(), 'orderResultAt', 0)).map(Number);
+    const judged = w.pox.state.verdicts[0][1];
+    assert.deepEqual([time, w.chain.blocks[block].timestamp], [0, judged]);
+    assert.ok(w.clock.now() - judged <= 10, 'the wait ends at its next read of the verdict\'s block');
+    assert.deepEqual([result.ended, result.outcome, result.success], [REFUNDED_LIVE, 2, false]);
+    assert.deepEqual([result.report.row, result.report.sentAgain], ['ended', true]);
+    assert.deepEqual([result.resultHash, result.resultTaskCodeInt, result.resultValue, result.resultReading], ['', null, null, null]);
+    assert.ok(w.events.some(([message, level]) => message === `Order 0 was canceled without a result: ${REFUNDED_LIVE}.` && level === ECLog.WARNING));
+    assert.ok(!w.events.some(([message]) => message.includes('OrderResult logs of order')), 'no result\'s log is asked for');
+    assert.equal(await w.runner.ledgerBalance(), 10n ** 18n);
+    assert.deepEqual(sent(w), []);
+  }
 });
 
 test('an expiry another sent ends the wait and nothing is sent', async (t) => {
@@ -550,6 +572,21 @@ test('attachTask approves an open order and reads its result', async (t) => {
   const result = await w.runner.attachTask(orderId);
   assert.equal(result.resultValue, 'attached');
   assert.deepEqual(sent(w).map(([name]) => name), ['_approveOrder']);
+});
+
+test('attachTask of an order a LIVE verdict ends while it waits, or ended before it, answers the refund', async (t) => {
+  for (const ended of [false, true]) {
+    const { w, keys, orderId } = await attachable(t, { approved: true });
+    w.chain.actions.push((ctx) => startOrder(w.pox, orderId, new ethers.Wallet(taskKey(keys.clientChallenge)).address, ctx));
+    if (ended) judgedLive(w, orderId);
+    else at(w, 60, () => judgedLive(w, orderId));
+    w.chain.mine();
+    const result = await w.runner.attachTask(orderId);
+    assert.deepEqual([result.orderId, result.ended, result.outcome, result.success], [orderId, REFUNDED_LIVE, 2, false]);
+    assert.deepEqual([result.report.row, result.resultHash, result.resultTaskCodeInt], ['ended', '', null]);
+    assert.ok(w.clock.now() - w.pox.state.verdicts[orderId][1] <= 10);
+    assert.deepEqual(sent(w), []);
+  }
 });
 
 // ---- a read that reverts ----

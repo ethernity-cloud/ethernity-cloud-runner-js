@@ -5,6 +5,7 @@
 // no result past the limit of a final result (CLOSE_AWAITS); terminate()
 // says what a termination pays and terminates the order; a handle answers
 // one summary, and its terminate() is not held behind a close() that waits;
+// both answer the refund of an order a LIVE verdict ended while it ran;
 // a program that ended before its session opened ends awaitOutput and
 // terminates the order; the result is read with the keys of the session's
 // request, and its summary holds the output rows the result counts, the
@@ -16,6 +17,7 @@ import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import { NODE, NO_INPUT_ACK, sessionWorld, texts } from './helpers/sessionWorld.js';
+import { judgedLive } from './helpers/orderWorld.js';
 import { storedOf } from './helpers/resultStandIn.js';
 import { OPTIONS, RESOURCES, CODE, worldOrSkip } from './helpers/flowWorld.js';
 import { KEY, SECURELOCK, TOKEN, WALLET, parameterSet } from './helpers/runnerWorld.js';
@@ -723,6 +725,55 @@ test('a close() whose read of the result ends with an error throws it, and a sec
   const summary = await w.session.close();
   assert.equal(summary.success, true);
   assert.equal(w.inputRows().length, 1, 'the second close() sends no close row');
+});
+
+// ---- an order a LIVE verdict ended ----
+
+// The LIVE verdict on `w`'s order (orderWorld.judgedLive) `after` seconds of
+// the test's clock once `when(order)` holds of the PoX's order.
+const judgedOnce = (w, when, after = 60) => {
+  let due = null;
+  w.clock.waits.push((now) => {
+    if (due === null && when(w.order())) due = now + after;
+    if (due === null || now < due) return;
+    due = Infinity;
+    judgedLive(w, w.sr.orderId);
+  });
+};
+
+// What the summary `summary` of `w`'s order holds of a LIVE verdict on it:
+// the refund's outcome, no result, the input `open` with no answer.
+const refundedLive = (w, summary, open) => {
+  const o = w.order();
+  assert.deepEqual([o.status, o.outcome, o.sessionStatus, o.resultAt || 0], [3, 2, 3, 0]);
+  assert.equal(w.chain.blocks[o.resultBlock].timestamp, w.pox.state.verdicts[w.sr.orderId][1]);
+  assert.deepEqual([summary.ended, summary.outcome, summary.success], ['the validators refunded the order while it ran', 2, false]);
+  assert.deepEqual([summary.report.row, summary.resultHash, summary.resultTaskCodeInt, summary.outputsCounted], ['ended', '', null, null]);
+  assert.deepEqual([summary.unanswered, summary.foldMatches, summary.sessionStarted], [[open], null, true]);
+  assert.ok(w.clock.now() - w.pox.state.verdicts[w.sr.orderId][1] <= 10);
+  assert.ok(!texts(w).includes('OrderResult logs of order'));
+};
+
+test('close() that waits ends with the refund of an order a LIVE verdict ended after its close row, and so does the handle\'s terminate() then, which sends nothing', async (t) => {
+  const w = await closing(t);
+  if (!w) return;
+  const open = await w.session.sendInput('open');
+  judgedOnce(w, (o) => o.closeRowAt);
+  const summary = await w.session.close();
+  refundedLive(w, summary, open);
+  assert.equal(await w.session.terminate(), summary);
+  assert.deepEqual(w.chain.sentNames(), ['addInput', 'addInput']);
+});
+
+test('terminate() that waits ends with the refund of an order a LIVE verdict ended after its termination', async (t) => {
+  const w = await closing(t);
+  if (!w) return;
+  const open = await w.session.sendInput('open');
+  judgedOnce(w, (o) => o.terminatedAt);
+  const summary = await w.session.terminate();
+  assert.ok(w.order().terminatedAt);
+  refundedLive(w, summary, open);
+  assert.deepEqual(w.chain.sentNames(), ['addInput', 'terminateOrder']);
 });
 
 // ---- a session's ends that never started, and what terminate() tells ----
