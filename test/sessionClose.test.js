@@ -335,24 +335,81 @@ test('terminate() of a session with an input open says what it pays and how long
   }
 });
 
-test('terminate() tells how long a message has been on its way, in seconds and in blocks, only while neither is past its limit: once the blocks are past it tells none', async (t) => {
-  for (const [blocks, told] of [[1, true], [5, false]]) {
-    const w = await closing(t);
-    if (!w) return;
-    const set = w.chain.model(w.record.contracts.matching).state.sets[0];
-    [set[34], set[35], set[36]] = [60000, 3, 1];
-    w.mine();
-    await w.session.sendInput('open');
-    const row = w.chain.blocks.findIndex((block) => block.logs.some((log) => {
-      try { return w.pox.iface.parseLog(log).name === 'InputRow'; } catch (e) { return false; }
-    }));
-    while (w.chain.head < row + blocks) w.mine(1);
-    const { open } = await terminated(w);
-    assert.ok(open.seconds < 60000, `${open.seconds} s`);
-    assert.equal(open.blocks >= blocks && open.blocks < 3, told, `${open.blocks} blocks`);
-    assert.equal(/has been on its way/.test(texts(w)), told, `${open.blocks} blocks`);
-    if (told) assert.ok(texts(w).includes(ON_ITS_WAY(0, open.seconds, open.blocks, { seconds: 60000, blocks: 3 })));
+// The limits at a termination of the tests of when terminate() tells
+// ON_ITS_WAY: 600 s and 6 blocks, and 600 s with a count of blocks of 0.
+const LIMIT = { seconds: 600, blocks: 6 };
+const NO_BLOCKS = { seconds: 600, blocks: 0 };
+
+// The block of the first input row of `w`'s order.
+const inputRowBlock = (w) => w.chain.blocks.findIndex((block) => block.logs.some((log) => {
+  try { return w.pox.iface.parseLog(log).name === 'InputRow'; } catch (e) { return false; }
+}));
+
+// terminate() of a session whose one input is open, `limit` ({ seconds,
+// blocks }) its limit at a termination and its run's allowance 1 s, at a head
+// `blocks` blocks past the input row's block and `seconds` past the time its
+// count starts from (the later of the row's block time and the start's time
+// plus the allowance), the figures the handle read held to those: whether
+// ON_ITS_WAY was told with them and the limit, after TERMINATE_PAYS, and no
+// other line of a message on its way; null where the specification is not
+// held.
+const tellsOnItsWay = async (t, limit, seconds, blocks) => {
+  const w = await closing(t);
+  if (!w) return null;
+  const set = w.chain.model(w.record.contracts.matching).state.sets[0];
+  [set[34], set[35], set[36]] = [limit.seconds, limit.blocks, 1];
+  w.mine();
+  await w.session.sendInput('open');
+  const row = inputRowBlock(w);
+  const from = Math.max(w.chain.blocks[row].timestamp, w.order().startedAt + 1);
+  assert.ok(w.chain.head < row + blocks && w.clock.at <= from + seconds, `head ${w.chain.head} at ${w.clock.at}, input row ${row} counted from ${from}`);
+  while (w.chain.head < row + blocks - 1) w.mine();
+  w.mine(from + seconds - w.clock.at);
+  const { open } = await terminated(w);
+  assert.deepEqual([open.seconds, open.blocks, open.limit], [seconds, blocks, limit]);
+  const all = texts(w);
+  assert.ok(all.includes(TERMINATE_PAYS));
+  const told = all.includes(ON_ITS_WAY(0, seconds, blocks, limit));
+  assert.equal(/has been on its way/.test(all), told);
+  return told;
+};
+
+// Whether terminate() tells ON_ITS_WAY under `limit` is `told` at each
+// [seconds, blocks] of `cases` (tellsOnItsWay).
+const tellsAt = async (t, limit, cases, told) => {
+  for (const [seconds, blocks] of cases) {
+    const answer = await tellsOnItsWay(t, limit, seconds, blocks);
+    if (answer === null) return;
+    assert.equal(answer, told, `${seconds} s and ${blocks} blocks, the limit ${limit.seconds} s and ${limit.blocks} blocks`);
   }
+};
+
+test('terminate() tells how long a message has been on its way where its seconds and its blocks are both below its limit\'s at a termination: the message is not late', async (t) => {
+  await tellsAt(t, LIMIT, [[300, 3], [599, 5]], true);
+});
+
+test('terminate() tells how long a message has been on its way where its seconds are above its limit\'s and its blocks at or below the limit\'s count: the message is not late', async (t) => {
+  await tellsAt(t, LIMIT, [[601, 3], [900, 6]], true);
+});
+
+test('terminate() tells how long a message has been on its way where its blocks are above its limit\'s count and its seconds below the limit\'s: the message is not late', async (t) => {
+  await tellsAt(t, LIMIT, [[300, 7], [599, 12]], true);
+});
+
+test('terminate() tells nothing of a message on its way whose seconds and blocks are both above its limit\'s: the message is late', async (t) => {
+  await tellsAt(t, LIMIT, [[601, 7], [900, 12]], false);
+});
+
+test('terminate() tells how long a message has been on its way whose seconds are equal to its limit\'s and whose blocks are above the limit\'s count: seconds at the limit are not above it, and the message is not late', async (t) => {
+  await tellsAt(t, LIMIT, [[600, 7], [600, 12]], true);
+});
+
+test('terminate() tells how long a message has been on its way under a limit whose count of blocks is 0 where its seconds are equal to the limit\'s: the message is not late', async (t) => {
+  await tellsAt(t, NO_BLOCKS, [[600, 3], [600, 12]], true);
+});
+
+test('terminate() tells nothing of a message on its way under a limit whose count of blocks is 0 where its seconds are above the limit\'s: the message is late whatever its blocks', async (t) => {
+  await tellsAt(t, NO_BLOCKS, [[601, 3], [900, 12]], false);
 });
 
 test('the summary of a closed session is made from a read at or above the head its order\'s end was read at: rows read before it do not stand', async (t) => {

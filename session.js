@@ -91,13 +91,20 @@ export const CLOSE_AWAITS = (order, seconds, hours, soFar) => `Order ${order} ho
 // row's (PoxReader.settlementOf).
 export const CLOSE_SO_FAR = (block, billed) => `; at block ${block} the reader's settlementOf answers hoursBilled ${billed}, the hours to the later of the two rows, which each output row that lands and then the result move`;
 // What terminate() tells before the termination is sent; and of the lowest
-// input no output answers, on its way for `seconds` and `blocks` of `limit`
-// ({ seconds, blocks }, past both of which it is late at a termination, a
-// count of blocks of 0 counting none): `seconds` counted from the later of
-// its input row's block time and the run's start plus its allowance,
-// `blocks` from its input row's block (session._openInput).
+// input no output answers, where it is not late at a termination
+// (lateAtTermination), that it has been on its way for `seconds` and
+// `blocks`, with `limit` ({ seconds, blocks }), its limit at a termination:
+// `seconds` counted from the later of its input row's block time and the
+// run's start plus its allowance, `blocks` from its input row's block
+// (session._openInput).
 export const TERMINATE_PAYS = 'You pay the hours served so far. Where an answer or a message is past its limit you pay the whole hours up to the last answer on the chain.';
 export const ON_ITS_WAY = (position, seconds, blocks, limit) => `Message ${position} has been on its way for ${seconds} s and ${blocks} blocks. Cancelled after ${limit.seconds} s${limit.blocks ? ` and ${limit.blocks} blocks` : ''} you pay up to the last answer alone; cancelled now, up to now.`;
+// Whether an input on its way, `open` (session._openInput: its seconds, its
+// blocks and its limit at a termination), is late at a termination
+// (result-fields.json v6.limits.late): its seconds above the limit's seconds
+// and, where the limit's count of blocks is not 0, its blocks above that
+// count as well.
+const lateAtTermination = (open) => open.seconds > open.limit.seconds && (open.limit.blocks === 0 || open.blocks > open.limit.blocks);
 // What is told of the result of an order terminated, `n` the output rows it
 // counts.
 export const COUNTED = (n) => `The result counts the ${n} answers that reached the chain.`;
@@ -1058,10 +1065,11 @@ export class EthernityCloudSession {
       read of the state and the rows alone (_freshRead) finds PROCESSING and
       not terminated at its block (getOrderStatus and the state's
       terminatedAt) it tells first TERMINATE_PAYS and, where the lowest input
-      of the session that no output answers (_openInput) has been on its way
-      for fewer seconds than its limit at a termination and, where the
-      limit's count of blocks is not 0, for fewer blocks than it, ON_ITS_WAY
-      with those seconds and blocks and the limit's; the seconds count from
+      of the session that no output answers (_openInput) is not late at a
+      termination (lateAtTermination: late is its seconds above the seconds
+      of its limit at a termination and, where the limit's count of blocks
+      is not 0, its blocks above that count as well), ON_ITS_WAY with its
+      seconds and blocks and the limit's; the seconds count from
       the later of its input row's block time and the run's start
       (sessionOf's startedAt) plus the order's run allowance, the blocks from
       its input row's block to the read's. Of any other
@@ -1078,7 +1086,7 @@ export class EthernityCloudSession {
       if (await this._runningUnterminated()) {
         this.runner.dispatchECEvent(TERMINATE_PAYS, ECLog.WARNING);
         const open = await this._openInput();
-        if (open && open.seconds < open.limit.seconds && (open.limit.blocks === 0 || open.blocks < open.limit.blocks)) {
+        if (open && !lateAtTermination(open)) {
           this.runner.dispatchECEvent(ON_ITS_WAY(open.position, open.seconds, open.blocks, open.limit), ECLog.WARNING);
         }
       }
