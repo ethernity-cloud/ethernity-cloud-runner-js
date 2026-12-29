@@ -796,7 +796,7 @@ export class EthernityCloudSession {
     const { chainId, pox: poxAddress, trustedZone } = this.record;
     if (!trustedZone.keySet) {
       if (!this.record.contracts) await this.runner.verifyProtocol(this.record);
-      trustedZone.keySet = await this.runner.keySetOf(this.record.contracts, state.block, this.record.secureLock.imageHash, trustedZone.imageHash);
+      trustedZone.keySet = await this.runner.keySetOf(this.record.contracts, state.block, this.record.secureLock.imageHash, trustedZone.imageHash, trustedZone.unsafe);
     }
     const envelope = await sealEnvelope({
       kind: KIND.sessionInput, publicKey: trustedZone.keySet.publicKey, keyVersion: trustedZone.keySet.keyVersion, orderId: id, chainId, pox: poxAddress, plaintext

@@ -135,6 +135,20 @@ test('a payload or an input is not sealed without the account and the challenge 
   }
 });
 
+test('a session input of order 0 is sealed for order 0 as for every other order: layout orderId and kinds\' session input', async (t) => {
+  const f = fixtures(t);
+  if (!f) return;
+  assert.equal(f.env.layout.find((l) => l.field === 'orderId').value, 'eight zero bytes for kinds 0x01 to 0x03; the order for 0x04 to 0x06');
+  assert.equal(f.env.kinds.find((k) => k.kind === KIND.sessionInput).orderId, 'the order');
+  for (const orderId of [0, 1, 7]) {
+    const envelope = await sealEnvelope({
+      kind: KIND.sessionInput, publicKey: f.publicKey, keyVersion: f.keyVersion, orderId, chainId: f.chainId, pox: f.pox, plaintext: utf8Bytes(`an input of order ${orderId}`)
+    });
+    assert.equal(envelope[12], KIND.sessionInput, String(orderId));
+    assert.equal(readBe(envelope, 17, 8), BigInt(orderId), String(orderId));
+  }
+});
+
 test('a session input names its order: vectors.sessionInputs session-input', async (t) => {
   const f = fixtures(t);
   if (!f) return;

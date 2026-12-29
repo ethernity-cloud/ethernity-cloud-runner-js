@@ -49,7 +49,7 @@ test('a runner holds none of the values a request is sealed for: they stand in t
   assert.equal(record.storage, runner.storage);
   assert.equal(record.poxContract, runner.pox);
   assert.deepEqual(record.secureLock, { name: 'demo', imageHash: null, compose: null });
-  assert.deepEqual(record.trustedZone, { name: 'etny-pynithy-testnet-pox20', imageHash: null, keySet: null, certificate: null });
+  assert.deepEqual(record.trustedZone, { name: 'etny-pynithy-testnet-pox20', imageHash: null, keySet: null, certificate: null, unsafe: false });
   for (const field of ['chainId', 'pox', 'account', 'contracts', 'clientChallenge', 'seed', 'challenge', 'addHash', 'doRequestId', 'orderId', 'order']) {
     assert.equal(record[field], null, field);
   }

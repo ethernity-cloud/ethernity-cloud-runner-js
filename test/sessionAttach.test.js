@@ -270,6 +270,53 @@ test('an OPEN order rejected while the attach\'s approval is on its way ends the
   assert.equal(ENDED_STANDS[REQUEST_BOOKED](0, 9), 'is booked by order 9: attachSession(9) approves it and gives its handle.');
 });
 
+// Request 0's image string names the trustedzone `name`: its strings logged
+// again in a new block, its createdBlock.
+const renamed = (w, name) => {
+  w.chain.actions.push((ctx) => {
+    const request = w.pox.state.requests[0];
+    const fields = request.strings[0].split(':');
+    fields[2] = name;
+    request.strings = [fields.join(':'), ...request.strings.slice(1)];
+    request.createdBlock = ctx.block;
+    ctx.emit(w.pox.address, 'DORequestData', [0, ...request.strings]);
+  });
+  w.mine();
+};
+
+test('an attach holds the trustedzone its request names to the network before the approval: an -unsafe one on a network that is not, and one without the suffix on an -unsafe network, approve nothing', async (t) => {
+  const attested = await attaching(t, { status: 0 });
+  if (!attested) return;
+  renamed(attested, `${TRUSTEDZONE}-unsafe`);
+  await assert.rejects(attested.fresh.attachSession(attested.sr.orderId), (e) => e.message === `${TRUSTEDZONE}-unsafe runs without a CAS: run it on the -unsafe network, setNetwork('BLOXBERG', 'TESTNET_UNSAFE')`);
+  assert.deepEqual(attested.chain.sentNames(), []);
+  assert.equal(attested.pox.state.orders[attested.sr.orderId].status, 0);
+  const unsafe = await attaching(t, { status: 0 });
+  await unsafe.fresh.setNetwork('BLOXBERG', 'TESTNET_UNSAFE', { pox: ethers.getAddress(unsafe.sr.pox), token: TOKEN });
+  await assert.rejects(unsafe.fresh.attachSession(unsafe.sr.orderId), (e) => e.message.includes(`runs only -unsafe trustedzones, and ${TRUSTEDZONE} is provisioned by a CAS`));
+  assert.deepEqual(unsafe.chain.sentNames(), []);
+  assert.equal(unsafe.pox.state.orders[unsafe.sr.orderId].status, 0);
+});
+
+test('the road of an attach\'s trustedzone is kept with its handle: its input\'s key set is read on that road after the runner is set to another network', async (t) => {
+  const w = await attaching(t, { registry: (zone, keyPem) => { zone.builds[`${TRUSTEDZONE}-unsafe`] = [[ZONE_CID, keyPem]]; } });
+  if (!w) return;
+  renamed(w, `${TRUSTEDZONE}-unsafe`);
+  const contracts = { pox: ethers.getAddress(w.sr.pox), token: TOKEN };
+  await w.fresh.setNetwork('BLOXBERG', 'TESTNET_UNSAFE', contracts);
+  const session = await w.fresh.attachSession(w.sr.orderId);
+  assert.equal(session.record.trustedZone.unsafe, true);
+  await w.fresh.setNetwork('BLOXBERG', 'TESTNET', contracts);
+  const roads = [];
+  const keySetOf = w.fresh.keySetOf.bind(w.fresh);
+  w.fresh.keySetOf = (...args) => {
+    roads.push(args[4]);
+    return keySetOf(...args);
+  };
+  await session.sendInput('on the handle\'s road').catch(() => null);
+  assert.deepEqual(roads, [true]);
+});
+
 test('the attach\'s approval holds the request to the challenge the attach read, at the round\'s head: an id a reorganization gave to another request approves nothing', async (t) => {
   const w = await attaching(t, { status: 0 });
   if (!w) return;

@@ -9,6 +9,10 @@
     "url": "git+https://github.com/ethernity-cloud/ethernity-cloud-runner-js.git"
   },
   "main": "runner.js",
+  "files": [
+    "*.js",
+    "contract/"
+  ],
   "scripts": {
     "test": "node --test \"test/**/*.test.js\""
   },

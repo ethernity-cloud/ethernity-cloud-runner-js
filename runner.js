@@ -637,7 +637,9 @@ class EthernityCloudRunner extends EventTarget {
   // `base` gives what the caller asked for: the resources and the settings
   // of the request (requestTerms.settingsOf), the securelock's and the
   // trustedzone's names, the node asked for, the input, whether it is a
-  // session's, how long it waits for a node. checkTerms fills the terms the
+  // session's, how long it waits for a node; the trustedzone's road, whether
+  // its name is an -unsafe one, is kept with it (trustedZone.unsafe), and its
+  // key set is read on that road (keySetOf). checkTerms fills the terms the
   // PoX's reads give, and addRequest the ask of the add's offers
   // (requestTerms.offerAsk), by which the wait for a node reads the offers.
   newRecord({
@@ -660,7 +662,7 @@ class EthernityCloudRunner extends EventTarget {
       requestedNode: node,
       node,
       secureLock: { name: secureLock, imageHash: null, compose: null },
-      trustedZone: { name: trustedZone, imageHash: null, keySet: null, certificate: null },
+      trustedZone: { name: trustedZone, imageHash: null, keySet: null, certificate: null, unsafe: trustedZone !== null && trustedZone.endsWith(UNSAFE_TRUSTEDZONE_SUFFIX) },
       clientChallenge: null,
       seed: null,
       challenge: null,
@@ -781,7 +783,7 @@ class EthernityCloudRunner extends EventTarget {
     this.dispatchECEvent(`TRUSTEDZONE_IMAGE_IPFS_HASH:${zone[0]}`, ECLog.DEBUG);
     this.dispatchECEvent(`ENCLAVE_DOCKER_COMPOSE_IPFS_HASH:${image[2]}`, ECLog.DEBUG);
     this.dispatchECEvent('Checking the suite-2 key sets of the images...');
-    const keySet = await this.keySetOf(record.contracts, block, image[0], zone[0]);
+    const keySet = await this.keySetOf(record.contracts, block, image[0], zone[0], record.trustedZone.unsafe);
     record.secureLock.imageHash = image[0];
     record.secureLock.compose = image[2];
     record.trustedZone.imageHash = zone[0];
@@ -1057,10 +1059,17 @@ class EthernityCloudRunner extends EventTarget {
   isUnsafe = () => !!this.entry && this.entry.type.endsWith(UNSAFE_NETWORK_SUFFIX);
 
   // The trustedzone a run uses: the run's own trustedZoneEnclave, else the
-  // network's (the entry's pynithy trustedzone). An -unsafe trustedzone runs
-  // without a CAS, and runs only on an -unsafe network, which runs no other.
+  // network's (the entry's pynithy trustedzone), held to the network
+  // (holdTrustedZone).
   selectTrustedZone(trustedZoneEnclave) {
-    const name = this.resolveTrustedZoneImage(trustedZoneEnclave);
+    return this.holdTrustedZone(this.resolveTrustedZoneImage(trustedZoneEnclave));
+  }
+
+  // The trustedzone `name` held to the runner's network, an Error before
+  // anything is read or sent where it does not hold: an -unsafe trustedzone
+  // runs without a CAS, and runs only on an -unsafe network, which runs no
+  // other. Answers the name.
+  holdTrustedZone(name) {
     const unsafeZone = name.endsWith(UNSAFE_TRUSTEDZONE_SUFFIX);
     if (unsafeZone && !this.isUnsafe()) {
       const key = this.entry.networkKey;
@@ -3343,7 +3352,9 @@ class EthernityCloudRunner extends EventTarget {
    * getDORequestImages (an Error for a request of no session); its keys the
    * key ring gives under field 4 of its image string (else RequestError,
    * KEYS_NOT_HELD, naming the call that serves the order: keysNotHeld). The
-   * trustedzone is field 2's name; the certificate and the key set its
+   * trustedzone is field 2's name, held to the runner's network as a run's
+   * is (holdTrustedZone: an Error before anything is approved or sent), and
+   * its road is kept with the handle's record; the certificate and the key set its
    * inputs are sealed to are those of the build of that name under which
    * the session's start verifies (trustedZoneBuilds). The order named is
    * acted on, and no other: neither approveTask nor waitForOrder is called.
@@ -3379,6 +3390,7 @@ class EthernityCloudRunner extends EventTarget {
     ], reads);
     if (!images[3]) throw new Error(`Order ${orderId} is not a session's: its request ${id} names no session.`);
     const fields = String(strings[0]).split(':');
+    this.holdTrustedZone(fields[2] || '');
     const record = this.newRecord({ secureLock: null, trustedZone: fields[2] || null, session: true });
     await this.requestBinding(record);
     await this.verifyProtocol(record);
@@ -3519,14 +3531,15 @@ class EthernityCloudRunner extends EventTarget {
   // key sets of the securelock image `securelockHash` and the trustedzone
   // image `trustedzoneHash` (keySet.readKeySets) at `block`, through the image
   // registry and the key store `contracts` names (the PoX's,
-  // verifyProtocol); keySet.KeySetRefusedError where either fails.
-  async keySetOf(contracts, block, securelockHash, trustedzoneHash) {
+  // verifyProtocol), on the -unsafe road where `unsafe` is true (the record's
+  // trustedZone.unsafe); keySet.KeySetRefusedError where either fails.
+  async keySetOf(contracts, block, securelockHash, trustedzoneHash, unsafe) {
     return readKeySets({
       registry: this.pox.at(contracts.imageRegistry, REGISTRY_ABI),
       keyStore: () => resolveKeyStore(contracts.approvals, this.pox.getProvider(), block),
       securelockHash,
       trustedzoneHash,
-      unsafe: this.isUnsafe(),
+      unsafe: unsafe === true,
       blockTag: block
     });
   }
