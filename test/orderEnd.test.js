@@ -4,7 +4,10 @@
 // terminateOrder, withdraw): the expiry of an order past its deadline, at a
 // block 60 s of chain time past the first read beyond it, with a notice first
 // on a chain with a base fee and both within the order's gas price cap, which
-// a wallet that signs itself is given as their fee; an order whose session
+// a wallet that signs itself is given as their fee, a base fee above the cap
+// a refusal and a fee above the ceiling told, the order read again either
+// way, and a node's error answer to the estimate the order's RequestError;
+// the notice's logs in ranges of LOG_RANGE_BLOCKS; an order whose session
 // holds a row judged by the validators first; a verdict the approvals
 // contract holds; an order a LIVE verdict ended, whose block orderResultAt
 // answers beside the time 0; the setting expireOrders; terminateOrder,
@@ -20,11 +23,14 @@ import { CHAIN, NODE, at, judgedLive, newKeys, orderOf } from './helpers/orderWo
 import { KEY, POX, WALLET } from './helpers/runnerWorld.js';
 import { placeOrder, resultOrder, startOrder } from './helpers/poxModels.js';
 import { CAT } from './helpers/kubo.js';
+import { rpcError } from './helpers/chainStandIn.js';
 import { storedOf, taskKey } from './helpers/resultStandIn.js';
 import {
-  CANCEL_AFTER_SECONDS, EXPIRY_OFF, FILE_NOT_SERVED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE, NoNodeError, ORDER_WAIT_TOLD_SECONDS, READS_FAILING_SECONDS,
-  RequestError, TOO_NEAR_BOOKED, TOO_NEAR_CANCELLED, VALIDATORS_JUDGE, VERDICT_HELD, WAIT_ANSWERS, WAIT_FAILING
+  CANCEL_AFTER_SECONDS, END_NODE_ANSWER, EXPIRY_OFF, FILE_NOT_SERVED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE, NoNodeError, ORDER_WAIT_TOLD_SECONDS,
+  READS_FAILING_SECONDS, RequestError, TOO_NEAR_BOOKED, TOO_NEAR_CANCELLED, VALIDATORS_JUDGE, VERDICT_HELD, WAIT_ANSWERS, WAIT_FAILING
 } from '../runner.js';
+import { CAP_BELOW_BASE_FEE } from '../sends.js';
+import { LOG_RANGE_BLOCKS } from '../utils.js';
 import { ECLog, ECStatus } from '../enums.js';
 import { ReadReverted } from '../chainReads.js';
 import { MemoryResultKeyStore, configureResultKeyStore, openResultKeyStore } from '../resultKeyStore.js';
@@ -159,7 +165,7 @@ test('on a chain without a base fee another signer\'s expiry names no fee', asyn
   assert.deepEqual(FEE_FIELDS.filter((field) => field in wallet.asked[0]), []);
 });
 
-test('a base fee above the order\'s cap is waited for and nothing is sent above it', async (t) => {
+test('a base fee above the order\'s cap refuses the notice at each read of the order until it falls, and nothing is sent above it', async (t) => {
   const { w, record } = await endOf(t, 3000000n);
   let lowered = null;
   w.clock.waits.push(() => {
@@ -173,6 +179,137 @@ test('a base fee above the order\'s cap is waited for and nothing is sent above 
   assert.deepEqual(transactions.map(([name]) => name), ['notice', 'expire']);
   assert.ok(transactions[0][2] > lowered);
   assert.ok(transactions.every(([, maxFee]) => maxFee <= CAP));
+});
+
+test('a base fee above the order\'s cap at its deadline is the refusal of the notice: the order is read again, and a result that lands meanwhile is read with nothing sent', async (t) => {
+  const { w, record, keys } = await endOf(t, 3000000n);
+  const { stored, resultTxt, cid } = await storedOf(keys, 0, CHAIN, POX, { text: 'landed while the base fee stood above the cap' });
+  w.kubo.serve(CAT, cid, resultTxt);
+  let posted = false;
+  w.clock.waits.push(() => {
+    if (!posted && headTime(w) >= dueOf(w) + 300) {
+      posted = true;
+      w.chain.actions.push((ctx) => {
+        startOrder(w.pox, 0, new ethers.Wallet(taskKey(keys.clientChallenge)).address, ctx);
+        resultOrder(w.pox, 0, stored, ctx);
+      });
+    }
+  });
+  // A wait that does not end by then ends with the error of a closed runner.
+  at(w, 3600, () => w.runner.close());
+  const result = await w.runner.getResultFromOrder(record);
+  assert.equal(result.resultValue, 'landed while the base fee stood above the cap');
+  assert.deepEqual(sent(w), []);
+  const refused = `The notice of order 0 was refused (${CAP_BELOW_BASE_FEE(3000000n, CAP)}).`;
+  assert.ok(w.events.some(([message, level]) => message === refused && level === ECLog.INFO));
+  assert.equal(CAP_BELOW_BASE_FEE(3000000n, CAP), "the network's base fee of 3000000 wei is above the order's cap of 2000000 wei");
+});
+
+test('a base fee that stands above the order\'s cap past the late end has the expiry sent there, with no notice and no gas test', async (t) => {
+  const { w, record } = await endOf(t, 3000000n);
+  w.pox.state.endTerms[2] = 600;
+  w.chain.mine();
+  at(w, 7200, () => w.runner.close());
+  const result = await w.runner.getResultFromOrder(record);
+  const [[name, , time], ...more] = sent(w);
+  assert.equal(more.length, 0);
+  assert.equal(name, 'expire');
+  assert.ok(time >= dueOf(w) + 600, `${time}`);
+  assert.deepEqual([result.ended, result.outcome], ['it expired', 3]);
+});
+
+test('a fee above the ceiling at an order\'s deadline is told at WARNING once, naming the order and attachTask, and the wait for its end goes on', async (t) => {
+  for (const ending of ['result', 'ceiling raised']) {
+    const { w, record, keys } = await endOf(t);
+    // A base fee of 2 gwei on a chain whose fees follow EIP-1559, under the
+    // order's cap, and a fee ceiling of 1 gwei.
+    w.chain.baseFee = 2000000000n;
+    w.pricing.state.baseFee = true;
+    w.pox.state.gasCap = 3000000000n;
+    w.runner.entry = { ...w.runner.entry, eip1559: true, maxFeePerGasGwei: 1, priorityFeeGwei: 0 };
+    w.chain.mine();
+    let acted = false;
+    const { stored, resultTxt, cid } = await storedOf(keys, 0, CHAIN, POX, { text: 'landed past the ceiling' });
+    w.kubo.serve(CAT, cid, resultTxt);
+    w.clock.waits.push(() => {
+      if (acted || headTime(w) < dueOf(w) + 300) return;
+      acted = true;
+      if (ending === 'ceiling raised') {
+        w.runner.setMaxFeePerGas(10);
+        return;
+      }
+      w.chain.actions.push((ctx) => {
+        startOrder(w.pox, 0, new ethers.Wallet(taskKey(keys.clientChallenge)).address, ctx);
+        resultOrder(w.pox, 0, stored, ctx);
+      });
+    });
+    const result = await w.runner.getResultFromOrder(record);
+    const told = w.events.filter(([message]) => message.startsWith('The notice of order 0 was not sent: '));
+    assert.equal(told.length, 1, ending);
+    const [[message, level]] = told;
+    assert.equal(level, ECLog.WARNING);
+    assert.ok(message.endsWith(" The wait for the order's end goes on and reads it again; attachTask(0) reads order 0 in a later run."), message);
+    assert.ok(message.includes('above the fee ceiling of 1 gwei'), message);
+    if (ending === 'result') {
+      assert.equal(result.resultValue, 'landed past the ceiling');
+      assert.deepEqual(sent(w), []);
+    } else {
+      assert.deepEqual(sent(w).map(([name]) => name), ['notice', 'expire']);
+      assert.equal(result.outcome, 3);
+    }
+  }
+});
+
+test('a node\'s error answer to the estimate of an expiry ends the wait with a RequestError of the request and the order', async (t) => {
+  const { w, record } = await endOf(t);
+  const answer = w.chain.answer.bind(w.chain);
+  const selector = w.pox.iface.getFunction('expire').selector;
+  w.chain.answer = (method, params, index) => {
+    if (method === 'eth_estimateGas' && String(params[0].data).startsWith(selector)) throw rpcError(-32005, 'the node is out of its request quota');
+    return answer(method, params, index);
+  };
+  const error = await w.runner.getResultFromOrder(record).catch((e) => e);
+  assert.ok(error instanceof RequestError, error && error.message);
+  assert.deepEqual([error.doRequestId, error.orderId], [0, 0]);
+  assert.equal(error.message, `${END_NODE_ANSWER('The expiry of order 0', 'the node is out of its request quota')} Request 0, order 0: attachTask(0) waits for it again.`);
+  assert.equal(END_NODE_ANSWER('The expiry of order 0', 'm'), "The expiry of order 0 ended on the node's error answer (m).");
+  assert.deepEqual(sent(w), []);
+  assert.equal(w.pox.state.orders[0].status, 1);
+});
+
+test('the notice\'s logs are read from the first block of the deadline, found once and kept, in ranges of LOG_RANGE_BLOCKS blocks', async (t) => {
+  const { w, record } = await endOf(t, 1000000n);
+  // An RPC that refuses a log query over more than LOG_RANGE_BLOCKS blocks,
+  // and the queries of OrderNoticed each kept as [fromBlock, toBlock].
+  const queries = [];
+  const noticed = w.pox.iface.getEvent('OrderNoticed').topicHash;
+  const answer = w.chain.answer.bind(w.chain);
+  w.chain.answer = (method, params, index) => {
+    if (method === 'eth_getLogs') {
+      const from = Number(BigInt(params[0].fromBlock));
+      const to = Number(BigInt(params[0].toBlock));
+      if (to - from + 1 > LOG_RANGE_BLOCKS) throw rpcError(-32000, `eth_getLogs range exceeds ${LOG_RANGE_BLOCKS} blocks; split the range`);
+      if ((params[0].topics || [])[0] === noticed) queries.push([from, to]);
+    }
+    return answer(method, params, index);
+  };
+  // Once the deadline has passed, 3,100 blocks in one go: the notice's range
+  // is wider than one query.
+  let grown = false;
+  w.clock.waits.push(() => {
+    if (!grown && headTime(w) >= dueOf(w) + 10) {
+      grown = true;
+      w.chain.mine(3100);
+    }
+  });
+  const result = await w.runner.getResultFromOrder(record);
+  assert.deepEqual(sent(w).map(([name]) => name), ['notice', 'expire']);
+  assert.equal(result.outcome, 3);
+  assert.ok(queries.length > 1);
+  assert.ok(queries.every(([from, to]) => to - from + 1 <= LOG_RANGE_BLOCKS));
+  const firstBlock = w.chain.blocks.findIndex((block) => block.timestamp >= dueOf(w));
+  const starts = new Set(queries.filter(([from], i) => i === 0 || queries[i - 1][1] + 1 !== from).map(([from]) => from));
+  assert.deepEqual([...starts], [firstBlock]);
 });
 
 test('a start after a standstill carries the gap and nothing is expired', async (t) => {

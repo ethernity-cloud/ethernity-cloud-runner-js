@@ -13,17 +13,20 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { ethers } from 'ethers';
 import { ECError, ECLog, ECStatus } from '../enums.js';
-import { ADD_ATTEMPTS, NO_STORAGE, RECOVER, RECOVER_TASK, RequestError } from '../runner.js';
+import { ADD_ATTEMPTS, CHAIN_POLL_SECONDS, ENDED_BEFORE_APPROVAL, NO_STORAGE, RECOVER, RECOVER_TASK, RequestError } from '../runner.js';
 import { CLAIMS_ON, LARGE_FILE, STILL_OPEN, TermsRefused, imageKey } from '../requestTerms.js';
 import { SendReverted } from '../sends.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 import { entrySealed } from '../entrySeal.js';
-import { pointerCid, unixfsCid } from '../ipfs.js';
+import { challengeOf } from '../chainReads.js';
+import { cidv1Raw, pointerCid, unixfsCid } from '../ipfs.js';
 import { bytesToHex } from '../suite2Crypto.js';
 import { requestDigest, requestDigestKey } from '../taskDigest.js';
-import { placeOrder } from './helpers/poxModels.js';
+import { placeOrder, resultOrder, startOrder } from './helpers/poxModels.js';
+import { Revert } from './helpers/chainStandIn.js';
+import { storedOf, taskKey } from './helpers/resultStandIn.js';
 import { COMPOSE_CID, IMAGE_CID, NAMED, POX, SECURELOCK, TOKEN, TRUSTEDZONE, WALLET, parameterSet, runnerWorld } from './helpers/runnerWorld.js';
-import { API } from './helpers/kubo.js';
+import { API, CAT } from './helpers/kubo.js';
 import { CODE, ETHER, NODE, OPTIONS, OTHER_NODE, RESOURCES, flowWorld, runOf, worldOrSkip } from './helpers/flowWorld.js';
 import { counting, signWithNonce } from './helpers/nonceSigner.js';
 import { specOrSkip } from './helpers/litvmSpec.js';
@@ -529,6 +532,145 @@ test('an order its node rejected sends the run back to the wait', async (t) => {
   // The task is not sent again: the rejection left its request open.
   assert.equal(w.chain.sentNames().filter((name) => name === 'addDORequestV2').length, 1);
   assert.equal(w.pox.state.requests.length, 1);
+});
+
+// Closes the runner of `w` once its chain has answered more than `bound`
+// requests at one time of the test's clock: a loop of chain reads with no
+// pause in it ends there with the error of a closed runner.
+const pausing = (w, bound = 2000) => {
+  let at = w.clock.now();
+  let count = 0;
+  const answer = w.chain.answer.bind(w.chain);
+  w.chain.answer = (method, params, index) => {
+    if (w.clock.now() !== at) {
+      at = w.clock.now();
+      count = 0;
+    }
+    count += 1;
+    if (count > bound) w.runner.close();
+    return answer(method, params, index);
+  };
+};
+
+// The node NODE places its order on the run's request and, in the same
+// block, `ends(ctx)` (a chain action) does what else that block holds.
+const placedAndEnded = (w, ends) => {
+  w.clock.waits.push(() => {
+    const [request] = w.pox.state.requests;
+    if (!request || w.placed.length) return;
+    w.placed.push(0);
+    w.chain.actions.push((ctx) => {
+      placeOrder(w.pox, 0, NODE, ctx.timestamp);
+      ends(ctx);
+    });
+  });
+};
+
+test('an order neither OPEN nor PROCESSING that holds an approval time is an approved order: its end is read, and nothing is sent for its approval', async (t) => {
+  const w = await worldOrSkip(t, { place: false, post: false, pinned: NODE });
+  if (!w) return;
+  w.pox.state.nodes = { [NODE.toLowerCase()]: { record: [0n, 0, 0, 0, false, 0, ethers.ZeroHash, [1]], terms: [true, true, 0, 0, false, 0n, 0, false] } };
+  w.chain.mine();
+  pausing(w);
+  // The pinned request's order is placed PROCESSING and its result lands in
+  // the block of its placement: the approval's first read finds it CLOSED.
+  w.clock.waits.push(() => {
+    const [request] = w.pox.state.requests;
+    if (!request || w.placed.length) return;
+    w.placed.push(0);
+    (async () => {
+      const keys = await (await w.runner.keyRing()).find(challengeOf(request.strings[0]));
+      const { stored, resultTxt, cid } = await storedOf(keys, 0, w.chain.chainId, POX, { text: 'ended before the approval was read' });
+      w.kubo.serve(CAT, cid, resultTxt);
+      w.chain.actions.push((ctx) => {
+        placeOrder(w.pox, 0, NODE, ctx.timestamp);
+        startOrder(w.pox, 0, new ethers.Wallet(taskKey(keys.clientChallenge)).address, ctx);
+        resultOrder(w.pox, 0, stored, ctx);
+      });
+    })();
+  });
+  assert.equal(await runOf(w, { node: NODE }), null);
+  assert.equal(w.runner.getStatus(), ECStatus.SUCCESS);
+  assert.equal(await w.runner.getResult(), 'ended before the approval was read');
+  assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2']);
+  assert.ok(w.events.some(([message]) => message === 'Order 0 is approved.'));
+  assert.ok(!w.events.some(([message]) => message.includes('ended unapproved')));
+  assert.equal(w.pox.state.requests.length, 1);
+});
+
+test('an order that ended with no approval time and an outcome other than its rejection ends the run with the request\'s error, and is not waited on', async (t) => {
+  const w = await worldOrSkip(t, { place: false, post: false });
+  if (!w) return;
+  pausing(w);
+  // Another sender expired the OPEN order in the block of its placement:
+  // CANCELED with outcome 3, its request booked by it.
+  placedAndEnded(w, () => Object.assign(w.pox.state.orders[0], { status: 3, outcome: 3 }));
+  const error = await runOf(w);
+  assert.ok(error instanceof RequestError, error && error.message);
+  assert.notEqual(error.code, ECError.CLOSED);
+  assert.deepEqual([error.doRequestId, error.orderId], [0, 0]);
+  assert.equal(error.message, `${ENDED_BEFORE_APPROVAL(0, 3)} Request 0, order 0: settlement(0) reads what was decided of it.`);
+  assert.equal(ENDED_BEFORE_APPROVAL(0, 3), 'Order 0 ended before its approval, with the settlement outcome 3 (expired), and its request stays booked by it.');
+  assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2']);
+  assert.ok(!w.events.some(([message]) => message.includes('ended unapproved')));
+});
+
+test('an approval refused while the order stays OPEN has the order read again CHAIN_POLL_SECONDS later', async (t) => {
+  const w = await worldOrSkip(t);
+  if (!w) return;
+  // The PoX refuses the approval until its refusal has been told twice; the
+  // third lands.
+  const refusedAt = [];
+  const dispatch = w.runner.dispatchECEvent;
+  w.runner.dispatchECEvent = (message, level, lines) => {
+    if (message.startsWith('The approval of order 0 was refused')) refusedAt.push(w.clock.now());
+    dispatch(message, level, lines);
+  };
+  const approve = w.pox.sends._approveOrder;
+  w.pox.sends._approveOrder = (s, args, ctx) => {
+    if (refusedAt.length < 2) throw new Revert('order must be open');
+    return approve(s, args, ctx);
+  };
+  assert.equal(await runOf(w), null);
+  assert.equal(refusedAt.length, 2);
+  assert.ok(refusedAt[1] - refusedAt[0] >= CHAIN_POLL_SECONDS, `${refusedAt}`);
+  assert.equal(w.chain.sentNames().filter((name) => name === '_approveOrder').length, 1);
+});
+
+test('a runner whose last run named a node approves the OPEN order of a request that names none at its attach', async (t) => {
+  const w = await worldOrSkip(t, { pinned: NODE });
+  if (!w) return;
+  w.pox.state.nodes = { [NODE.toLowerCase()]: { record: [0n, 0, 0, 0, false, 0, ethers.ZeroHash, [1]], terms: [true, true, 0, 0, false, 0n, 0, false] } };
+  w.chain.mine();
+  assert.equal(await runOf(w, { node: NODE }), null);
+  assert.equal(w.chain.sentNames().includes('_approveOrder'), false);
+  // An OPEN order of a request of the wallet that names no node, placed in
+  // another process: its keys are in the key ring.
+  const keys = { clientChallenge: 'c'.repeat(64), seed: new Uint8Array(32).fill(7) };
+  const challenge = ethers.toUtf8Bytes('the challenge line of a request that names no node');
+  const payload = ethers.toUtf8Bytes('the sealed payload of a request that names no node');
+  await (await w.runner.keyRing()).keep(cidv1Raw(challenge), keys);
+  w.kubo.serve(CAT, cidv1Raw(challenge), challenge);
+  w.kubo.serve(CAT, cidv1Raw(payload), payload);
+  const strings = [`v3:${IMAGE_CID}:${TRUSTEDZONE}:${COMPOSE_CID}:${cidv1Raw(challenge)}:`, `v4:${cidv1Raw(payload)}:${'a'.repeat(64)}`, `v4::${'b'.repeat(64)}`, ''];
+  const requestId = w.pox.state.requests.length;
+  w.chain.actions.push((ctx) => {
+    w.pox.state.requests.push({
+      owner: WALLET.toLowerCase(), hours: 1, status: 0, escrow: ETHER, taken: 0n, createdAt: ctx.timestamp, createdBlock: ctx.block,
+      session: false, pinned: null, order: null, strings, arguments: []
+    });
+    ctx.emit(POX, 'DORequestData', [requestId, ...strings]);
+  });
+  w.chain.mine();
+  w.placed.push(requestId);
+  w.chain.actions.push((ctx) => placeOrder(w.pox, requestId, OTHER_NODE, ctx.timestamp));
+  w.chain.mine();
+  const orderId = w.pox.state.orders.length - 1;
+  assert.equal(w.pox.state.orders[orderId].status, 0);
+  const result = await w.runner.attachTask(orderId);
+  assert.equal(result.orderId, orderId);
+  assert.deepEqual(w.chain.sentNames().slice(-1), ['_approveOrder']);
+  assert.equal(w.pox.state.orders[orderId].status, 2);
 });
 
 test("a pinned request's order is born approved and no approval is sent", async (t) => {

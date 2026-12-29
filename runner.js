@@ -48,7 +48,9 @@ import {
   APPROVALS_ABI, PARAM_EPOCH_SECONDS, PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS, PRICING_ABI, READER_ABI, REGISTRY_ABI,
   SET_ALLOWANCE_BLOCKS, SET_ALLOWANCE_SECONDS, SET_EFFECT_AT, SET_LIMIT_SECONDS
 } from './contract/abi/poxAbi.js';
-import { CHAIN_POLL_SECONDS, ChainReads, Clock, Highest, NodeError, NotHeld, challengeOf, requestOf, requestStrings } from './chainReads.js';
+import {
+  CHAIN_POLL_SECONDS, ChainReads, Clock, Highest, NodeError, NotHeld, challengeOf, nodeErrorMessage, requestOf, requestStrings
+} from './chainReads.js';
 import { FeeCeilingError, SendRefused, SendReverted, Sender, runEnded } from './sends.js';
 import {
   CLAIMS_ON, LARGE_FILE, NO_COMMITS, ORDER_CANCELED, ORDER_CLOSED, ORDER_OPEN, ORDER_PROCESSING, QUOTE_PAGE, QUOTE_PAGE_DEFAULT, REQUEST_AVAILABLE,
@@ -161,6 +163,11 @@ export const TOO_NEAR_BOOKED = (order, id, placed, call) => `Order ${order} ends
 // given ended unapproved: ENDED_UNAPPROVED, then what stands of its request
 // at the block read, by the request's status (ENDED_STANDS).
 export const ENDED_UNAPPROVED = (order, block, id) => `Order ${order} ended unapproved: attachSession() approves no other order and makes no handle. At block ${block} request ${id} `;
+// What the approval of a run's order (approveTask) ends with, a
+// RequestError, where the order ended with no approval time and a
+// settlementOutcome other than OUTCOME_REJECTED: its request stays booked
+// by it.
+export const ENDED_BEFORE_APPROVAL = (order, outcome) => `Order ${order} ended before its approval, with the settlement outcome ${outcome} (${OUTCOMES[outcome] || 'unknown'}), and its request stays booked by it.`;
 export const ENDED_STANDS = {
   [REQUEST_AVAILABLE]: (id) => `is AVAILABLE with its escrow: listRequests() names the order a node places on it, and cancelRequest(${id}) returns the escrow.`,
   [REQUEST_BOOKED]: (id, placed) => `is booked by order ${placed}: attachSession(${placed}) approves it and gives its handle.`,
@@ -297,6 +304,12 @@ export const VALIDATORS_JUDGE = 'The validators judge this order: it ended witho
 export const VERDICT_HELD = 'the approvals contract holds a sealed verdict of the order: it is waited for.';
 export const EXPIRY_OFF = (order) => `Order ${order} has no result at its deadline, and the setting expireOrders is off: the order stays live, and nothing was sent for it.`;
 export const EXPIRED = (order, refund) => `Order ${order} has expired: it ended without a result, and its escrow, less the fixed pay of the notice and the expiry, is in the balance inside the PoX${refund === null ? '' : ` of ${refund} wei`}.`;
+// What the wait for an order's end tells where its notice or its expiry
+// (`what`) is not sent for a fee above the ceiling, `message` the
+// FeeCeilingError's; and the text of the RequestError it ends with where
+// the node answers that send with an error, `message` the node's.
+export const END_FEE_CEILING = (what, order, message) => `${what} was not sent: ${message} The wait for the order's end goes on and reads it again; attachTask(${order}) reads order ${order} in a later run.`;
+export const END_NODE_ANSWER = (what, message) => `${what} ended on the node's error answer (${message}).`;
 // What is told of the states a result carries (holdStates), each once: an
 // entry that does not stand as the result gives it, an entry that is no
 // state, an esr whose wallet keys no state, the entries past those held to
@@ -972,8 +985,8 @@ class EthernityCloudRunner extends EventTarget {
   }
 
   // The wait for a node (waitForOrder) and the approval of its order
-  // (approveTask), answering the block at which the order was read
-  // PROCESSING. An error of theirs that names no request (a RequestError
+  // (approveTask), answering approveTask's { block, status } of the read at
+  // which the order is approved. An error of theirs that names no request (a RequestError
   // does) is thrown as a RequestError of the request, its text ending with
   // what the request stands at and how its escrow comes back (RECOVER of a
   // session's request, RECOVER_TASK of a task's); the end close() makes keeps
@@ -1485,34 +1498,56 @@ class EthernityCloudRunner extends EventTarget {
     return new RequestError(KEYS_NOT_HELD(requestId, openResultKeyStore().location(), instead), requestId, orderId);
   }
 
-  // The approval of the order a node placed. A pinned request's order is
-  // born approved: its status is waited for. Any other order, OPEN at one
-  // block, is approved (_approveOrder, its effect orderApprovedAt not 0)
-  // while its end, orderPlacedAt plus the request's duration, lies at least
-  // its start time-out (orderDeclared's third value) and
-  // APPROVAL_MARGIN_SECONDS ahead of the block's time; otherwise it is
-  // rejected, and the wait for a node goes on (waitForOrder) from that time,
-  // as after a rejection by its node. Before either the request is held to
-  // this run's challenge (heldToRequest): where its id names another
-  // request, the wait goes on for the request found again. An approval the
-  // fee ceiling refuses (FeeCeilingError) is told and tried again
-  // CHAIN_POLL_SECONDS later, so a ceiling raised meanwhile holds from the
-  // next try. Returns once the order is PROCESSING, with the block at which
-  // it was read so.
+  // The approval of the order a node placed. Its status and orderApprovedAt
+  // are read at one block, the head read first: PROCESSING, or neither OPEN
+  // nor PROCESSING with an approval time, is an approved order (`Order
+  // <order> is approved.` told), whose end is read next. Neither OPEN nor
+  // PROCESSING with no approval time is read by its settlementOutcome at
+  // that block: OUTCOME_REJECTED (its request AVAILABLE again) has the wait
+  // for a node go on (waitForOrder) from that time; any other outcome ends
+  // the run with a RequestError of the request (ENDED_BEFORE_APPROVAL),
+  // whose order takes no other. A pinned request's order is born approved:
+  // its status is waited for. Any other order, OPEN at one block, is
+  // approved (_approveOrder, its effect orderApprovedAt not 0) while its
+  // end, orderPlacedAt plus the request's duration, lies at least its start
+  // time-out (orderDeclared's third value) and APPROVAL_MARGIN_SECONDS ahead
+  // of the block's time; otherwise it is rejected, and the wait for a node
+  // goes on (waitForOrder) from that time, as after a rejection by its node.
+  // Before either the request is held to this run's challenge
+  // (heldToRequest): where its id names another request, the wait goes on
+  // for the request found again. An approval refused or reverted
+  // (SendRefused, SendReverted) is told and decides nothing, and the order
+  // is read again CHAIN_POLL_SECONDS later; an approval the fee ceiling
+  // refuses (FeeCeilingError) is told and tried again CHAIN_POLL_SECONDS
+  // later, so a ceiling raised meanwhile holds from the next try; where the
+  // wait for a node answers the order just read again, the next read is
+  // CHAIN_POLL_SECONDS later. Answers { block, status } of the read at which
+  // the order is approved.
   async approveTask(record) {
     const pox = this.pox.getContract();
     const reads = this.chainReads();
+    // The wait for a node from `since` (waitForOrder), and a pause where it
+    // answers the order `ended` again.
+    const waitAgain = async (since, ended) => {
+      await this.waitForOrder(record, since);
+      if (record.orderId === ended) await this.clock.sleep(CHAIN_POLL_SECONDS);
+    };
     for (;;) {
       const head = await this.polled(() => reads.head());
       const { orderId } = record;
-      const status = Number(await this.polled(() => reads.call(head.number, pox, 'getOrderStatus', orderId)));
-      if (status === ORDER_PROCESSING) {
+      const [status, approvedAt] = await this.polled(async () => [
+        Number(await reads.call(head.number, pox, 'getOrderStatus', orderId)),
+        Number(await reads.call(head.number, pox, 'orderApprovedAt', orderId))
+      ]);
+      if (status === ORDER_PROCESSING || (status !== ORDER_OPEN && approvedAt !== 0)) {
         this.dispatchECEvent(`Order ${orderId} is approved.`);
-        return head.number;
+        return { block: head.number, status };
       }
       if (status !== ORDER_OPEN) {
+        const outcome = Number(await this.polled(() => reads.call(head.number, pox, 'settlementOutcome', orderId)));
+        if (outcome !== OUTCOME_REJECTED) throw this.requestFailed(record, ENDED_BEFORE_APPROVAL(orderId, outcome), `settlement(${orderId}) reads what was decided of it`);
         this.dispatchECEvent(`Order ${orderId} ended unapproved; the request waits for another node.`);
-        await this.waitForOrder(record, head.timestamp);
+        await waitAgain(head.timestamp, orderId);
         continue;
       }
       if (record.requestedNode) {
@@ -1542,16 +1577,16 @@ class EthernityCloudRunner extends EventTarget {
             this.dispatchECEvent(`The approval of order ${orderId} was refused (${refused.reason}); its status decides.`);
           } else if (refused instanceof FeeCeilingError) {
             this.dispatchECEvent(`The approval of order ${orderId} was not sent: ${refused.message} It is tried again in ${CHAIN_POLL_SECONDS} s while the order's end lies far enough ahead.`, ECLog.WARNING);
-            await this.clock.sleep(CHAIN_POLL_SECONDS);
           } else {
             throw refused;
           }
+          await this.clock.sleep(CHAIN_POLL_SECONDS);
         }
         continue;
       }
       this.dispatchECEvent(`Order ${orderId} ends at ${end}, too near to run its start time-out of ${startTimeout} s: it is rejected, and the request waits for another node.`, ECLog.WARNING);
       await this.reject(orderId);
-      await this.waitForOrder(record, head.timestamp);
+      await waitAgain(head.timestamp, orderId);
     }
   }
 
@@ -2336,8 +2371,9 @@ class EthernityCloudRunner extends EventTarget {
   // (notice) and the expiry noticeSeconds and CANCEL_AFTER_SECONDS after it,
   // both within the order's gasPriceCapWei (a cap of 0 bounding nothing);
   // else the expiry alone, at any gas price. Its effect is the order
-  // CANCELED. A refusal is no error: the wait reads the order again. Told:
-  // EXPIRED, with the refund the receipt's OrderExpired states.
+  // CANCELED. A refusal is no error: the wait reads the order again; nor is
+  // a fee above the ceiling (endSendFailed). Told: EXPIRED, with the refund
+  // the receipt's OrderExpired states.
   async expire(reads, record, figures, past, late) {
     const pox = record.poxContract.getContract();
     const id = record.orderId;
@@ -2357,11 +2393,34 @@ class EthernityCloudRunner extends EventTarget {
         feeCap: cap
       });
     } catch (refused) {
-      if (!(refused instanceof SendRefused || refused instanceof SendReverted)) throw refused;
-      this.dispatchECEvent(`The expiry of order ${id} was refused (${refused.reason}); the order is read again.`, ECLog.INFO);
+      if (refused instanceof SendRefused || refused instanceof SendReverted) {
+        this.dispatchECEvent(`The expiry of order ${id} was refused (${refused.reason}); the order is read again.`, ECLog.INFO);
+      } else {
+        this.endSendFailed(record, `The expiry of order ${id}`, refused, past);
+      }
       return;
     }
     this.dispatchECEvent(EXPIRED(id, this.receiptRefund(pox, landed, 'OrderExpired')), ECLog.WARNING);
+  }
+
+  // What the wait for the end of the order of `record` makes of an error of
+  // the send of its notice or its expiry (`what`, the send's purpose) that
+  // is no refusal and no revert, at the deadline `past`: a fee above the
+  // ceiling (FeeCeilingError) is told at WARNING once the deadline
+  // (END_FEE_CEILING), and the wait reads the order again; a node's error
+  // answer (chainReads.nodeErrorMessage) is a RequestError of the request and
+  // the order (END_NODE_ANSWER); any other error is thrown as it is.
+  endSendFailed(record, what, error, past) {
+    if (error instanceof FeeCeilingError) {
+      if (!past.ceilingTold) {
+        past.ceilingTold = true;
+        this.dispatchECEvent(END_FEE_CEILING(what, record.orderId, error.message), ECLog.WARNING);
+      }
+      return;
+    }
+    const answered = error.code === ECError.CLOSED ? null : nodeErrorMessage(error);
+    if (answered === null) throw error;
+    throw this.requestFailed(record, END_NODE_ANSWER(what, answered), `attachTask(${record.orderId}) waits for it again`);
   }
 
   // The refundWei of the `name` log of the PoX in the receipt of `landed`,
@@ -2386,7 +2445,8 @@ class EthernityCloudRunner extends EventTarget {
   // the first block at or past the deadline (kept as `past.first`), this
   // wallet's notice sent where none stands (within `cap`); null where none
   // is read yet. A notice refused because one stands ("order noticed") is
-  // another's, found by its log.
+  // another's, found by its log; a fee above the ceiling is told
+  // (endSendFailed) and the log read again.
   async notice(reads, record, past, cap) {
     const pox = record.poxContract.getContract();
     const id = record.orderId;
@@ -2411,8 +2471,11 @@ class EthernityCloudRunner extends EventTarget {
         feeCap: cap
       });
     } catch (refused) {
-      if (!(refused instanceof SendRefused || refused instanceof SendReverted)) throw refused;
-      this.dispatchECEvent(`The notice of order ${id} was refused (${refused.reason}).`, ECLog.INFO);
+      if (refused instanceof SendRefused || refused instanceof SendReverted) {
+        this.dispatchECEvent(`The notice of order ${id} was refused (${refused.reason}).`, ECLog.INFO);
+      } else {
+        this.endSendFailed(record, `The notice of order ${id}`, refused, past);
+      }
     }
     return this.polled(async () => noticed((await reads.head()).number));
   }
@@ -3203,8 +3266,9 @@ class EthernityCloudRunner extends EventTarget {
    * request's input string names a session of suite 2 (v4s:), so the
    * enclaves stay alive for the order duration and take inputs and give
    * outputs as rows of the order's session. Resolves
-   * once the order is PROCESSING, its handle made and session.CLOSE_BILLS
-   * told at WARNING; use the returned EthernityCloudSession to
+   * once the order is approved (approveTask) and its handle made, and where
+   * the approval's read held it PROCESSING session.CLOSE_BILLS is told at
+   * WARNING; use the returned EthernityCloudSession to
    * sendInput / pollOutputs / close. The settings are run()'s.
    */
   async runSession(resources, secureLockEnclave, code, nodeAddress = '', trustedZoneEnclave = null, options = {}) {
@@ -3219,10 +3283,11 @@ class EthernityCloudRunner extends EventTarget {
       const record = await this._submission(resources, secureLockEnclave, code, nodeAddress, trustedZoneEnclave, options, true);
       await this.beforeRequest(record);
       await this.createRequest(record, code);
-      const block = await this.untilApproved(record);
-      this.dispatchECEvent(`Session order ${record.orderId} is processing`);
-      const session = await EthernityCloudSession.create(this, record, { block, processing: true });
-      this.dispatchECEvent(CLOSE_BILLS(record.orderId, session.durationHours), ECLog.WARNING);
+      const approved = await this.untilApproved(record);
+      const processing = approved.status === ORDER_PROCESSING;
+      if (processing) this.dispatchECEvent(`Session order ${record.orderId} is processing`);
+      const session = await EthernityCloudSession.create(this, record, { block: approved.block, processing });
+      if (processing) this.dispatchECEvent(CLOSE_BILLS(record.orderId, session.durationHours), ECLog.WARNING);
       return session;
     } catch (error) {
       this.handleError(error);

@@ -14,7 +14,9 @@ import { poxModel, tokenModel } from './helpers/poxModels.js';
 import { POX_ABI } from '../contract/abi/poxAbi.js';
 import { TOKEN_ABI } from '../contract/abi/tokenAbi.js';
 import { ChainReads, Highest, NotHeld, requestOf } from '../chainReads.js';
-import { CHAIN_STILL, HANDOVER_REFUSED, NO_RECEIPT, POLL_SECONDS, SendRefused, SendReverted, Sender, FeeCeilingError } from '../sends.js';
+import {
+  CAP_BELOW_BASE_FEE, CAP_NO_BASE_FEE, CHAIN_STILL, HANDOVER_REFUSED, NO_RECEIPT, POLL_SECONDS, SendRefused, SendReverted, Sender, FeeCeilingError
+} from '../sends.js';
 import { ECError, networkEntry } from '../enums.js';
 import { cidv1Raw } from '../ipfs.js';
 import EthernityCloudRunner from '../runner.js';
@@ -464,19 +466,36 @@ test('a base fee above the open send\'s fee signs it again at the same nonce: on
   assert.equal(requests(w), 1);
 });
 
-test('a send of a fee cap waits while the base fee is above it and is never signed above it: one request', async () => {
+test('a send of a fee cap whose newest base fee is above the cap, or that reads none, is refused naming the figures before anything is signed, and one at or below it is signed at most at the cap: one request', async () => {
   const address = `0x${'b1'.repeat(20)}`;
   const w = world({ entry: networkEntry('POLYGON', 'TESTNET'), chainId: 80002, baseFee: 50n * 10n ** 9n, address, tokenAddress: `0x${'c1'.repeat(20)}` });
   const cap = 45n * 10n ** 9n;
   const start = w.clock.now();
+  // The base fee falls below the cap 60 s on: a send that waited for it
+  // would be signed then.
   w.clock.waits.push((now) => {
     if (now - start >= 60) w.chain.baseFee = 40n * 10n ** 9n;
   });
+  await assert.rejects(w.sender.send({ ...add(w), feeCap: cap }), (e) => e instanceof SendRefused && e.reason === CAP_BELOW_BASE_FEE(50n * 10n ** 9n, cap));
+  assert.equal(CAP_BELOW_BASE_FEE(50n * 10n ** 9n, cap), "the network's base fee of 50000000000 wei is above the order's cap of 45000000000 wei");
+  assert.ok(w.clock.now() - start < POLL_SECONDS, 'the refusal waits for no base fee to fall');
+  const answer = w.chain.answer.bind(w.chain);
+  let failing = 0;
+  w.chain.answer = (method, params, index) => {
+    // The estimate reads the head once; the read of the base fee after it fails.
+    if (method === 'eth_getBlockByNumber' && failing > 0 && (failing -= 1) === 0) throw rpcError(-32000, 'header not found');
+    return answer(method, params, index);
+  };
+  w.chain.baseFee = 40n * 10n ** 9n;
+  w.chain.mine();
+  failing = 2;
+  await assert.rejects(w.sender.send({ ...add(w), feeCap: cap }), (e) => e instanceof SendRefused && e.reason === CAP_NO_BASE_FEE(cap));
+  assert.equal(CAP_NO_BASE_FEE(cap), "no base fee of the newest block was read to hold to the order's cap of 45000000000 wei");
+  assert.deepEqual(w.chain.sent, []);
   await w.sender.send({ ...add(w), feeCap: cap });
   const signed = ours(w);
   assert.equal(signed.length, 1);
   assert.equal(w.chain.transactions.get(signed[0]).maxFee, cap);
-  assert.ok(w.clock.now() - start >= 60);
   assert.equal(requests(w), 1);
 });
 

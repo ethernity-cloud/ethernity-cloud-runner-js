@@ -9,11 +9,12 @@
 // head (or 'finalized') at which the wallet's count and the effect are
 // judged where no receipt decides (0: the head); `feeCap`, where given, the
 // highest gas price the purpose takes, in wei (an order's gasPriceCapWei):
-// a gas price above it is SendRefused, a maxFeePerGas and a priority fee are
-// lowered to it and the send waits every POLL_SECONDS while the newest base
-// fee is above it, and no fee signed again passes it; the send of another
-// signer names it as its fee; `again` false: a purpose judged lost is
-// SendRefused and not sent again. Sender.send takes it to its end:
+// a gas price above it is SendRefused, and so are a newest base fee above
+// it and none read, read once after the estimate (capped); a maxFeePerGas
+// and a priority fee are lowered to it, and no fee signed again passes it;
+// the send of another signer names it as its fee; `again` false: a purpose
+// judged lost is SendRefused and not sent again. Sender.send takes it to its
+// end:
 //
 // 1. The gas is estimated at the head read before it. An estimate that
 //    reverts is refused only where the call reverts at that head too
@@ -108,6 +109,11 @@ export const NO_RECEIPT = (what, hash, s) => `${what}: transaction ${hash} has n
 // first hand-over.
 export const ESTIMATE_ANSWERED = (what, message) => `${what}: the node answered its gas estimate with an error (${message}); nothing was sent.`;
 export const HANDOVER_REFUSED = (what, message) => `${what}: the node refused the transaction (${message}); nothing was sent.`;
+// The reason of the refusal of a send of a fee cap (capped) on a network
+// whose fees follow EIP-1559: the newest base fee above the cap, and no base
+// fee read.
+export const CAP_BELOW_BASE_FEE = (baseFee, cap) => `the network's base fee of ${baseFee} wei is above the order's cap of ${cap} wei`;
+export const CAP_NO_BASE_FEE = (cap) => `no base fee of the newest block was read to hold to the order's cap of ${cap} wei`;
 
 // A send no node took: nothing of it is on chain.
 export class SendRefused extends Error {
@@ -238,30 +244,33 @@ export class Sender {
     throw new SendRefused(send.what, `it was lost ${NEXT_NONCE_ATTEMPTS} times`);
   }
 
-  // The fee fields `fee` under the send's feeCap: a gasPrice above it
-  // SendRefused; a maxFeePerGas lowered to it, the priority fee at most it,
-  // waited for every POLL_SECONDS while the newest base fee is above the
-  // cap, and while no base fee is read.
-  async capped(send, fee) {
+  // The fee fields of a send, `feeOf(baseFee)` their maker, under the send's
+  // feeCap. With no cap: feeOf(null). With one, on a network whose entry
+  // does not say EIP-1559: feeOf(null), a gasPrice above the cap
+  // SendRefused. On a network whose entry says EIP-1559 the newest block is
+  // read once: a base fee above the cap (CAP_BELOW_BASE_FEE), and none read
+  // (CAP_NO_BASE_FEE), are SendRefused, before anything is signed; else
+  // feeOf(that base fee), its maxFeePerGas lowered to the cap and its
+  // priority fee at most the cap.
+  async capped(send, feeOf) {
     const cap = send.feeCap;
-    if (cap === null || cap === undefined) return fee;
-    if (fee.gasPrice !== undefined) {
-      if (BigInt(fee.gasPrice) > cap) throw new SendRefused(send.what, `the network's gas price of ${fee.gasPrice} wei is above the order's cap of ${cap} wei`);
+    if (cap === null || cap === undefined) return feeOf(null);
+    if (!this.entry.eip1559) {
+      const fee = await feeOf(null);
+      if (fee.gasPrice !== undefined && BigInt(fee.gasPrice) > cap) throw new SendRefused(send.what, `the network's gas price of ${fee.gasPrice} wei is above the order's cap of ${cap} wei`);
       return fee;
     }
-    for (;;) {
-      this.ensureRunning();
-      let baseFee = null;
-      try {
-        baseFee = (await this.reads.head()).baseFee;
-      } catch (error) {
-        baseFee = null;
-      }
-      if (baseFee !== null && baseFee <= cap) {
-        return { ...fee, maxFeePerGas: fee.maxFeePerGas < cap ? fee.maxFeePerGas : cap, maxPriorityFeePerGas: fee.maxPriorityFeePerGas < cap ? fee.maxPriorityFeePerGas : cap };
-      }
-      await this.clock.sleep(POLL_SECONDS);
+    this.ensureRunning();
+    let baseFee = null;
+    try {
+      baseFee = (await this.reads.head()).baseFee;
+    } catch (error) {
+      baseFee = null;
     }
+    if (baseFee === null || baseFee === undefined) throw new SendRefused(send.what, CAP_NO_BASE_FEE(cap));
+    if (baseFee > cap) throw new SendRefused(send.what, CAP_BELOW_BASE_FEE(baseFee, cap));
+    const fee = await feeOf(baseFee);
+    return { ...fee, maxFeePerGas: fee.maxFeePerGas < cap ? fee.maxFeePerGas : cap, maxPriorityFeePerGas: fee.maxPriorityFeePerGas < cap ? fee.maxPriorityFeePerGas : cap };
   }
 
   // The fee ceiling of a type-2 send, in wei, and what set it.
@@ -405,7 +414,7 @@ export class Sender {
   async open(send) {
     const call = await send.build();
     const gas = await this.estimate(send, call);
-    const fee = await this.capped(send, await this.feeFields());
+    const fee = await this.capped(send, (baseFee) => this.feeFields(baseFee));
     let least = 0;
     for (let attempt = 0; attempt < NEXT_NONCE_ATTEMPTS; attempt += 1) {
       this.ensureRunning();
@@ -465,14 +474,14 @@ export class Sender {
   // The fee another signer's send names: none, which the wallet states,
   // but for a send of a feeCap, which names the cap: on a network whose fees
   // follow EIP-1559 as its maxFeePerGas, the entry's priority fee at most the
-  // cap, waited for while the newest base fee is above it (capped); else as
-  // its gas price.
+  // cap, refused where the newest base fee is above the cap or none is read
+  // (capped); else as its gas price.
   async namedFee(send) {
     const cap = send.feeCap;
     if (cap === null || cap === undefined) return {};
     if (!this.entry.eip1559) return { gasPrice: cap };
     const priority = BigInt(this.entry.priorityFeeGwei) * 10n ** 9n;
-    return this.capped(send, { type: 2, maxFeePerGas: cap, maxPriorityFeePerGas: priority });
+    return this.capped(send, async () => ({ type: 2, maxFeePerGas: cap, maxPriorityFeePerGas: priority }));
   }
 
   // The send of another signer, which signs and hands it over itself: its
