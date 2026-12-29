@@ -16,9 +16,10 @@ import { specOrSkip } from './helpers/litvmSpec.js';
 import { CHALLENGE_CID, NODE, sessionWorld } from './helpers/sessionWorld.js';
 import { IMAGE_CID, KEY, TOKEN, TRUSTEDZONE, ZONE_CID } from './helpers/runnerWorld.js';
 import { placeOrder } from './helpers/poxModels.js';
+import { Revert } from './helpers/chainStandIn.js';
 import { storedOf } from './helpers/resultStandIn.js';
 import EthernityCloudRunner, {
-  ENDED_STANDS, ENDED_UNAPPROVED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE, NOT_APPROVED, NoNodeError, RequestError, TOO_NEAR_BOOKED
+  CHAIN_POLL_SECONDS, ENDED_STANDS, ENDED_UNAPPROVED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE, NOT_APPROVED, NoNodeError, RequestError, TOO_NEAR_BOOKED
 } from '../runner.js';
 import { MemoryResultKeyStore, configureResultKeyStore, openResultKeyStore } from '../resultKeyStore.js';
 import { hexToBytes } from '../suite2Crypto.js';
@@ -267,6 +268,58 @@ test('an OPEN order rejected while the attach\'s approval is on its way ends the
   }
   assert.equal(`${ENDED_UNAPPROVED(7, 12, 0)}${ENDED_STANDS[REQUEST_AVAILABLE](0)}`, 'Order 7 ended unapproved: attachSession() approves no other order and makes no handle. At block 12 request 0 is AVAILABLE with its escrow: listRequests() names the order a node places on it, and cancelRequest(0) returns the escrow.');
   assert.equal(ENDED_STANDS[REQUEST_BOOKED](0, 9), 'is booked by order 9: attachSession(9) approves it and gives its handle.');
+});
+
+test('the attach\'s approval holds the request to the challenge the attach read, at the round\'s head: an id a reorganization gave to another request approves nothing', async (t) => {
+  const w = await attaching(t, { status: 0 });
+  if (!w) return;
+  const id = w.sr.orderId;
+  const status = w.pox.iface.getFunction('getOrderStatus').selector;
+  const answer = w.chain.answer.bind(w.chain);
+  let moved = false;
+  // Once the attach has read the order's status, a reorganization gives
+  // request 0's id to an add whose image string names another challenge.
+  w.chain.answer = (method, params, index) => {
+    const answered = answer(method, params, index);
+    if (!moved && method === 'eth_call' && String(params[0].data).startsWith(status)) {
+      moved = true;
+      w.chain.actions.push((ctx) => {
+        const request = w.pox.state.requests[0];
+        request.createdBlock = ctx.block;
+        request.strings = [`v3:${IMAGE_CID}:${TRUSTEDZONE}:QmOtherCompose:bafkreianotherchallengeofanotherrequestxxxxxxxxxxxxxxxxxxxx:`, ...request.strings.slice(1)];
+        ctx.emit(w.pox.address, 'DORequestData', [0, ...request.strings]);
+      });
+      w.chain.mine();
+    }
+    return answered;
+  };
+  const error = await w.fresh.attachSession(id).catch((e) => e);
+  assert.ok(error instanceof RequestError, error && error.message);
+  assert.ok(error.message.startsWith("The request's id names another request after a reorganization of the chain"), error.message);
+  assert.deepEqual(w.chain.sentNames(), []);
+  assert.equal(w.pox.state.orders[id].status, 0);
+});
+
+test('an approval of the attach the network refuses has the order read again CHAIN_POLL_SECONDS later', async (t) => {
+  const w = await attaching(t, { status: 0 });
+  if (!w) return;
+  const id = w.sr.orderId;
+  const refusedAt = [];
+  const told = w.fresh.dispatchECEvent;
+  w.fresh.dispatchECEvent = (message, level) => {
+    if (message.startsWith(`The approval of order ${id} was refused (`)) refusedAt.push(w.clock.now());
+    told(message, level);
+  };
+  const approve = w.pox.sends._approveOrder;
+  w.pox.sends._approveOrder = (s, args, ctx) => {
+    if (refusedAt.length < 2) throw new Revert('order must be open');
+    return approve(s, args, ctx);
+  };
+  const session = await w.fresh.attachSession(id);
+  assert.equal(session.orderId, id);
+  assert.equal(refusedAt.length, 2);
+  assert.ok(refusedAt[1] - refusedAt[0] >= CHAIN_POLL_SECONDS, `${refusedAt}`);
+  assert.equal(w.pox.state.orders[id].status, 1);
 });
 
 test('an OPEN order another send approved and that has ended while the attach\'s approval is refused gets its handle and no CLOSE_BILLS', async (t) => {

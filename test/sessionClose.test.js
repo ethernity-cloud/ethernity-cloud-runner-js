@@ -17,7 +17,7 @@ import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import { NODE, NO_INPUT_ACK, sessionWorld, texts } from './helpers/sessionWorld.js';
-import { judgedLive } from './helpers/orderWorld.js';
+import { at, judgedLive } from './helpers/orderWorld.js';
 import { storedOf } from './helpers/resultStandIn.js';
 import { OPTIONS, RESOURCES, CODE, worldOrSkip } from './helpers/flowWorld.js';
 import { KEY, SECURELOCK, TOKEN, WALLET, parameterSet } from './helpers/runnerWorld.js';
@@ -320,17 +320,72 @@ test('terminate() of a session with an input open says what it pays and how long
     const { summary, open, head } = await terminated(w);
     const all = texts(w);
     assert.ok(all.includes(TERMINATE_PAYS));
-    const limit = matching ? 90 : w.runner.entry.inputLimit.seconds;
     const allowance = matching ? 5 : w.runner.entry.runAllowance.seconds;
     const seconds = onItsWay(head, landedAt(w), w.order().startedAt, allowance);
     assert.equal(open.seconds, seconds);
-    assert.ok(all.includes(ON_ITS_WAY(0, seconds, limit)));
-    assert.match(all, new RegExp(`Message 0 has been on its way for ${seconds} s\\. Cancelled after ${limit} s you pay up to the last answer alone; cancelled now, up to now\\.`));
+    const limit = matching ? { seconds: 90, blocks: 3 } : w.runner.entry.inputLimit;
+    assert.ok(open.blocks < limit.blocks, `${open.blocks} blocks`);
+    assert.ok(all.includes(ON_ITS_WAY(0, seconds, open.blocks, limit)));
+    assert.match(all, new RegExp(`Message 0 has been on its way for ${seconds} s and ${open.blocks} blocks\\. Cancelled after ${limit.seconds} s and ${limit.blocks} blocks you pay up to the last answer alone; cancelled now, up to now\\.`));
     assert.ok(w.order().terminatedAt);
     assert.deepEqual(summary.unanswered, [handle]);
     assert.ok(all.includes(COUNTED(0)));
-    assert.equal(ON_ITS_WAY(0, 25, limit), `Message 0 has been on its way for 25 s. Cancelled after ${limit} s you pay up to the last answer alone; cancelled now, up to now.`);
+    assert.equal(ON_ITS_WAY(0, 25, 2, limit), `Message 0 has been on its way for 25 s and 2 blocks. Cancelled after ${limit.seconds} s and ${limit.blocks} blocks you pay up to the last answer alone; cancelled now, up to now.`);
+    assert.equal(ON_ITS_WAY(0, 25, 2, { seconds: 90, blocks: 0 }), 'Message 0 has been on its way for 25 s and 2 blocks. Cancelled after 90 s you pay up to the last answer alone; cancelled now, up to now.');
   }
+});
+
+test('terminate() tells how long a message has been on its way, in seconds and in blocks, only while neither is past its limit: once the blocks are past it tells none', async (t) => {
+  for (const [blocks, told] of [[1, true], [5, false]]) {
+    const w = await closing(t);
+    if (!w) return;
+    const set = w.chain.model(w.record.contracts.matching).state.sets[0];
+    [set[34], set[35], set[36]] = [60000, 3, 1];
+    w.mine();
+    await w.session.sendInput('open');
+    const row = w.chain.blocks.findIndex((block) => block.logs.some((log) => {
+      try { return w.pox.iface.parseLog(log).name === 'InputRow'; } catch (e) { return false; }
+    }));
+    while (w.chain.head < row + blocks) w.mine(1);
+    const { open } = await terminated(w);
+    assert.ok(open.seconds < 60000, `${open.seconds} s`);
+    assert.equal(open.blocks >= blocks && open.blocks < 3, told, `${open.blocks} blocks`);
+    assert.equal(/has been on its way/.test(texts(w)), told, `${open.blocks} blocks`);
+    if (told) assert.ok(texts(w).includes(ON_ITS_WAY(0, open.seconds, open.blocks, { seconds: 60000, blocks: 3 })));
+  }
+});
+
+test('the summary of a closed session is made from a read at or above the head its order\'s end was read at: rows read before it do not stand', async (t) => {
+  const w = await closing(t);
+  if (!w) return;
+  const handle = await w.session.sendInput('question');
+  // Once the close row lands the node answers the input, then posts the
+  // result over that row.
+  let answered = false;
+  w.clock.waits.push(() => {
+    if (answered || w.order().sessionStatus !== 2) return;
+    answered = true;
+    w.row(0, { ack: BigInt(handle.position) }).then((row) => w.output(row));
+  });
+  w.posts({ when: (o) => o.session.outputs === 1 });
+  // Once the order's end is read, the handle's reads are answered for 30 s by
+  // a replica that holds no block past the one before the answer's.
+  const orderResult = w.runner.orderResult.bind(w.runner);
+  w.runner.orderResult = async (record, watch) => {
+    const read = await orderResult(record, watch);
+    const answerBlock = w.chain.blocks.findIndex((block) => block.logs.some((log) => {
+      try { return w.pox.iface.parseLog(log).name === 'OutputRow'; } catch (e) { return false; }
+    }));
+    w.chain.replicas[1].frozen = answerBlock - 1;
+    w.chain.route = () => 1;
+    at(w, 30, () => { w.chain.route = () => 0; });
+    return read;
+  };
+  const summary = await w.session.close();
+  assert.deepEqual(summary.unanswered, []);
+  assert.equal(summary.outputsCounted, 1);
+  assert.equal(summary.foldMatches, true);
+  assert.ok(!texts(w).includes('rows fold to'));
 });
 
 test('terminate() counts an open message from its row\'s block where it landed after the start\'s time and the run\'s allowance, else from that time, and 0 before it', async (t) => {
@@ -353,7 +408,7 @@ test('terminate() counts an open message from its row\'s block where it landed a
     if (from === 'row') assert.ok(seconds === head - landed && seconds > 0, from);
     if (from === 'allowance') assert.ok(seconds === head - startedAt - allowance && seconds > 0 && seconds < head - landed, from);
     if (from === 'none') assert.equal(seconds, 0, from);
-    assert.ok(texts(w).includes(ON_ITS_WAY(0, seconds, 60000)), from);
+    assert.ok(texts(w).includes(ON_ITS_WAY(0, seconds, open.blocks, { seconds: 60000, blocks: 0 })), from);
   }
 });
 
@@ -372,7 +427,7 @@ test('the allowance terminate() counts with is the parameter set\'s in force at 
     const landed = landedAt(w);
     assert.equal(open.seconds, onItsWay(head, landed, w.order().startedAt, inForce ? 1 : 100000));
     assert.equal(open.seconds, inForce ? head - landed : 0);
-    assert.ok(texts(w).includes(ON_ITS_WAY(0, open.seconds, 60000)));
+    assert.ok(texts(w).includes(ON_ITS_WAY(0, open.seconds, open.blocks, { seconds: 60000, blocks: 0 })));
   }
 });
 

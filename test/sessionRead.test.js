@@ -10,6 +10,8 @@ import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import { NO_INPUT_ACK, sessionWorld } from './helpers/sessionWorld.js';
+import { sealOutput } from './helpers/resultStandIn.js';
+import { cidPointer, unixfsCid } from '../ipfs.js';
 import { hexToBytes, utf8Bytes } from '../suite2Crypto.js';
 import { PROGRAM_ENDED_TEXT, ROWS_USED, SessionError } from '../session.js';
 import { WAIT_ANSWERS } from '../runner.js';
@@ -148,6 +150,21 @@ test('two polls at once each give what is new, and every position is given once'
   for (let i = 0; i < 4 && delivered.length < 3; i += 1) await w.clock.sleep(5);
   stop();
   assert.deepEqual(delivered, [0, 1, 2]);
+});
+
+test('a session output whose text begins with U+FEFF is given with it, as the row\'s digest covers it', async (t) => {
+  const w = await started(t);
+  if (!w) return;
+  const text = '\ufeffan answer that begins with a byte order mark';
+  const object = await sealOutput(utf8Bytes(text), w.record.seed, w.sr.orderId, 0, w.sr.chainId, w.sr.pox);
+  const cid = unixfsCid(object);
+  w.serve(cid, object);
+  w.output(await w.row(0, { ack: NO_INPUT_ACK, sha256: await w.digest(0, text), digest: cidPointer(cid).digest }));
+  w.mine();
+  const [output] = await w.session.pollOutputs();
+  assert.equal(output.why, null);
+  assert.equal(output.data, text);
+  assert.equal(output.data.codePointAt(0), 0xfeff);
 });
 
 test('a row of status save between two answers gives no output and answers nothing', async (t) => {

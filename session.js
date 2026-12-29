@@ -91,12 +91,13 @@ export const CLOSE_AWAITS = (order, seconds, hours, soFar) => `Order ${order} ho
 // row's (PoxReader.settlementOf).
 export const CLOSE_SO_FAR = (block, billed) => `; at block ${block} the reader's settlementOf answers hoursBilled ${billed}, the hours to the later of the two rows, which each output row that lands and then the result move`;
 // What terminate() tells before the termination is sent; and of the lowest
-// input no output answers, on its way for `seconds` of `limit`, the seconds
-// past which it is late at a termination: `seconds` counted from the later
-// of its input row's block time and the run's start plus its allowance
-// (session._openInput).
+// input no output answers, on its way for `seconds` and `blocks` of `limit`
+// ({ seconds, blocks }, past both of which it is late at a termination, a
+// count of blocks of 0 counting none): `seconds` counted from the later of
+// its input row's block time and the run's start plus its allowance,
+// `blocks` from its input row's block (session._openInput).
 export const TERMINATE_PAYS = 'You pay the hours served so far. Where an answer or a message is past its limit you pay the whole hours up to the last answer on the chain.';
-export const ON_ITS_WAY = (position, seconds, limit) => `Message ${position} has been on its way for ${seconds} s. Cancelled after ${limit} s you pay up to the last answer alone; cancelled now, up to now.`;
+export const ON_ITS_WAY = (position, seconds, blocks, limit) => `Message ${position} has been on its way for ${seconds} s and ${blocks} blocks. Cancelled after ${limit.seconds} s${limit.blocks ? ` and ${limit.blocks} blocks` : ''} you pay up to the last answer alone; cancelled now, up to now.`;
 // What is told of the result of an order terminated, `n` the output rows it
 // counts.
 export const COUNTED = (n) => `The result counts the ${n} answers that reached the chain.`;
@@ -133,6 +134,10 @@ export const WAITS_FOR_APPROVAL = (order) => `Order ${order} waits for its appro
 
 const ZERO_HEAD = ethers.ZeroHash;
 const LOW_ACKS = 2n ** 32n;
+// The text of an output's plaintext, its UTF-8 decoded with a byte order
+// mark at its beginning kept as its first character, as the row's digest
+// covers it.
+const OUTPUT_TEXT = new TextDecoder('utf-8', { ignoreBOM: true });
 
 // The rows of order `orderId` of `event` (OutputRow or InputRow) at the
 // positions from `held` to `count` - 1, read by walking the chain back from
@@ -275,8 +280,13 @@ export class EthernityCloudSession {
     this.given = 0;
     this.objectWait = null;
     this.polled = 0;
-    // The read in flight (read): one at a time.
+    // The read of the state and the rows in flight (_rowsRead), and the
+    // giving of the outputs in flight (_giving): one of each at a time. The
+    // input rows this handle's own landed rows name: the position of the
+    // last of them and 1.
     this.reading = null;
+    this.givingNow = null;
+    this.landedInputs = 0;
     // The last of this handle's sends (sendInput, close, terminate): each
     // waits for the one before; the bytes of the sealed inputs this handle
     // sent; the bound of a message (_messageMax), read once.
@@ -356,23 +366,49 @@ export class EthernityCloudSession {
 
   /* --------------------------------------------------------------- reading */
 
-  /** Reads the session at one block, one read at a time: a caller while a
-      read is in flight is given what that read found. */
-  read() {
+  /** Reads the session at one block and gives the outputs of the rows held:
+      its state and its rows one read at a time, a caller while a read is in
+      flight given what that read found (_rowsRead); then the outputs of the
+      rows held, one giving at a time (_giving). */
+  async read() {
+    await this._rowsRead();
+    await this._giving();
+  }
+
+  // The read of the session's state and rows (_read), one at a time: a
+  // caller while one is in flight is given that read's answer.
+  _rowsRead() {
     if (!this.reading) this.reading = this._read().finally(() => { this.reading = null; });
     return this.reading;
+  }
+
+  // A read of the session's state and rows (_read) that begins after the
+  // call: the read in flight, where one is, is waited for first. Answers
+  // whether it stood.
+  async _freshRead() {
+    while (this.reading) await this.reading;
+    return this._rowsRead();
+  }
+
+  // The giving of the outputs of the rows held (_give), one at a time: a
+  // caller while one is in flight is given that one, which gives every row
+  // held until it ends.
+  _giving() {
+    if (!this.givingNow) this.givingNow = this._give().finally(() => { this.givingNow = null; });
+    return this.givingNow;
   }
 
   // The read: the head, then sessionOf and orderTerminatedAt at its block;
   // the start once the state names one (in its startBlock, verified); the
   // rows of each direction the state names past those held (walkRows), each
   // output row's reading holding whether it is the notice of a program that
-  // ended before its session opened (endedNotice); then the outputs of the
-  // rows held (give). A read that fails, or that a
-  // replica answers for a block it does not hold, keeps what is held, and
-  // the next read is made again; reads that fail for READS_FAILING_SECONDS
-  // with none answering are told at WARNING (failedReads), and once more
-  // when a read answers.
+  // ended before its session opened (endedNotice). Answers whether it stood:
+  // a read that fails, or that a replica answers for a block it does not
+  // hold, keeps what is held, and so does a state whose status, counts or
+  // block fall below the state held or whose inputs fall below the rows this
+  // handle landed (landedInputs), a replica behind; the next read is made
+  // again. Reads that fail for READS_FAILING_SECONDS with none answering are
+  // told at WARNING (failedReads), and once more when a read answers.
   async _read() {
     const reads = this.runner.chainReads();
     const pox = this.record.poxContract.getContract();
@@ -391,23 +427,24 @@ export class EthernityCloudSession {
       if (error.code === ECError.CLOSED) throw error;
       this.runner.dispatchECEvent(`Session ${this.orderId}: a read failed (${error.message}); it is made again`, ECLog.DEBUG);
       this.failedReads.failed(error);
-      return;
+      return false;
     }
     const held = this.state;
-    if (held && (state.status < held.status || state.outputs < held.outputs || state.inputs < held.inputs || state.block < held.block)) {
+    if ((held && (state.status < held.status || state.outputs < held.outputs || state.inputs < held.inputs || state.block < held.block)) ||
+        state.inputs < this.landedInputs) {
       this.failedReads.answered();
-      return;
+      return false;
     }
     this.state = state;
     if (state.status === 0) {
       this.failedReads.answered();
-      return;
+      return true;
     }
     try {
       if (!this.start && !this.startRefusal) await this._takeStart(reads, pox, state);
       if (!this.start) {
         this.failedReads.answered();
-        return;
+        return true;
       }
       const outputs = await walkRows({
         reads, pox, orderId: this.orderId, event: 'OutputRow', held: this.outputRows.length, head: this.outputHead,
@@ -435,7 +472,7 @@ export class EthernityCloudSession {
       this.runner.dispatchECEvent(`Session ${this.orderId}: its rows were not read at block ${state.block} (${error.message}); they are read again`, ECLog.DEBUG);
       this.failedReads.failed(error);
     }
-    await this._give(state);
+    return true;
   }
 
   // The start of the session `state` names: its one SessionStarted log in
@@ -490,15 +527,17 @@ export class EthernityCloudSession {
   }
 
   // The outputs of the output rows held past those given, in their order,
-  // at the chain time of `state`: a row that fails its test is not used and
-  // a row of status save gives no output; a used row's stored object is read
-  // by spec/output-seal.json's reader (readOutputObject) through the storage
-  // of the request (fetchObject). While the bytes served under a row's
-  // pointer are not its object, that row and the rows after it wait, until
-  // OBJECT_WAIT_SECONDS of chain time after the read that first found it so,
-  // after which its output is given as not served (why pointer).
-  async _give(state) {
+  // at the chain time of the state held: a row that fails its test is not
+  // used and a row of status save gives no output; a used row's stored
+  // object is read by spec/output-seal.json's reader (readOutputObject)
+  // through the storage of the request (fetchObject). While the bytes served
+  // under a row's pointer are not its object, that row and the rows after it
+  // wait, until OBJECT_WAIT_SECONDS of chain time after the read that first
+  // found it so, after which its output is given as not served (why
+  // pointer).
+  async _give() {
     while (this.given < this.outputRows.length) {
+      const { state } = this;
       const { position, read } = this.outputRows[this.given];
       if (read.why) {
         this.runner.dispatchECEvent(`Session output ${position}: the row fails its ${read.why} test -- not used`, ECLog.WARNING);
@@ -529,7 +568,7 @@ export class EthernityCloudSession {
         code: read.code,
         name: sessionCodeName(read),
         cid,
-        data: opened.plaintext ? new TextDecoder().decode(opened.plaintext) : null,
+        data: opened.plaintext ? OUTPUT_TEXT.decode(opened.plaintext) : null,
         block: Number(read.block),
         why: opened.why || null
       };
@@ -658,7 +697,8 @@ export class EthernityCloudSession {
       row of the session (_ready); then it refuses with a SessionError,
       sending nothing: an order terminated (terminated) or a session that
       takes no input (closed); from SEND_CUTOFF_SECONDS before the order's
-      end on, by the read's block time; past MAX_SESSION_MESSAGES messages
+      end on, by the read's block time, and by the head's time read once
+      more after the add; past MAX_SESSION_MESSAGES messages
       (the seq the enclave expects, _nextSeq, at it); where no output row is
       left for an answer, or only the close row's place among the inputs
       (rows-used). The input is sealed to the suite-2 key of the trustedzone
@@ -705,17 +745,19 @@ export class EthernityCloudSession {
     this.startDeadline = approvedAt + Number(declared[2]) + 1;
   }
 
-  // The state of a read at which the session is started and every row of it
-  // is held, read every CHAIN_POLL_SECONDS of the runner's clock. A start
-  // that fails its test, an order terminated before its start and one with
-  // no start at its start deadline end the wait with a SessionError.
+  // The state of a read of the state and the rows alone that began after the
+  // call and stood (_freshRead), at which the session is started and every
+  // row of it is held, read every CHAIN_POLL_SECONDS of the runner's clock;
+  // no output's object is fetched for it. A start that fails its test, an
+  // order terminated before its start and one with no start at its start
+  // deadline end the wait with a SessionError.
   async _ready() {
     for (let reads = 0; ; reads += 1) {
       if (reads > 0) await this._pause();
-      await this.read();
+      const stood = await this._freshRead();
       if (this.startRefusal) throw new SessionError(`The session's start fails its ${this.startRefusal} test: nothing was sent.`);
       const { state } = this;
-      if (this._held()) return state;
+      if (stood && this._held()) return state;
       if (state && !this.start && state.terminatedAt) throw new SessionError(`Order ${this.orderId} is terminated: nothing was sent.`, 'terminated');
       if (state && !this.start && state.timestamp >= this.startDeadline) {
         throw new SessionError(`Order ${this.orderId} has no start at its start deadline ${this.startDeadline}: nothing was sent.`);
@@ -742,9 +784,9 @@ export class EthernityCloudSession {
     const id = this.orderId;
     if (state.terminatedAt) throw new SessionError(`Order ${id} is terminated: no input is sent.`, 'terminated');
     if (state.status !== 1) throw new SessionError(`The session of order ${id} takes no input (its status is ${state.status}): nothing was sent.`, 'closed');
-    if (state.timestamp >= this.end - SEND_CUTOFF_SECONDS) {
-      throw new SessionError(`Order ${id} ends at ${this.end}: an input from ${this.end - SEND_CUTOFF_SECONDS} on gets a late notice, and nothing was sent.`);
-    }
+    const cutoff = this.end - SEND_CUTOFF_SECONDS;
+    const late = () => new SessionError(`Order ${id} ends at ${this.end}: an input from ${cutoff} on gets a late notice, and nothing was sent.`);
+    if (state.timestamp >= cutoff) throw late();
     const seq = this._nextSeq();
     if (seq >= BigInt(MAX_SESSION_MESSAGES)) throw new SessionError(`The session of order ${id} holds its ${MAX_SESSION_MESSAGES} messages: nothing was sent.`);
     if (state.admitted - state.outputs - this._unanswered().length <= 0 || state.admitted - state.inputs <= 1) {
@@ -762,6 +804,8 @@ export class EthernityCloudSession {
     const told = sizeText(envelope.length, await this._messageMax(state.block), SESSION_BYTES - this.sentBytes);
     if (told) this.runner.dispatchECEvent(told, ECLog.WARNING);
     const cid = await storage.uploadToIPFS(envelope);
+    const reads = this.runner.chainReads();
+    if ((await this.runner.polled(() => reads.head())).timestamp >= cutoff) throw late();
     const pointer = ipfsClient.cidPointer(cid);
     const order = this._order(this.start.taskWallet);
     const row = await inputRow({
@@ -775,6 +819,7 @@ export class EthernityCloudSession {
       effect: (block) => this._inputLanded(block, row, before)
     });
     const position = this._landedPosition(pox, landed, row);
+    this.landedInputs = Math.max(this.landedInputs, position + 1);
     this.sentBytes += envelope.length;
     this.runner.dispatchECEvent(`Session input ${seq} of order ${id} is its input row ${position} (${cid}).`);
     return { orderId: id, position };
@@ -1010,13 +1055,16 @@ export class EthernityCloudSession {
 
   /** Terminates the order (runner.terminateOrder, whose answer or refusal
       stands) once this handle's sends before it have ended. Of an order a
-      read finds PROCESSING and not terminated at its block (getOrderStatus
-      and the state's terminatedAt) it tells first TERMINATE_PAYS and, where
-      the lowest input of the session that no output answers (_openInput)
-      has been on its way for fewer seconds than its limit at a termination,
-      ON_ITS_WAY with those seconds and the limit's; the seconds count from
+      read of the state and the rows alone (_freshRead) finds PROCESSING and
+      not terminated at its block (getOrderStatus and the state's
+      terminatedAt) it tells first TERMINATE_PAYS and, where the lowest input
+      of the session that no output answers (_openInput) has been on its way
+      for fewer seconds than its limit at a termination and, where the
+      limit's count of blocks is not 0, for fewer blocks than it, ON_ITS_WAY
+      with those seconds and blocks and the limit's; the seconds count from
       the later of its input row's block time and the run's start
-      (sessionOf's startedAt) plus the order's run allowance. Of any other
+      (sessionOf's startedAt) plus the order's run allowance, the blocks from
+      its input row's block to the read's. Of any other
       order it tells neither. With `wait` it then answers the order's
       result as the handle sums it up (_summaryOnce), else null; the summary
       is not awaited behind the handle's sends, so a close() that waits for
@@ -1026,11 +1074,13 @@ export class EthernityCloudSession {
   terminate(wait = true) {
     const sent = this._queued(async () => {
       if (this.summarized) return;
-      await this.read();
+      await this._freshRead();
       if (await this._runningUnterminated()) {
         this.runner.dispatchECEvent(TERMINATE_PAYS, ECLog.WARNING);
         const open = await this._openInput();
-        if (open && open.seconds < open.limit.seconds) this.runner.dispatchECEvent(ON_ITS_WAY(open.position, open.seconds, open.limit.seconds), ECLog.WARNING);
+        if (open && open.seconds < open.limit.seconds && (open.limit.blocks === 0 || open.blocks < open.limit.blocks)) {
+          this.runner.dispatchECEvent(ON_ITS_WAY(open.position, open.seconds, open.blocks, open.limit), ECLog.WARNING);
+        }
       }
       await this.runner.terminateOrder(this.orderId);
     });
@@ -1131,9 +1181,10 @@ export class EthernityCloudSession {
   // The lowest input row of the session read as an input that no output row
   // answers and that landed before the input cutoff, where an output row of
   // the rows bought is left for it, at the block of the last read:
-  // { position, seconds, limit }, limit its figures at a termination
+  // { position, seconds, blocks, limit }, limit its figures at a termination
   // (_inputLimit), seconds the chain time from its reference to the read's
-  // head time, 0 where the reference is not past yet. The reference is the
+  // head time, 0 where the reference is not past yet, blocks the blocks from
+  // its input row's block to the read's. The reference is the
   // later of its row's block time and the run's start (sessionOf's
   // startedAt) plus the seconds of the order's run allowance
   // (runner.runAllowance), which stands for the run's block of the result
@@ -1149,7 +1200,9 @@ export class EthernityCloudSession {
       if (landed >= this.end - SEND_CUTOFF_SECONDS) return null;
       const [allowance] = await this.runner.runAllowance(reads, state.block, this.record);
       const reference = Math.max(landed, state.startedAt + allowance);
-      return { position: row.position, seconds: Math.max(0, state.timestamp - reference), limit: await this._inputLimit(state.block) };
+      return {
+        position: row.position, seconds: Math.max(0, state.timestamp - reference), blocks: Math.max(0, state.block - row.block), limit: await this._inputLimit(state.block)
+      };
     }
     return null;
   }
@@ -1157,7 +1210,10 @@ export class EthernityCloudSession {
   // The order's result read with the keys of its request
   // (runner.orderResult, its wait for the order's end running the test of a
   // waited close at each read, _closeGuard) once the order has ended, its
-  // session's rows read to the end, as the handle sums it up: getResultFromOrder's members, its
+  // session's rows read to the end by a read of the state and the rows
+  // (_rowsRead) whose state's block is at or above the head the order's end
+  // was read at (orderResult's head), as the handle sums it up:
+  // getResultFromOrder's members, its
   // outputsCounted among them (field 10, the output rows the result counts;
   // null where the stored result fails a test or the field is absent or
   // outside its form), and unanswered, the handles of the input rows no
@@ -1177,11 +1233,12 @@ export class EthernityCloudSession {
     const id = this.orderId;
     for (let reads = 0; ; reads += 1) {
       if (reads > 0) await this._pause();
-      await this.read();
-      if (this.startRefusal || this._held()) break;
+      await this._rowsRead();
+      if (this.startRefusal) break;
       const { state } = this;
-      if (state && state.status === 0 && state.block >= read.head) {
-        return { ...read.answer, unanswered: [], foldMatches: null, sessionStarted: false };
+      if (state && state.block >= read.head) {
+        if (state.status === 0) return { ...read.answer, unanswered: [], foldMatches: null, sessionStarted: false };
+        if (this._held()) break;
       }
     }
     if (this.startRefusal) {

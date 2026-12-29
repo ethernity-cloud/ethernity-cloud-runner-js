@@ -1,6 +1,8 @@
 // Stand-ins for an order's result: what a trustedzone and its node store for
 // it (pox-smart-contract-litvm spec/result-fields.json v6t, result-seal.json).
 //
+// - sealOutput(...): the stored object of a session's output row
+//   (output-seal.json), sealed to the request's result key.
 // - storedOf(keys, ...): the stored result a node adds for an order of a
 //   request whose keys are `keys` ({ clientChallenge, seed }): a result
 //   string of twenty-two fields (the task code, field 2 by v6t.field2.rule,
@@ -16,6 +18,7 @@ import { proofKey, resultTagMessage, tag } from '../../proofTags.js';
 import { resultDigest, resultDigestKey } from '../../taskDigest.js';
 import { unixfsCid } from '../../ipfs.js';
 import { RESULT_HEADER_BYTES, RESULT_MAGIC, resultSealInfo } from '../../resultSeal.js';
+import { OUTPUT_HEADER_BYTES, OUTPUT_MAGIC, outputSealInfo } from '../../outputSeal.js';
 import {
   AEAD_AES_256_GCM, KDF_HKDF_SHA384, KEMS, KEM_MLKEM768_X25519, MODE_BASE, aesGcmSeal, beBytes, bytesToHex, concatBytes,
   encapsulate, keySchedule, nonceOf, randomBytes, utf8Bytes, xwingKeyPair
@@ -38,6 +41,20 @@ export const sealResult = async (plaintext, seed, orderId, chainId, pox) => {
     beBytes(AEAD_AES_256_GCM, 2), Uint8Array.of(MODE_BASE), beBytes(orderId, 8), beBytes(enc.length, 2), beBytes(ctLen, 4));
   if (header.length !== RESULT_HEADER_BYTES) throw new Error('the header of an ECR2 envelope is 26 bytes');
   const { key, baseNonce } = await keySchedule(KEM_MLKEM768_X25519, sharedSecret, resultSealInfo({ chainId, pox, header }));
+  const ct = await aesGcmSeal(key, nonceOf(baseNonce, 0), header, plaintext);
+  return utf8Bytes(bytesToHex(concatBytes(header, enc, ct)));
+};
+
+// The stored object of the output row at `position` of order `orderId` on
+// `chainId` and `pox` whose plaintext is `plaintext` (bytes), sealed to the
+// result key of `seed` (spec/output-seal.json): the lower-case hex of the
+// envelope ECO2, as its bytes.
+export const sealOutput = async (plaintext, seed, orderId, position, chainId, pox) => {
+  const { enc, sharedSecret } = encapsulate(KEM_MLKEM768_X25519, xwingKeyPair(seed).publicKey, randomBytes(KEMS[KEM_MLKEM768_X25519].randomnessBytes));
+  const header = concatBytes(utf8Bytes(OUTPUT_MAGIC), Uint8Array.of(0x01), beBytes(KEM_MLKEM768_X25519, 2), beBytes(KDF_HKDF_SHA384, 2),
+    beBytes(AEAD_AES_256_GCM, 2), Uint8Array.of(MODE_BASE), beBytes(orderId, 8), beBytes(position, 8), beBytes(enc.length, 2), beBytes(plaintext.length + 16, 4));
+  if (header.length !== OUTPUT_HEADER_BYTES) throw new Error('the header of an ECO2 envelope is 34 bytes');
+  const { key, baseNonce } = await keySchedule(KEM_MLKEM768_X25519, sharedSecret, outputSealInfo({ chainId, pox, header }));
   const ct = await aesGcmSeal(key, nonceOf(baseNonce, 0), header, plaintext);
   return utf8Bytes(bytesToHex(concatBytes(header, enc, ct)));
 };

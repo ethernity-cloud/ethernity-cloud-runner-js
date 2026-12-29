@@ -2776,12 +2776,14 @@ class EthernityCloudRunner extends EventTarget {
   // NO_STATE, STATE_REPLACED, STATE_REFUSED or STATE_UNSAVED (STATE_WALKED
   // after it where the walk ended above the entry's version). A saved entry
   // that holds a state enters the state cache under the chain, the registry,
-  // the wallet and the key. [] where the esr is no object or its entries no
-  // array.
+  // the securelock the record names, the wallet and the key, and none does
+  // where the record names no securelock (an attach's). [] where the esr is
+  // no object or its entries no array.
   async holdStates(record, reads, end, view) {
     const entries = esrEntries(view);
     if (entries === null) return [];
     const id = record.orderId;
+    const secureLock = record.secureLock.name;
     const warn = (text) => this.dispatchECEvent(text, ECLog.WARNING);
     const items = entries.map(stateItem);
     const walletWhy = entries.length ? walletRefusal(view.esr) : null;
@@ -2823,7 +2825,9 @@ class EthernityCloudRunner extends EventTarget {
       Object.assign(item, { standing: standing.standing, registryVersion: numberOf(held), registryCid: standing.registry.cid, refusedRows: standing.rows });
       const version = String(entry.version);
       if (standing.standing === SAVED) {
-        if (cache && node.members.has('state')) cache.set(this.cacheChain(), registry.address, wallet, entry.key, node.members.get('state').value, item.version, item.cid);
+        if (cache && secureLock && node.members.has('state')) {
+          cache.set(this.cacheChain(), registry.address, secureLock, wallet, entry.key, node.members.get('state').value, item.version, item.cid);
+        }
       } else if (standing.standing === REPLACED) {
         warn(STATE_REPLACED(id, entry.key, version, held));
       } else if (standing.standing === REFUSED) {
@@ -2873,7 +2877,8 @@ class EthernityCloudRunner extends EventTarget {
   // `view` (LOCAL mode reads no chain): each entry of its esr with no
   // standing, its why LOCAL_STATES; each entry that is a state by its form,
   // of an esr whose wallet is in its form, and that holds a state is cached
-  // as the result states it, under LOCAL_CHAIN and no registry.
+  // as the result states it, under LOCAL_CHAIN, no registry and no
+  // securelock (the empty name).
   _localStates(view) {
     const entries = esrEntries(view);
     if (entries === null) return [];
@@ -2882,7 +2887,7 @@ class EthernityCloudRunner extends EventTarget {
     return entries.map((node) => {
       const item = { ...stateItem(node), why: LOCAL_STATES };
       if (cache && keyed && entryRefusal(node) === null && node.members.has('state')) {
-        cache.set(LOCAL_CHAIN, '', view.esr.wallet, item.key, node.members.get('state').value, item.version, item.cid);
+        cache.set(LOCAL_CHAIN, '', '', view.esr.wallet, item.key, node.members.get('state').value, item.version, item.cid);
       }
       return item;
     });
@@ -2985,15 +2990,18 @@ class EthernityCloudRunner extends EventTarget {
    * before the cache is read and before any task (callRegistry): a PoX that
    * names none ends the call with stateRegistry.NoStateRegistry, and a
    * `registryAddress` other than the PoX's with an Error. Where `force` is
-   * not given, the cache is on, a wallet is known (`enclaveWallet`, else the
-   * one the results of the securelock named) and the cache holds an entry of
-   * the key under the runner's chain and that registry, a FREE check reads
-   * the key's state in the registry at the head the registry was read at,
-   * tried as the reads before a request are; the entry is served (fromCache
-   * and checkedOnChain true, standing resultStates.SAVED) where its CID and
-   * the registry's are both known and equal, and where a CID is missing on
-   * one side, where the two versions are equal. A check that fails is told at
-   * DEBUG and the task runs; close() ends the call (ECError.CLOSED).
+   * not given, the cache is on, the securelock the task would run on is
+   * known (`secureLockEnclave`, else the last run's), a wallet is known
+   * (`enclaveWallet`, else the one the results of the securelock named) and
+   * the cache holds an entry of the key under the runner's chain, that
+   * registry and that securelock, a FREE check reads the key's state in the
+   * registry at the head the registry was read at, tried as the reads before
+   * a request are; the entry is served (fromCache and checkedOnChain true,
+   * standing resultStates.SAVED) where its CID and the registry's are both
+   * known and equal, and where a CID is missing on one side, where the two
+   * versions are equal: checkedOnChain holds the CID and the version to the
+   * registry, and the state's bytes to nothing. A check that fails is told
+   * at DEBUG and the task runs; close() ends the call (ECError.CLOSED).
    *
    * Otherwise one state-fetch task runs by run(), on the securelock, the
    * node, the trustedzone, the resources and the options the caller gives:
@@ -3023,7 +3031,7 @@ class EthernityCloudRunner extends EventTarget {
     let wallet = enclaveWallet || this.esrWallet(enclave);
     const found = this.localMode ? null : await this.callRegistry('esrRead', registryAddress);
     const cache = this._getStateCache();
-    const entry = !force && cache && wallet && found ? cache.get(this.cacheChain(), found.registry.address, wallet, key) : null;
+    const entry = !force && cache && enclave && wallet && found ? cache.get(this.cacheChain(), found.registry.address, enclave, wallet, key) : null;
     if (entry) {
       try {
         const state = await this.readBeforeRequest(() => found.registry.state(found.block, wallet, key));

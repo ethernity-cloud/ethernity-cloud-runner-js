@@ -71,15 +71,17 @@ export const sessionWorld = async (t, {
   // node's result `stored` (bytes), which closes its session.
   w.terminate = () => w.chain.actions.push((ctx) => w.pox.sends.terminateOrder(w.pox.state, [BigInt(orderId)], { from: WALLET.toLowerCase(), timestamp: ctx.timestamp }));
   w.result = (stored) => w.chain.actions.push((ctx) => resultOrder(w.pox, orderId, stored, ctx));
-  // An output row with no object at `position` with `ack`, `status`, `code`
-  // and `sha256`, tagged under the proof key of the vectors' challenge.
+  // An output row at `position` with `ack`, `status`, `code` and `sha256`,
+  // its object the raw block whose pointer digest is `digest` (none where
+  // it is 32 zero bytes), tagged under the proof key of the vectors'
+  // challenge.
   const key = await proofKey(sr.suite2Session.challenge);
   const order = { chainId: sr.chainId, pox: sr.pox, orderId, taskWallet: sr.session.taskWallet };
   // The output row's digest of `text` at `position` under that key and the
   // order's head.
   w.digest = (position, text) => outputRowDigest(key, order, position, utf8Bytes(text));
-  w.row = async (position, { ack, status = 'ok', code = 0, sha256 = new Uint8Array(32) }) => {
-    const fields = concatBytes(Uint8Array.of(0x02), beBytes(ack, 8), Uint8Array.of(STATUS[status]), beBytes(code, 4), Uint8Array.of(2), new Uint8Array(32), sha256, beBytes(1200 + position, 8));
+  w.row = async (position, { ack, status = 'ok', code = 0, sha256 = new Uint8Array(32), digest = new Uint8Array(32) }) => {
+    const fields = concatBytes(Uint8Array.of(0x02), beBytes(ack, 8), Uint8Array.of(STATUS[status]), beBytes(code, 4), Uint8Array.of(2), digest, sha256, beBytes(1200 + position, 8));
     return concatBytes(fields, await tag(key, outputTagMessage(order, position, fields)));
   };
   w.handle = (position) => ({ orderId, position });

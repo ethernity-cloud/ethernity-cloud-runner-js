@@ -15,7 +15,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
-import { sessionWorld, texts } from './helpers/sessionWorld.js';
+import { NO_INPUT_ACK, sessionWorld, texts } from './helpers/sessionWorld.js';
+import { rpcError } from './helpers/chainStandIn.js';
 import { KEY, TOKEN } from './helpers/runnerWorld.js';
 import EthernityCloudRunner from '../runner.js';
 import { TermsRefused } from '../requestTerms.js';
@@ -168,6 +169,99 @@ test('an input inside the last SEND_CUTOFF_SECONDS of the order: nothing is sent
   w.mine(w.session.end - SEND_CUTOFF_SECONDS - w.clock.now());
   await assert.rejects(w.session.sendInput('late'), (e) => e instanceof SessionError && /gets a late notice, and nothing was sent/.test(e.message));
   assert.equal(w.rows().length, 0);
+});
+
+test('an input whose add ends at or past the input cutoff is not sent: the head\'s time is read once more after the add', async (t) => {
+  const w = await inputSession(t);
+  if (!w) return;
+  // The read before the seal stands 100 s before the cutoff; the API answers
+  // 503 for 40 tries 5 s apart before it takes the add.
+  w.mine(w.session.end - SEND_CUTOFF_SECONDS - 100 - w.clock.now());
+  w.kubo.answers = Array(40).fill(503);
+  await assert.rejects(w.session.sendInput('added late'), (e) => e instanceof SessionError && /gets a late notice, and nothing was sent/.test(e.message));
+  assert.equal(w.kubo.added.length, 1, 'the input was added');
+  assert.ok(w.chain.blocks[w.chain.head].timestamp >= w.session.end - SEND_CUTOFF_SECONDS);
+  assert.equal(w.rows().length, 0);
+  assert.deepEqual(w.chain.sentNames(), []);
+});
+
+test('an input is decided on a read of the session made for it that stood: after a read that fails, after one a replica behind answers below the handle\'s own landed row, and with a read in flight from before the call, the next input carries the next seq', async (t) => {
+  for (const road of ['failed', 'behind', 'in flight']) {
+    const w = await inputSession(t);
+    if (!w) return;
+    const sessionOf = w.pox.iface.getFunction('sessionOf').selector;
+    const isSessionOf = (method, params) => method === 'eth_call' && String(params[0].data).startsWith(sessionOf);
+    if (road === 'failed') {
+      await w.session.sendInput('a');
+      const answer = w.chain.answer.bind(w.chain);
+      let failing = 1;
+      w.chain.answer = (method, params, index) => {
+        if (failing && isSessionOf(method, params)) {
+          failing = 0;
+          throw rpcError(-32005, 'the node is out of its request quota');
+        }
+        return answer(method, params, index);
+      };
+      await w.session.sendInput('b');
+    } else if (road === 'behind') {
+      await w.session.sendInput('a');
+      const landed = w.chain.blocks.findIndex((block) => block.logs.some((log) => {
+        try { return w.pox.iface.parseLog(log).name === 'InputRow'; } catch (e) { return false; }
+      }));
+      // Every read is answered by a replica whose head is the block before
+      // the row's, and moves on with the chain.
+      w.chain.replicas[1].lag = w.chain.head - (landed - 1);
+      w.chain.route = () => 1;
+      await w.session.sendInput('b');
+    } else {
+      // The handle's read in flight takes its head and waits for sessionOf;
+      // another handle's input lands meanwhile, and the handle's input is
+      // asked for while that read is still in flight.
+      const other = await EthernityCloudSession.create(w.runner, w.record);
+      let release = null;
+      const gate = new Promise((resolve) => { release = resolve; });
+      let held = false;
+      const send = w.provider._send.bind(w.provider);
+      w.provider._send = async (payload) => {
+        if (!held && [payload].flat().some((request) => isSessionOf(request.method, request.params))) {
+          held = true;
+          await gate;
+        }
+        return send(payload);
+      };
+      const polled = w.session.pollOutputs();
+      while (!held) await new Promise((resolve) => { setTimeout(resolve, 5); });
+      await other.sendInput('a');
+      const sent = w.session.sendInput('b');
+      await new Promise((resolve) => { setTimeout(resolve, 50); });
+      release();
+      await polled;
+      await sent;
+    }
+    assert.deepEqual(w.rows().map((row) => readBe(row, 1, 8)), [0n, 1n], road);
+  }
+});
+
+test('an input is sent on a read of the state and the rows alone: an output\'s object no endpoint answers yet does not hold it back', async (t) => {
+  const w = await inputSession(t);
+  if (!w) return;
+  const digest = ethers.getBytes(ethers.sha256(ethers.toUtf8Bytes('an object no endpoint answers yet')));
+  const cid = ipfs.pointerCid(2, digest);
+  w.output(await w.row(0, { ack: NO_INPUT_ACK, digest }));
+  w.mine();
+  let asked = false;
+  const fetch = w.kubo.fetch.bind(w.kubo);
+  w.kubo.fetch = async (url, init) => {
+    if (String(url).includes(cid)) {
+      asked = true;
+      await new Promise((resolve) => { setTimeout(resolve, 1500); });
+    }
+    return fetch(url, init);
+  };
+  assert.deepEqual(await w.session.sendInput('not held back'), { orderId: w.sr.orderId, position: 0 });
+  assert.equal(asked, false, 'no endpoint was asked for the object');
+  assert.equal(w.rows().length, 1);
+  assert.equal(w.session.outputRows.length, 1, 'the row is read');
 });
 
 test('past MAX_SESSION_MESSAGES inputs of the order, counted over its rows, nothing is sent', async (t) => {

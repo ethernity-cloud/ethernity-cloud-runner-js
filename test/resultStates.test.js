@@ -15,7 +15,7 @@ import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
-import { NAMED, POX } from './helpers/runnerWorld.js';
+import { NAMED, POX, SECURELOCK } from './helpers/runnerWorld.js';
 import { commitRefused, stateCommit } from './helpers/poxModels.js';
 import { CAT } from './helpers/kubo.js';
 import { ENCLAVE_CHALLENGE, storedOf } from './helpers/resultStandIn.js';
@@ -75,9 +75,9 @@ const resultOf = async (t, text, { before = () => {}, during = null, run = false
   return { ...o, answer: await o.w.runner.getResultFromOrder(held) };
 };
 
-// The entry of the world's cache of `key` of ESR under the runner's chain and
-// the PoX's registry.
-const cached = (w, key = 'counter') => w.runner._getStateCache().get(String(CHAIN), NAMED.stateRegistry, ESR, key);
+// The entry of the world's cache of `key` of ESR under the runner's chain,
+// the PoX's registry and the securelock the order's record names.
+const cached = (w, key = 'counter') => w.runner._getStateCache().get(String(CHAIN), NAMED.stateRegistry, SECURELOCK, ESR, key);
 
 // How many times `text` was told at WARNING.
 const told = (w, text) => w.events.filter(([message, level]) => message === text && level === ECLog.WARNING).length;
@@ -202,7 +202,7 @@ test('a wallet outside its form names no state, told once; an esr of null and en
   assert.deepEqual(answer.resultStates.map((item) => [item.standing, item.why]), [[null, why], [null, why]]);
   assert.equal(told(w, ESR_NO_STATE(0, why)), 1);
   assert.deepEqual(toldAs(w, 'Order 0: the result\'s esr entry'), []);
-  assert.equal(w.runner._getStateCache().get(String(CHAIN), NAMED.stateRegistry, odd, 'counter'), null);
+  assert.equal(w.runner._getStateCache().get(String(CHAIN), NAMED.stateRegistry, SECURELOCK, odd, 'counter'), null);
   for (const esr of ['null', `{"wallet":"${ESR}","entries":5}`, `{"wallet":"${ESR}","entries":{"0":{"key":"counter"}}}`, `{"wallet":"${ESR}"}`]) {
     const run = await resultOf(t, envelope(null, { esr }), { run: true });
     assert.equal(run.w.runner.getStatus(), ECStatus.SUCCESS, esr);

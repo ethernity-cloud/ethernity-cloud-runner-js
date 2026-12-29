@@ -144,30 +144,33 @@ export class StateCache {
   }
 
   // The backend's key of an entry: `<chain id>|<registry, lower
-  // case>|<wallet, lower case>|<key>`.
-  static key(chainId, registry, wallet, key) {
-    return `${chainId}|${String(registry).toLowerCase()}|${String(wallet).toLowerCase()}|${key}`;
+  // case>|<securelock, as JSON.stringify writes it>|<wallet, lower
+  // case>|<key>`.
+  static key(chainId, registry, secureLock, wallet, key) {
+    return `${chainId}|${String(registry).toLowerCase()}|${JSON.stringify(String(secureLock))}|${String(wallet).toLowerCase()}|${key}`;
   }
 
-  // The entry of `key` of `wallet` cached under the chain `chainId` and the
-  // state registry `registry`, a copy; null for none. An entry cached under
-  // another chain or registry is not read.
-  get(chainId, registry, wallet, key) {
-    const e = this.backend.get(StateCache.key(chainId, registry, wallet, key));
+  // The entry of `key` of `wallet` cached under the chain `chainId`, the
+  // state registry `registry` and the securelock `secureLock` whose result
+  // carried it, a copy; null for none. An entry cached under another chain,
+  // registry or securelock is not read.
+  get(chainId, registry, secureLock, wallet, key) {
+    const e = this.backend.get(StateCache.key(chainId, registry, secureLock, wallet, key));
     return e ? { ...e } : null;
   }
 
   // Caches `state` of `key` of `wallet` at `version` (as the result gives
-  // it) with `cid` under the chain `chainId` and the state registry
-  // `registry`.
-  set(chainId, registry, wallet, key, state, version, cid) {
-    this.backend.set(StateCache.key(chainId, registry, wallet, key), {
+  // it) with `cid` under the chain `chainId`, the state registry `registry`
+  // and the securelock `secureLock` whose result carried it.
+  set(chainId, registry, secureLock, wallet, key, state, version, cid) {
+    this.backend.set(StateCache.key(chainId, registry, secureLock, wallet, key), {
       state,
       version,
       cid,
       wallet,
       chainId,
       registry,
+      secureLock,
       savedAt: Math.floor(Date.now() / 1000),
     });
   }
