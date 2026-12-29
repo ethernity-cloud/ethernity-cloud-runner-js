@@ -19,6 +19,16 @@ import {
   ADD_RESULT_SELECTOR, READ_TESTS, pointerOf, readResult, readStored, runBlock, storedCid
 } from '../storedResult.js';
 import { unixfsCid } from '../ipfs.js';
+import { generateWallet } from '../utils.js';
+
+test('the task wallet the two challenges derive, and false with nothing written outside the runner\'s log where none is derived', (t) => {
+  const written = [];
+  t.mock.method(console, 'log', (...args) => written.push(args));
+  const key = createHash('sha256').update(createHash('sha256').update('ab').digest('hex')).digest('hex');
+  assert.equal(generateWallet('a', 'b'), new ethers.Wallet(`0x${key}`).address);
+  assert.equal(generateWallet(Symbol('no text'), 'b'), false);
+  assert.deepEqual(written, []);
+});
 
 const TRANSACTION_STATUSES = ['decoded', 'otherOrder', 'noCode'];
 const coder = ethers.AbiCoder.defaultAbiCoder();

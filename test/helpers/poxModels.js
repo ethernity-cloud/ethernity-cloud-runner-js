@@ -204,7 +204,6 @@ export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = 
       if (ctx.timestamp >= o.placedAt + s.requests[o.request].hours * 3600) throw new Revert('order ended');
       o.status = 1;
       o.approvedAt = ctx.timestamp;
-      ctx.emit('_orderApprovedEV', [ethers.getAddress(o.owner), o.node, id]);
       return true;
     },
     rejectOrder: (s, [id], ctx) => {
@@ -214,7 +213,6 @@ export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = 
       o.status = 3;
       o.outcome = 4;
       s.requests[o.request].status = 0;
-      ctx.emit('OrderRejected', [id, o.request]);
     },
     _cancelDORequest: (s, [id], ctx) => {
       const r = s.requests[Number(id)];
@@ -265,10 +263,8 @@ export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = 
       if (heldOf(s, id, ctx)) throw new Revert('verdict held');
       const r = s.requests[o.request];
       o.outcome = 5;
-      const refund = r.escrow;
-      s.ledger[low(o.owner)] = (s.ledger[low(o.owner)] || 0n) + refund;
+      s.ledger[low(o.owner)] = (s.ledger[low(o.owner)] || 0n) + r.escrow;
       r.escrow = 0n;
-      ctx.emit('OrderReclaimed', [id, refund]);
     },
     withdraw: (s, [amount], ctx) => {
       const held = s.ledger[ctx.from] || 0n;

@@ -91,12 +91,12 @@ test('the cases of a checksum of another rule end the order: a payload string ov
   const payload = byName['payload-sha256-of-its-plaintext'];
   const [payloadWritten] = await written(vectors[0], challenge);
   assert.notEqual(payload.payload, payloadWritten);
-  assert.equal(payload.payload, payloadString(vectors[0].cid, sha256(vectors[0].plaintext, true)));
+  assert.equal(payload.payload, payloadString(vectors[0].cid, sha256(vectors[0].plaintext)));
   assert.deepEqual(payload.ends, { code: 6, text: 'PAYLOAD CHECKSUM DOESN\'T MATCH' });
   const input = byName['input-sha256-of-the-empty-string'];
   const [inputWritten] = await written(vectors.find((v) => v.name === 'no-input'), challenge);
   assert.notEqual(input.input, inputWritten);
-  assert.equal(input.input, inputString({ checksum: sha256('', true) }));
+  assert.equal(input.input, inputString({ checksum: sha256('') }));
   assert.deepEqual(input.ends, { code: 7, text: 'INPUT CHECKSUM DOESN\'T MATCH' });
 });
 

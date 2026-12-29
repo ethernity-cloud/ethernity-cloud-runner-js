@@ -148,7 +148,7 @@ test('two runners hold two storages: each request\'s files go to its own, and a 
     assert.deepEqual(posted, ['http://one.invalid:5001/api/v0/add', 'http://two.invalid:5001/api/v0/add']);
     bloxberg.initializePublicIntake();
     assert.equal(record.storage.api.url, 'http://one.invalid:5001/api/v0', 'the record keeps the storage it was made with');
-    assert.equal(bloxberg.storage.intake.network, 'bloxberg_testnet');
+    assert.equal(bloxberg.storage.api, null);
   } finally {
     globalThis.fetch = networkFetch;
   }

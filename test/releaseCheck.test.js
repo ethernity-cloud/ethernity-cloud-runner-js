@@ -9,7 +9,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
-import { IMAGE_CID, NAMED, POX, SECURELOCK, TOKEN, TRUSTEDZONE, ZONE_CID, parameterSet, runnerWorld } from './helpers/runnerWorld.js';
+import { IMAGE_CID, KEY_STORE, NAMED, POX, SECURELOCK, TOKEN, TRUSTEDZONE, ZONE_CID, parameterSet, runnerWorld } from './helpers/runnerWorld.js';
+import { rpcError } from './helpers/chainStandIn.js';
 import { CODE, OPTIONS, flowWorld } from './helpers/flowWorld.js';
 import { KeySetRefusedError } from '../keySet.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
@@ -91,6 +92,31 @@ test('the images are read through the registry the PoX names at one block and th
   assert.equal(record.trustedZone.keySet.publicKey.length, 1665);
   const blocks = world.chain.served.filter(([m]) => m === 'eth_call');
   assert.ok(blocks.length > 0);
+});
+
+test('a read of the gate a replica answers for a block it does not hold is made again at that block, and the key sets pass', async (t) => {
+  const world = runnerWorld({ keySets: specOrSkip(t, 'key-set.json') });
+  const gated = ['imageKeySet', 'getImageSession', 'trustedZoneImageKeySet', 'identityKey'];
+  const selectors = new Map();
+  for (const iface of [world.chain.model(NAMED.imageRegistry).iface, world.chain.model(KEY_STORE).iface]) {
+    for (const name of gated) {
+      const fragment = iface.getFunction(name);
+      if (fragment) selectors.set(fragment.selector, name);
+    }
+  }
+  const missed = new Set();
+  const answer = world.chain.answer.bind(world.chain);
+  world.chain.answer = (method, params, index) => {
+    const name = method === 'eth_call' ? selectors.get(String(params[0].data).slice(0, 10)) : undefined;
+    if (name !== undefined && !missed.has(name)) {
+      missed.add(name);
+      throw rpcError(-32000, 'header not found');
+    }
+    return answer(method, params, index);
+  };
+  const record = await recordOf(world, { upTo: 'images' });
+  assert.deepEqual([...missed].sort(), [...gated].sort());
+  assert.equal(record.trustedZone.keySet.publicKey.length, 1665);
 });
 
 test('a registry read that fails fills nothing and ends the attempt with the registry\'s address', async (t) => {

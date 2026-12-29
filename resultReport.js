@@ -143,9 +143,10 @@ export const ROWS = Object.freeze([
   row('noRun', [], null, 'the node', REFUNDED, false, true, [0], 'No program was started: refunded.'),
   row('runForm', [], null, 'the node', REFUNDED, false, true, [0, 25], 'The result states its run\'s block in no form the validators read: refunded.'),
   row('noTransaction', [], null, 'the node', REFUNDED, false, true, [11, 33], "The node's result carries no transaction of the enclave: refunded."),
-  row('invalid', [], null, 'the node', `${REFUNDED}; the node is banned`, false, true, [10, 35], "The stored result is not the enclave's result of this order."),
+  row('invalid', [], null, 'the node', `${REFUNDED}; the node is banned where the validators' verdict lays the result on it`, false, true, [10, 35],
+    "The stored result is not the enclave's result of this order."),
   row('waived', [], null, 'the node', 'paid where the validators find nothing else', false, false, [10],
-    "On this -unsafe network the validators test neither the result's signer nor its tag: the order can be paid, the runner takes no result of it, and the task is not sent again."),
+    "On this -unsafe network the validators test neither the result's signer nor its tag: the order can be paid, the runner reads no text of a result whose signer, form or tag fails, and the task is not sent again."),
   row('noCode', [], null, 'the node', REFUNDED, false, true, [34], "The enclave's transaction states no task code: refunded."),
   row('ended', [], null, 'the node', REFUNDED, false, true, [14, 16, 17], 'The order ended without a result.')
 ]);
@@ -165,15 +166,15 @@ export const READING_ROWS = Object.freeze({
   fields: 'runForm',
   noCode: 'noCode'
 });
-const RUN_TEXT_DIGESTS = RUN_TEXTS.map((text) => sha256(text, true));
+const RUN_TEXT_DIGESTS = RUN_TEXTS.map((text) => sha256(text));
 
 // Which of `texts` (an answer's fixed text, an input's form) field 2 is the
 // SHA-256 of: 'answer', 'input' for the form at a position below the smaller
 // of `inputs` (field 8) and INPUT_ROW_BOUND, else null.
 export const limitText = (field2, [answer, form], inputs) => {
-  if (field2 === sha256(answer, true)) return 'answer';
+  if (field2 === sha256(answer)) return 'answer';
   for (let position = 0; position < Math.min(inputs || 0, INPUT_ROW_BOUND); position += 1) {
-    if (field2 === sha256(form.replace('<p>', String(position)), true)) return 'input';
+    if (field2 === sha256(form.replace('<p>', String(position)))) return 'input';
   }
   return null;
 };
@@ -203,11 +204,12 @@ export const rowOf = (reading, code, slClass, run, field2, inputs, unsafe) => {
   return ROWS.find((r) => r.codes.includes(code) && !TEXT_ROWS.includes(r.name) && (r.slClass === null || r.slClass === held)) || null;
 };
 
-// What the runner tells of an order's end by its row.
-export const told = (endRow, orderId, code, name) => {
+// What the runner tells of an order's end by its row, `again` whether the
+// call that read it sends the task again.
+export const told = (endRow, orderId, code, name, again = false) => {
   const head = `Order ${orderId}${code === null || code === undefined ? '' : `, task code ${code} (${name})`}`;
   const decided = `The validators' verdict decides what is paid: settlement(${orderId}) reads it (the PoX's verdictOf and the reader's settlementOf).`;
   if (endRow === null) return `${head}: this release holds no row of the code. ${decided}`;
-  const again = endRow.sentAgain ? 'The task is sent again as a new request.' : 'The task is not sent again.';
-  return `${head}: ${endRow.sentence} It lies with ${endRow.liesWith}; the order is ${endRow.pays}. ${again} ${decided}`;
+  const sent = again ? 'The task is sent again as a new request.' : 'The task is not sent again.';
+  return `${head}: ${endRow.sentence} It lies with ${endRow.liesWith}; the order is ${endRow.pays}. ${sent} ${decided}`;
 };

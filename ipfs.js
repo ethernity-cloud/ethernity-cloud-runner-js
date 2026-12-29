@@ -1,8 +1,6 @@
 import { ethers } from 'ethers';
 import { Clock } from './chainReads.js';
 
-export const PUBLIC_INTAKE = 'https://ipfs.ethernity.cloud';
-
 // Every blob the runner adds (challenge, code, input, session inputs) is stored
 // as Kubo's `add --cid-version=1 --raw-leaves` stores it with its default
 // chunker: in raw sha256 blocks of BLOCK_SIZE bytes (the last one shorter), a
@@ -341,11 +339,11 @@ const postByXhr = async (url, headers, source, boundary) => {
 const randomHex = (bytes) => ethers.hexlify(ethers.randomBytes(bytes)).slice(2);
 
 // The storage of a runner: the Kubo RPC API of the application's own
-// (initialize), or the bootnode's payload intake it names (initializeIntake),
-// which takes nothing of this release and under which an object is read
-// through the gateways (getFileContent). Each runner holds its own
-// (runner.initializeStorage, runner.initializePublicIntake), and each request
-// names the storage it was made with.
+// (initialize), or none in the place of the bootnode's payload intake
+// (initializeIntake), which takes nothing of this release; under either an
+// object is read through the gateways too (getFileContent). Each runner
+// holds its own (runner.initializeStorage, runner.initializePublicIntake),
+// and each request names the storage it was made with.
 export class Storage {
   // `clock` gives the waits between the tries of an add.
   constructor(clock = new Clock()) {
@@ -353,8 +351,6 @@ export class Storage {
     // The API of the application's own: { url, headers }, its add and its
     // cat at url.
     this.api = null;
-    // The payload intake named: { baseUrl, network }, null for none.
-    this.intake = null;
   }
 
   // The application's own Kubo RPC API, as a URL (`http://127.0.0.1:5001`,
@@ -363,7 +359,6 @@ export class Storage {
   // request, so a "Bearer " prefix is the caller's choice; the public API's
   // add and pin answer 403 without a writer token.
   initialize(host, protocol, port, token) {
-    this.intake = null;
     const headers = token ? { authorization: token } : undefined;
     const url = host.search('http') !== -1 ? new URL(host) : new URL(`${protocol || 'http'}://${host || 'localhost'}:${port || 5001}`);
     const path = url.pathname.replace(/\/+$/, '');
@@ -423,11 +418,10 @@ export class Storage {
     }
   }
 
-  // The payload intake at `baseUrl` under `network`, the name the node agent
-  // uses (`bloxberg_testnet`, ...), in the place of an API.
-  initializeIntake(network, baseUrl = PUBLIC_INTAKE) {
+  // The payload intake in the place of an API: no API of the application's
+  // own, so that nothing is added, and objects are read through the gateways.
+  initializeIntake() {
     this.api = null;
-    this.intake = { baseUrl: baseUrl.replace(/\/+$/, ''), network };
   }
 
   // The CID of `code` through the API (add): the CID the API answers is held

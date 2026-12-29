@@ -9,8 +9,10 @@
 // release.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import { ethers } from 'ethers';
-import { abiOrSkip, specOrSkip } from './helpers/litvmSpec.js';
+import { REPOSITORY, abiOrSkip, specOrSkip } from './helpers/litvmSpec.js';
 import {
   APPROVALS_ABI, MATCHING_ABI, MATCH_READER_ABI, PARAM_EPOCH_SECONDS, PARAM_GFLOPS_MAX, PARAM_GFLOPS_MAX_DEFAULT, PARAM_MAX_ORDER_HOURS,
   POX_ABI, PRICING_ABI, READER_ABI, REGISTRY_ABI, SET_ALLOWANCE_BLOCKS, SET_ALLOWANCE_SECONDS, SET_EFFECT_AT,
@@ -199,8 +201,20 @@ test('the verdict of an order, its expiry, its reclaim and a sealed verdict the 
   const pox = new ethers.Interface(POX_ABI);
   assert.ok(pox.getFunction('verdictOf(uint256)'));
   assert.ok(pox.getEvent('OrderExpired(uint256,uint256)'));
-  assert.ok(pox.getEvent('OrderReclaimed(uint256,uint256)'));
+  assert.ok(pox.getFunction('reclaim(uint256)'));
   assert.ok(new ethers.Interface(APPROVALS_ABI).getFunction('verdictHeld(uint256)'));
+});
+
+test('every function and event of the runner\'s fragments is named by a module of the runner beside the ABI file', () => {
+  const sources = readdirSync(REPOSITORY).filter((name) => name.endsWith('.js')).concat(['contract/operation/poxContract.js'])
+    .map((name) => readFileSync(path.join(REPOSITORY, name), 'utf8')).join('\n');
+  const abis = { POX_ABI, PRICING_ABI, READER_ABI, MATCHING_ABI, MATCH_READER_ABI, REGISTRY_ABI, APPROVALS_ABI, STATE_REGISTRY_ABI };
+  for (const [abi, fragments] of Object.entries(abis)) {
+    for (const fragment of new ethers.Interface(fragments).fragments) {
+      if (fragment.type !== 'function' && fragment.type !== 'event') continue;
+      assert.ok(new RegExp(`['"\`.]${fragment.name.replace(/\$/g, '\\$')}\\b`).test(sources), `${abi} ${fragment.name}`);
+    }
+  }
 });
 
 test('the call the trustedzone signs for a result stands in no ABI file of the release', (t) => {

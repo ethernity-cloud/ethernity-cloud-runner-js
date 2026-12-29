@@ -122,6 +122,7 @@ test('a result that names no object is told by its code', async (t) => {
   await posts(second.w, second.keys, { code: 1, text: 'ENCLAVE ERROR: lost', storedObject: false });
   const other = await second.w.runner.getResultFromOrder(second.record);
   assert.deepEqual([other.resultTaskCodeInt, other.resultNote], [1, NO_RESULT_TEXT]);
+  assert.equal(NO_RESULT_TEXT, 'the result names no stored object');
 });
 
 test('a result another wallet signed is refused and its text not read', async (t) => {

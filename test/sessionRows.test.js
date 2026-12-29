@@ -12,7 +12,7 @@ import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import { labelBytes } from './helpers/labelBytes.js';
-import { KEMS, KEM_MLKEM1024_P384, bytesToHex, hexToBytes, utf8Bytes } from '../suite2Crypto.js';
+import { KEMS, KEM_MLKEM1024_P384, beBytes, bytesToHex, concatBytes, hexToBytes, utf8Bytes } from '../suite2Crypto.js';
 import { KIND, sealEnvelope } from '../suite2Envelope.js';
 import { cidPointer, unixfsCid } from '../ipfs.js';
 import { inputRowDigest, outputRowDigest, outputTagMessage, proofKey, startTagMessage, tag } from '../proofTags.js';
@@ -173,13 +173,15 @@ test('the runner\'s input row of version 2, its checksum the input row\'s digest
   assert.equal(row.length, c.rowBytes);
 });
 
-test('the close rows of suite2Inputs.accepted: close and close-with-depth', (t) => {
+test('the close rows of suite2Inputs.accepted: the runner\'s close row of 9 bytes, and close-with-depth its 9 bytes and the depth of 4', (t) => {
   const s = sessionOf(t);
   if (!s) return;
   const { sr } = s;
   const byName = Object.fromEntries(sr.suite2Inputs.accepted.map((c) => [c.name, c]));
+  assert.equal(closeRow(sr.orderId).length, 9);
+  assert.equal(closeRow(sr.orderId, 1).length, 9, 'a depth given is not written');
   assert.equal(hex(closeRow(sr.orderId)), byName.close.row);
-  assert.equal(hex(closeRow(sr.orderId, 1)), byName['close-with-depth'].row);
+  assert.equal(hex(concatBytes(closeRow(sr.orderId), beBytes(1, 4))), byName['close-with-depth'].row);
 });
 
 test('a sealed session input is one raw block (kind 2) up to an envelope of 262,144 bytes, kind 3 above: pointerHoldVectors.runnerPointers', async (t) => {

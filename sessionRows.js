@@ -133,7 +133,6 @@ export const inputRow = async ({ seq, checksum, kind, digest, key, order }) => {
   return concatBytes(fields, await tag(key, inputTagMessage(order, fields)));
 };
 
-// The close row: 0x02 and the order (8), followed by the landing depth (4)
-// where one is named.
-export const closeRow = (orderId, depth = null) =>
-  concatBytes(Uint8Array.of(CLOSE_ROW_VERSION), beBytes(orderId, 8), depth === null ? new Uint8Array(0) : beBytes(depth, 4));
+// The runner's close row: 0x02 and the order (8), 9 bytes, which names no
+// landing depth (session-rows.json times.figures landingDepthMax).
+export const closeRow = (orderId) => concatBytes(Uint8Array.of(CLOSE_ROW_VERSION), beBytes(orderId, 8));

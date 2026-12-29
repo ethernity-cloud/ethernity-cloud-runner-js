@@ -21,7 +21,7 @@ export { configureResultKeyStore, openResultKeyStore } from './resultKeyStore.js
 export { KeySetRefusedError } from './keySet.js';
 import { imageString, inputString, payloadString, readSuitePrefix, reservedPrefix } from './suitePrefix.js';
 import {
-  OUTPUTS_FIELD, OUTPUT_HEAD_FIELD, PLAIN_STATUS, SESSION_STATUS_FIELD, classFields, fieldRefusal, readResult, runBlock, statedRows
+  OUTPUTS_FIELD, OUTPUT_HEAD_FIELD, classFields, fieldRefusal, readResult, runBlock, statedRows
 } from './storedResult.js';
 import { NO_RESULT_KEY_TEXT, ROWS_BY_NAME, rowOf, told } from './resultReport.js';
 import { resolveWalletContext } from './walletContext.js';
@@ -150,6 +150,9 @@ export const RECOVER_TASK = 'on a connected runner of the same network and walle
   'the escrow while no order of the request runs; once a node has placed an order on it, ' +
   'listRequests() names the request with its order and the order\'s status, and attachTask(orderId) goes on with ' +
   'the task and answers its result.';
+// What setNetwork() is refused with while a run of the runner (run(),
+// runSession(), attachTask()) is in flight.
+export const SET_NETWORK_IN_FLIGHT = 'setNetwork: a run of this runner is in flight; the network is set once it has ended.';
 // What attachSession(orderId, { approve: false }) tells of an OPEN order.
 export const NOT_APPROVED = (order) => `Order ${order} waits for its approval and was not approved: its handle sends nothing until the order is approved, which attachSession(${order}) does.`;
 // What attachSession() and attachTask() end with of an OPEN order whose end
@@ -259,20 +262,24 @@ export const RESULT_READ_SECONDS = 7200;
 // trustedzone.texts noResultKey); what it tells of another result that names
 // no object.
 export const NO_RESULT_KEY ='The challenge of this request holds no result key: a defect of the request.';
-export const NO_RESULT_TEXT = 'the node stored no result text';
+export const NO_RESULT_TEXT = 'the result names no stored object';
 export const NOT_SERVED = (order) => `its result.txt was not served within ${RESULT_READ_SECONDS} s of chain time after the result: the result is given with its code, and attachTask(${order}) reads it later`;
 export const STARTED = "The node's enclave has started.";
 // What ended an order CANCELED with no result, by its settlementOutcome.
 export const ENDED_UNRESULTED = { 2: 'the validators refunded the order while it ran', 3: 'it expired', 4: 'it was rejected' };
 export const STARTED_NO_PROGRAM = 'No program was started.';
 export const STARTED_LATE = (seconds) => `The program started ${seconds} s after the order's start was recorded.`;
-// What is told where a plain task's result counts output rows, or names
-// their head, otherwise than its order's session holds them: the two fields
-// as the result holds them, the session's count and head.
-export const PLAIN_COVER = (order, counted, head, outputs, sessionHead) => `Order ${order}: the result counts ${counted} output rows with the head ${head}, and the order's session holds ${outputs} with the head ${sessionHead}: its node posted a cover other than the result's. Nothing else of the result changes.`;
+// What is told where a result counts output rows, or names their head,
+// otherwise than its order's session holds them: the two fields as the
+// result holds them, the session's count and head.
+export const OUTPUT_COVER = (order, counted, head, outputs, sessionHead) => `Order ${order}: the result counts ${counted} output rows with the head ${head}, and the order's session holds ${outputs} with the head ${sessionHead}: its node posted a cover other than the result's. Nothing else of the result changes.`;
 // The readings of a stored result under which its signer and its tag stand,
 // and its result.txt is read.
 const TEXT_READ = [null, 'fields', 'noCode'];
+// What a stored result that fails its test `why` is, as told of it: under a
+// reading of TEXT_READ the enclave's result in no form the validators pay,
+// under any other none of the enclave's.
+const readingClause = (why) => (TEXT_READ.includes(why) ? "it is the enclave's result of this order, in no form the validators pay" : "it is not the enclave's result of this order");
 // What is told where an end's row sends the task again and it is not: the
 // order's data owner terminated it; the order's session holds rows, whose
 // saves stand; the files of a 45 or a 46, or of an order that never started,
@@ -610,7 +617,6 @@ class EthernityCloudRunner extends EventTarget {
     this.log = [];
     this.result = null;
     this.logLevel = ECLog.INFO;
-    this.running = false;
     this.storage = null;
   }
 
@@ -2038,46 +2044,56 @@ class EthernityCloudRunner extends EventTarget {
   // the runner's last result: getResult() the string view,
   // getStructuredResult() the typed view with the result's members,
   // getResultTaskCode() its code. Where the end's row says the task is sent
-  // again (resultReport), the order's request serves it no more and its
-  // session holds no output row (servedNoMore), nothing is kept and an error
-  // whose `sendAgain` is true and whose text is the end's (resultTold) is
-  // thrown: processTask sends the task again as a new request. Where the
-  // order holds a termination at the head its end was read at
-  // (orderTerminatedAt above 0) TERMINATED_KEPT is told and the run ends as
-  // its data owner's termination (terminatedEnd); where the session holds a
-  // row SAVES_STAND is told; where the request's files are above the
-  // validators' bound and the end is a 45 or a 46, whatever row field 20
-  // gives, or an expiry of an order that never started (largeFilesFault),
-  // LARGE_FILES_KEPT: the result stands. The run then ends (finish) with one
-  // event, the last of the run, named by the end's status: its message the
-  // end's sentence, a space and MONEY_BACK; the log holds the two as two
-  // lines, the sentence at its level and MONEY_BACK at WARNING.
+  // again (resultReport) and the run sends it again (sendsAgain), nothing is
+  // kept and an error whose `sendAgain` is true and whose text is the end's
+  // (resultTold) is thrown: processTask sends the task again as a new
+  // request. Where it is not sent again for the order's termination, the run
+  // ends as its data owner's termination (terminatedEnd). The run then ends
+  // (finish) with one event, the last of the run, named by the end's status:
+  // its message the end's sentence, a space and MONEY_BACK; the log holds
+  // the two as two lines, the sentence at its level and MONEY_BACK at
+  // WARNING.
   async getOrderResult(record) {
     this.progress = ECEvent.IN_PROGRESS;
     this.dispatchECEvent(`Order ${record.orderId} of node ${record.node} is processing.`);
-    const read = await this.orderResult(record);
+    const read = await this.orderResult(record, null, (answer, end) => this.sendsAgain(record, answer, end));
     if (read === null) throw this.requestFailed(record, `The keys of order ${record.orderId}'s request are not held: its result is not read.`, `attachTask(${record.orderId}) reads it where they are`);
     const { answer, view, end } = read;
-    const sentAgain = answer.report !== null && answer.report.sentAgain;
-    const terminated = sentAgain && end.terminatedAt !== 0;
-    if (terminated) {
-      this.dispatchECEvent(TERMINATED_KEPT(record.orderId), ECLog.WARNING);
-    } else if (sentAgain) {
-      const [servedNoMore, holdsRows] = await this.servedNoMore(record);
-      if (holdsRows) {
-        this.dispatchECEvent(SAVES_STAND, ECLog.WARNING);
-      } else if (record.largeFiles && largeFilesFault(answer, end)) {
-        this.dispatchECEvent(LARGE_FILES_KEPT, ECLog.WARNING);
-      } else if (servedNoMore) {
-        throw Object.assign(new RequestError(answer.resultTold, record.doRequestId, record.orderId), { sendAgain: true });
-      }
-    }
+    if (read.again) throw Object.assign(new RequestError(answer.resultTold, record.doRequestId, record.orderId), { sendAgain: true });
+    const terminated = answer.report !== null && answer.report.sentAgain && end.terminatedAt !== 0;
     this.result = this._applyEnvelope(view);
     this.structuredResult = { ...this.structuredResult, ...resultMembers(answer) };
     this.resultTaskCode = answer.resultTaskCodeInt;
     this.resultTaskCodeName = answer.resultTaskCode;
     const [sentence, level] = await this.finish(answer, record, terminated);
     this.dispatchECEvent(`${sentence} ${MONEY_BACK}`, level, [[sentence, level], [MONEY_BACK, ECLog.WARNING]]);
+  }
+
+  // Whether a run sends the task of the order of `record` again, whose end
+  // `answer` (orderResult's, its code, `ended` and `outcome` among it) read
+  // at `end` (orderEnd's) has a row that sends it again: not where the order
+  // holds a termination at the head its end was read at (orderTerminatedAt
+  // above 0: TERMINATED_KEPT told), where its session holds an output row
+  // (SAVES_STAND), nor where the request's files are above the validators'
+  // bound and the end is a 45 or a 46, whatever row field 20 gives, or an
+  // expiry of an order that never started (largeFilesFault:
+  // LARGE_FILES_KEPT), each told at WARNING; otherwise where the order's
+  // request serves it no more (servedNoMore).
+  async sendsAgain(record, answer, end) {
+    if (end.terminatedAt !== 0) {
+      this.dispatchECEvent(TERMINATED_KEPT(record.orderId), ECLog.WARNING);
+      return false;
+    }
+    const [servedNoMore, holdsRows] = await this.servedNoMore(record);
+    if (holdsRows) {
+      this.dispatchECEvent(SAVES_STAND, ECLog.WARNING);
+      return false;
+    }
+    if (record.largeFiles && largeFilesFault(answer, end)) {
+      this.dispatchECEvent(LARGE_FILES_KEPT, ECLog.WARNING);
+      return false;
+    }
+    return servedNoMore;
   }
 
   // The end of a run of the result `answer` of the order of `record`, as
@@ -2109,7 +2125,7 @@ class EthernityCloudRunner extends EventTarget {
     if (terminated) return this.terminatedEnd(record);
     if (answer.ended !== undefined) return `Order ${answer.orderId} ended without a result: ${answer.ended}.`;
     if (answer.resultReading !== null) {
-      return `The stored result of order ${answer.orderId} fails its test ${answer.resultReading}: it is not the enclave's result of this order.`;
+      return `The stored result of order ${answer.orderId} fails its test ${answer.resultReading}: ${readingClause(answer.resultReading)}.`;
     }
     if (answer.report !== null && answer.report.row === ROWS_BY_NAME.terminated.name) return this.terminatedEnd(record);
     return `The task failed in the enclave with ${answer.resultTaskCode} (${answer.resultTaskCodeInt}); the result holds its error report.`;
@@ -2514,10 +2530,10 @@ class EthernityCloudRunner extends EventTarget {
     return this.polled(async () => noticed((await reads.head()).number));
   }
 
-  // [the stored result, its transaction's hash]: the bytes of the one
-  // OrderResult log of the order of `record` in block `block`, as the log
-  // holds them, with no string decoding, and their keccak256 equal to
-  // orderResultDigest at `head`. chainReads.NotHeld where the block holds
+  // The stored result: the bytes of the one OrderResult log of the order of
+  // `record` in block `block`, as the log holds them, with no string
+  // decoding, and their keccak256 equal to orderResultDigest at `head`.
+  // chainReads.NotHeld where the block holds
   // none of it, two or more, or bytes of another digest: no answer, and the
   // read is made again.
   async storedOf(reads, record, block, head) {
@@ -2529,7 +2545,7 @@ class EthernityCloudRunner extends EventTarget {
     const [stored] = ethers.AbiCoder.defaultAbiCoder().decode(['bytes'], logs[0].data);
     const digest = await reads.call(head, pox, 'orderResultDigest', id);
     if (ethers.keccak256(stored) !== digest) throw new NotHeld(`the OrderResult log of order ${id} in block ${block} is not of its digest`);
-    return [ethers.getBytes(stored), logs[0].transactionHash];
+    return ethers.getBytes(stored);
   }
 
   // [text, null] of the result.txt the stored result names, opened under the
@@ -2547,7 +2563,7 @@ class EthernityCloudRunner extends EventTarget {
   // test they fail.
   async resultText(reads, reading, keys, record, resultAt, fields) {
     if (reading.cid === null) {
-      if (reading.code === 32n && fields.length > 2 && fields[2] === sha256(NO_RESULT_KEY_TEXT, true)) return [null, NO_RESULT_KEY];
+      if (reading.code === 32n && fields.length > 2 && fields[2] === sha256(NO_RESULT_KEY_TEXT)) return [null, NO_RESULT_KEY];
       return [null, NO_RESULT_TEXT];
     }
     const storage = record.storage || new ipfsClient.Storage(this.clock);
@@ -2635,10 +2651,10 @@ class EthernityCloudRunner extends EventTarget {
   // The result's members of its end's row `endRow` (resultReport.rowOf; null
   // for a code without a row): report, { row, liesWith, pays, sentAgain,
   // ends }, null for none; resultTold, what the runner tells of the end
-  // (resultReport.told), told at WARNING. `code` the task code, null for
-  // none.
-  report(endRow, orderId, code) {
-    const resultTold = told(endRow, orderId, code, code === null ? null : taskStatusName(code));
+  // (resultReport.told, `again` whether the call sends the task again), told
+  // at WARNING. `code` the task code, null for none.
+  report(endRow, orderId, code, again) {
+    const resultTold = told(endRow, orderId, code, code === null ? null : taskStatusName(code), again);
     this.dispatchECEvent(resultTold, ECLog.WARNING);
     const report = endRow === null ? null : { row: endRow.name, liesWith: endRow.liesWith, pays: endRow.pays, sentAgain: endRow.sentAgain, ends: [...endRow.ends] };
     return { report, resultTold };
@@ -2647,14 +2663,17 @@ class EthernityCloudRunner extends EventTarget {
   // The result of the order of `record` once the order has ended, read with
   // the keys of its request (keysOf: those the record holds, else those the
   // key ring gives under its challenge's CID): { answer, view, fields, head,
-  // end }, null where no keys are held, read nothing then: a result whose
-  // signer is not checked is not taken. `answer` is getResultFromOrder's;
-  // `view` the typed view of its text (stateCache.parseResultEnvelope): an
-  // envelope bound to the order and the run's enclave challenge on a result
-  // whose every test stands and whose code is 0, else the text as it stands;
-  // `fields` the fields of the stored result's result string, none where it
-  // holds none; `head` the block at which the order's end was read and `end`
-  // what orderEnd answered.
+  // end, again }, null where no keys are held, read nothing then: a result
+  // whose signer is not checked is not taken. `answer` is
+  // getResultFromOrder's; `view` the typed view of its text
+  // (stateCache.parseResultEnvelope): an envelope bound to the order and the
+  // run's enclave challenge on a result whose every test stands and whose
+  // code is 0, else the text as it stands; `fields` the fields of the stored
+  // result's result string, none where it holds none; `head` the block at
+  // which the order's end was read and `end` what orderEnd answered; `again`
+  // whether the call sends the task again: for an end whose row sends it
+  // again, what `sendsAgain(answer, end)` answers where the call gives it,
+  // else false, and resultTold says it.
   //
   // The order's end is waited for at one block (orderEnd). An order CANCELED
   // with no result answers the result's members with no code, `ended`, what
@@ -2675,7 +2694,7 @@ class EthernityCloudRunner extends EventTarget {
   // figure of a member is a Number, or its decimal text where JavaScript
   // does not write it back, and no member is a bigint. `watch` is the wait's
   // (orderEnd).
-  async orderResult(record, watch = null) {
+  async orderResult(record, watch = null, sendsAgain = null) {
     const keys = await this.foundKeys(record);
     if (!keys) {
       this.dispatchECEvent(`The signer of the result of order ${record.orderId} cannot be checked: no keys of its request are held. The result is not read.`, ECLog.ERROR);
@@ -2712,13 +2731,15 @@ class EthernityCloudRunner extends EventTarget {
       const ended = ENDED_UNRESULTED[end.outcome] || `its settlement outcome is ${end.outcome}`;
       this.dispatchECEvent(`Order ${record.orderId} was canceled without a result: ${ended}.`, ECLog.WARNING);
       const endRow = end.outcome === 2 || end.outcome === 3 ? ROWS_BY_NAME.ended : null;
-      return { answer: { ...answer, ended, outcome: end.outcome, ...this.report(endRow, record.orderId, null) }, view: textResult(null), fields: [], head: end.head, end };
+      const facts = { ...answer, ended, outcome: end.outcome };
+      const again = endRow !== null && endRow.sentAgain && sendsAgain !== null && await sendsAgain(facts, end);
+      return { answer: { ...facts, ...this.report(endRow, record.orderId, null, again) }, view: textResult(null), fields: [], head: end.head, end, again };
     }
-    const [stored] = await this.polled(() => this.storedOf(reads, record, end.resultBlock, end.head));
+    const stored = await this.polled(() => this.storedOf(reads, record, end.resultBlock, end.head));
     const reading = await readResult(stored, record.orderId, record.chainId, record.pox, keys.clientChallenge);
     const fields = reading.read.result === null ? [] : reading.read.result.split(':');
     if (reading.why !== null) {
-      this.dispatchECEvent(`The stored result of order ${record.orderId} fails its test ${reading.why} (storedResult.READ_TESTS): it is not the enclave's result of this order.`, ECLog.ERROR);
+      this.dispatchECEvent(`The stored result of order ${record.orderId} fails its test ${reading.why} (storedResult.READ_TESTS): ${readingClause(reading.why)}.`, ECLog.ERROR);
     }
     let [text, note] = [null, null];
     if (TEXT_READ.includes(reading.why)) [text, note] = await this.resultText(reads, reading, keys, record, end.resultAt, fields);
@@ -2728,6 +2749,7 @@ class EthernityCloudRunner extends EventTarget {
     const classes = classFields(fields);
     const slClass = classes.slClass === undefined ? null : classes.slClass;
     const endRow = rowOf(reading.why, code, slClass, run, fields.length > 2 ? fields[2] : '', plainField(fields, 8), this.isUnsafe());
+    const again = endRow !== null && endRow.sentAgain && sendsAgain !== null && await sendsAgain({ ...answer, resultTaskCodeInt: code }, end);
     Object.assign(answer, {
       success: reading.why === null && code === 0,
       resultHash: reading.cid || '',
@@ -2738,11 +2760,11 @@ class EthernityCloudRunner extends EventTarget {
       resultReading: reading.why,
       resultNote: note,
       ...(await this.runFields(reads, record, end.head, run, reading.why === null)),
-      ...this.report(endRow, record.orderId, reading.code)
+      ...this.report(endRow, record.orderId, reading.code, again)
     });
     const view = reading.why === null && code === 0 ? parseResultEnvelope(text, record.orderId, fields[3]) : textResult(text);
     Object.assign(answer, await this.resultSaves(record, reads, end, fields, reading.why === null, view));
-    return { answer, view, fields, head: end.head, end };
+    return { answer, view, fields, head: end.head, end, again };
   }
 
   // The four members a result gains of its saves, of the order of `record`
@@ -2751,20 +2773,20 @@ class EthernityCloudRunner extends EventTarget {
   // every other result); and of a stored result whose every test stands
   // (`read`) the output rows its fields 10, 9 and 15 state
   // (storedResult.statedRows: outputsCounted, outputHead, landedAt; null for
-  // each on every other result). On a plain task's result (field 11
-  // PLAIN_STATUS) fields 10 and 9 are held to sessionOf's outputs and
+  // each on every other result). Of such a result, a plain task's and a
+  // session's alike, fields 10 and 9 are held to sessionOf's outputs and
   // outputHead at end.head: the PoX took the result with that cover, and a
   // difference, a field outside its form among them, is told at WARNING
-  // (PLAIN_COVER) and changes nothing else.
+  // (OUTPUT_COVER) and changes nothing else.
   async resultSaves(record, reads, end, fields, read, view) {
     const rows = read ? statedRows(fields) : { outputsCounted: null, outputHead: null, landedAt: null };
-    if (read && fields[SESSION_STATUS_FIELD] === PLAIN_STATUS) {
+    if (read) {
       const pox = record.poxContract.getContract();
       const session = await this.polled(() => reads.call(end.head, pox, 'sessionOf', record.orderId));
       const outputs = Number(session[4]);
       const head = String(session[10]).slice(2).toLowerCase();
       if (rows.outputsCounted !== outputs || rows.outputHead !== head) {
-        this.dispatchECEvent(PLAIN_COVER(record.orderId, fields[OUTPUTS_FIELD], fields[OUTPUT_HEAD_FIELD], outputs, head), ECLog.WARNING);
+        this.dispatchECEvent(OUTPUT_COVER(record.orderId, fields[OUTPUTS_FIELD], fields[OUTPUT_HEAD_FIELD], outputs, head), ECLog.WARNING);
       }
     }
     return { resultStates: view.isEnvelope ? await this.holdStates(record, reads, end, view) : [], ...rows };
@@ -3230,18 +3252,18 @@ class EthernityCloudRunner extends EventTarget {
     this.storage = storage;
   }
 
-  // Names the payload intake at `baseUrl` under the network's name in the
-  // intake's route (the entry's agentNetwork) as the runner's storage, which
-  // reads through the gateways. No intake serves a network of this release:
+  // Names the payload intake as the runner's storage, on a network whose
+  // entry names its intake route (agentNetwork), else an Error: a storage
+  // with no API of the caller's own, which reads through the gateways. No
+  // intake serves a network of this release:
   // a run and a session are refused with it before anything is sent
   // (NO_STORAGE), and a session's input is not sent (session.NO_INPUT_STORAGE).
-  initializePublicIntake(baseUrl = ipfsClient.PUBLIC_INTAKE) {
-    const network = this.networkConfig && this.networkConfig.agentNetwork;
-    if (!network) {
+  initializePublicIntake() {
+    if (!this.networkConfig || !this.networkConfig.agentNetwork) {
       throw new Error('initializePublicIntake: this network has no payload intake route');
     }
     const storage = new ipfsClient.Storage(this.clock);
-    storage.initializeIntake(network, baseUrl);
+    storage.initializeIntake();
     this.storage = storage;
   }
 
@@ -3252,8 +3274,11 @@ class EthernityCloudRunner extends EventTarget {
   // `contracts`, { pox, token }, for a deployment the table does not hold. It
   // sets the default trustedzone and the contracts; the chain stays the one
   // the constructor's word names, and a network of another word or chain is
-  // refused. A 1.x word throws, naming the package that serves it.
+  // refused, and so is any while a run of the runner is in flight
+  // (SET_NETWORK_IN_FLIGHT). A 1.x word throws, naming the package that
+  // serves it.
   async setNetwork(network, type, contracts = undefined) {
+    if (this._runInFlight) throw new Error(SET_NETWORK_IN_FLIGHT);
     const entry = networkEntry(network, type);
     if (String(ECAddress[entry.networkKey].TESTNET_ADDRESS).toLowerCase() !== String(this.networkAddress).toLowerCase() ||
         (this.entry && this.entry.chainId !== entry.chainId)) {
@@ -3532,15 +3557,19 @@ class EthernityCloudRunner extends EventTarget {
   // image `trustedzoneHash` (keySet.readKeySets) at `block`, through the image
   // registry and the key store `contracts` names (the PoX's,
   // verifyProtocol), on the -unsafe road where `unsafe` is true (the record's
-  // trustedZone.unsafe); keySet.KeySetRefusedError where either fails.
+  // trustedZone.unsafe), each read made again at `block` while the replica
+  // that answers holds no such block (chainReads.ChainReads.at);
+  // keySet.KeySetRefusedError where either fails.
   async keySetOf(contracts, block, securelockHash, trustedzoneHash, unsafe) {
+    const reads = this.chainReads();
     return readKeySets({
       registry: this.pox.at(contracts.imageRegistry, REGISTRY_ABI),
       keyStore: () => resolveKeyStore(contracts.approvals, this.pox.getProvider(), block),
       securelockHash,
       trustedzoneHash,
       unsafe: unsafe === true,
-      blockTag: block
+      blockTag: block,
+      read: (call) => reads.at(block, () => call())
     });
   }
 

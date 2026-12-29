@@ -56,14 +56,13 @@ export const generateClientChallenge = () => {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
 };
 
+// The address of the task wallet the client challenge and the enclave
+// challenge derive (the key the SHA-256 of the SHA-256 of their text gives),
+// false where that key is no key of the curve.
 export const generateWallet = (clientChallenge, enclaveChallenge) => {
   try {
-    const encoded = clientChallenge + enclaveChallenge;
-    const hash = sha256(sha256(encoded, true), true);
-    const wallet = new ethers.Wallet(`${hash}`);
-    return wallet.address;
+    return new ethers.Wallet(sha256(sha256(clientChallenge + enclaveChallenge))).address;
   } catch (e) {
-    console.log(e);
     return false;
   }
 };

@@ -23,14 +23,12 @@ export const POX_ABI = [
   'function VALIDATOR_FEE_PERCENT() view returns (uint8)',
   'function publisherFees(string metadata1) view returns (uint8 trustedZoneFee, uint8 secureLockFee)',
   'function chainFeeOf(uint16 relaysPerHour, uint16 durationHours, uint256 gasLevel, bool session, uint16 commits, uint16 newKeys) view returns (uint256 feeWei, uint256 gasPriceCapWei, uint256 servingGas)',
-  'function epochWords() view returns (uint256 price, uint256 tokenPerPol, uint256 avgGasPriceWei, uint16 epoch)',
   'function endTerms() view returns (uint256 bondPerOffer, uint32 noticeSeconds, uint32 judgingSeconds, uint32 unbondSeconds, uint32 graceSeconds)',
   'function _getDORequestsCount() view returns (uint256 _length)',
   'function _getDPRequestsCount() view returns (uint256 _length)',
   'function _getDORequest(uint256 _requestListItem) view returns (address downer, uint8 cpuRequest, uint8 memoryRequest, uint8 storageRequest, uint8 bandwidthRequest, uint16 duration, uint8 maxPrice, uint256 status)',
   'function getDORequestStamp(uint256 id) view returns (uint8 cpuCores, uint16 ramMemoryGB, uint8 storageGB, uint8 bandwidthMbps, uint32 durationSec, uint8 instances, uint32 createdAt, uint48 createdBlock, bytes22 seedStamp, uint8 status)',
   'function getDORequestImages(uint256 id) view returns (uint32 trustedZoneIndex, uint32 secureLockIndex, bytes32 trustedZoneKey, bool session, address pinnedNode)',
-  'function doTerms(uint256 id) view returns (uint256 maxPricePerCuHourWei, uint256 reservedPricePerCuHourWei, uint32 maxGflops, uint16 relaysPerHour, uint256 gasLevel, uint256 chainFeeWei, uint8 instances, bool reserved, bool recorded)',
   'function escrowOf(uint256 doRequestId) view returns (uint256)',
   'function orderOfDORequest(uint256 doRequestId) view returns (bool booked, uint256 orderId)',
   'function _getOrder(uint256 _orderItem) view returns (address downer, address dproc, uint256 doRequest, uint256 dpRequest, uint256 status)',
@@ -61,14 +59,9 @@ export const POX_ABI = [
   'function addInput(uint256 orderId, bytes row) returns (uint256 position)',
   'event _addDORequestEV(address indexed _from, uint256 _rowNumber)',
   'event DORequestData(uint256 indexed doRequestId, string metadata1, string metadata2, string metadata3, string metadata4)',
-  'event _placeOrderEV(address indexed _from, uint256 _orderNumber)',
-  'event _orderPlacedEV(uint256 _orderNumber, uint256 _doRequestId, uint256 _dpRequestId)',
-  'event _orderApprovedEV(address indexed _downer, address _dproc, uint256 _orderNumber)',
-  'event OrderRejected(uint256 indexed orderId, uint256 indexed doRequestId)',
   'event OrderResult(uint256 indexed orderId, string result)',
   'event OrderNoticed(uint256 indexed orderId, address indexed sender)',
   'event OrderExpired(uint256 indexed orderId, uint256 refundWei)',
-  'event OrderReclaimed(uint256 indexed orderId, uint256 refundWei)',
   'event SessionStarted(uint256 indexed orderId, address taskWallet, bytes attestation)',
   'event OutputRow(uint256 indexed orderId, uint32 position, uint64 previousBlock, bytes32 previousHead, bytes row, bytes signature)',
   'event InputRow(uint256 indexed orderId, uint32 position, uint64 previousBlock, bytes32 previousHead, bytes row)',
@@ -90,7 +83,6 @@ export const PRICING_ABI = [
 
 export const READER_ABI = [
   `function quote() view returns (uint256 pricePerCuHourWei, uint256 tokenPerPol, uint256 avgGasPriceWei, uint256 smoothedUtilization, uint256 capacityGflops, uint256 loadGflops, uint256 epochIndex, ${PRICING_PARAMS} params)`,
-  'function keysOf(string metadata1) pure returns (bytes32 trustedZoneKey, bytes32 imageKey)',
   'function settlementOf(uint256 orderId) view returns (uint16 hoursBilled, uint256 workWei, uint256 feesWei, uint256 chainPaidWei, uint256 refundWei, uint8 outcome)',
   'function cheapestOffer(uint256 fromId, uint256 count, (uint16 cpu, uint16 memGB, uint16 storageGB, uint16 bandwidthMbps, uint16 enclaveGiB, uint16 epcUnits, uint32 gflops) ask, uint32 maxGflops) view returns (uint256 id, uint256 tipPerCuHourWei, uint32 gflops)'
 ];

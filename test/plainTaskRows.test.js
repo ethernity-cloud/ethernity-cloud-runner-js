@@ -19,7 +19,7 @@ import { storedOf } from './helpers/resultStandIn.js';
 import { CHAIN, at, attachableOrder, newKeys, orderOf, posts } from './helpers/orderWorld.js';
 import { PLAIN_STATUS, SESSION_STATUS_FIELD, statedRows } from '../storedResult.js';
 import { foldHead } from '../sessionRows.js';
-import { PLAIN_COVER, SAVES_STAND } from '../runner.js';
+import { OUTPUT_COVER, SAVES_STAND } from '../runner.js';
 import { ECLog, ECStatus } from '../enums.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 
@@ -76,12 +76,19 @@ test('a count or a head other than the session\'s is told once, and nothing else
   const counted = await plainOf(t, ROWS, { outputs: '3' });
   const answer = await counted.w.runner.getResultFromOrder(counted.record);
   assert.deepEqual([answer.success, answer.outputsCounted, answer.outputHead], [true, 3, foldOf(ROWS)]);
-  assert.deepEqual(covers(counted.w), [PLAIN_COVER(0, '3', foldOf(ROWS), 2, foldOf(ROWS))]);
+  assert.deepEqual(covers(counted.w), [OUTPUT_COVER(0, '3', foldOf(ROWS), 2, foldOf(ROWS))]);
   const headed = await plainOf(t, ROWS, { head: 'ab'.repeat(32) });
   const other = await headed.w.runner.getResultFromOrder(headed.record);
   assert.deepEqual([other.success, other.outputsCounted, other.outputHead], [true, 2, 'ab'.repeat(32)]);
-  assert.deepEqual(covers(headed.w), [PLAIN_COVER(0, '2', 'ab'.repeat(32), 2, foldOf(ROWS))]);
-  assert.equal(PLAIN_COVER(0, '3', 'f', 2, 'e'), 'Order 0: the result counts 3 output rows with the head f, and the order\'s session holds 2 with the head e: its node posted a cover other than the result\'s. Nothing else of the result changes.');
+  assert.deepEqual(covers(headed.w), [OUTPUT_COVER(0, '2', 'ab'.repeat(32), 2, foldOf(ROWS))]);
+  assert.equal(OUTPUT_COVER(0, '3', 'f', 2, 'e'), 'Order 0: the result counts 3 output rows with the head f, and the order\'s session holds 2 with the head e: its node posted a cover other than the result\'s. Nothing else of the result changes.');
+});
+
+test('a session\'s result is held to its session as a plain task\'s is: a count other than the session\'s is told', async (t) => {
+  const o = await plainOf(t, ROWS, { outputs: '3', status: '00' });
+  const answer = await o.w.runner.getResultFromOrder(o.record);
+  assert.deepEqual([answer.success, answer.outputsCounted], [true, 3]);
+  assert.deepEqual(covers(o.w), [OUTPUT_COVER(0, '3', foldOf(ROWS), 2, foldOf(ROWS))]);
 });
 
 test('a field outside its form is null, and a count outside it is told', async (t) => {
@@ -95,7 +102,7 @@ test('a field outside its form is null, and a count outside it is told', async (
   const o = await plainOf(t, ROWS, { outputs: '02', landedAt: 'x' });
   const answer = await o.w.runner.getResultFromOrder(o.record);
   assert.deepEqual([answer.success, answer.outputsCounted, answer.outputHead, answer.landedAt], [true, null, foldOf(ROWS), null]);
-  assert.deepEqual(covers(o.w), [PLAIN_COVER(0, '02', foldOf(ROWS), 2, foldOf(ROWS))]);
+  assert.deepEqual(covers(o.w), [OUTPUT_COVER(0, '02', foldOf(ROWS), 2, foldOf(ROWS))]);
 });
 
 test('a result that fails a test gives three nulls and is not held to the session', async (t) => {

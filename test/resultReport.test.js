@@ -209,12 +209,13 @@ test('each code of the table has its row and 37 none', () => {
   assert.equal(told(null, 7, 37, 'UNKNOWN_37'), 'Order 7, task code 37 (UNKNOWN_37): this release holds no row of the code. The validators\' verdict decides what is paid: settlement(7) reads it (the PoX\'s verdictOf and the reader\'s settlementOf).');
 });
 
-test('what is told names the row and the verdict and never a refund in full', () => {
+test('what is told names the row and the verdict and never a refund in full, and says the task is sent again where the call sends it again alone', () => {
   for (const r of ROWS) {
-    const text = told(r, 7, 40, 'CAS_ATTESTATION_FAULT');
+    const text = told(r, 7, 40, 'CAS_ATTESTATION_FAULT', r.sentAgain);
     assert.ok(text.includes(r.sentence) && text.includes(r.liesWith) && text.includes('settlement(7) reads it'), r.name);
     assert.ok(!text.includes('refunded in full'), r.name);
     assert.equal(text.includes('sent again as a new request'), r.sentAgain, r.name);
+    assert.ok(told(r, 7, 40, 'CAS_ATTESTATION_FAULT').includes('The task is not sent again.'), r.name);
     if (!r.paid && r.pays.startsWith('refunded')) assert.ok(text.includes("less the whole hours the order's rows on the chain prove"), r.name);
   }
   assert.ok(ROWS_BY_NAME.declared.sentence.endsWith('a request declares them as commits and newKeys.'));
@@ -266,8 +267,24 @@ test('the result\'s object and a run\'s typed view are JSON\'s: JSON.stringify g
 test('a node\'s fault of an order whose session holds a row stands with its saves', async (t) => {
   const o = await ended(t, 40, { lastOutputAt: 1 });
   assert.equal(await resultOf(o), null);
-  assert.equal(o.w.runner.getStructuredResult().report.row, 'cas');
+  const structured = o.w.runner.getStructuredResult();
+  assert.equal(structured.report.row, 'cas');
   assert.ok(o.w.events.some(([message, level]) => message === SAVES_STAND && level === ECLog.WARNING));
+  assert.ok(structured.resultTold.includes('The task is not sent again.'), structured.resultTold);
+  const attached = await ended(t, 40);
+  const answer = await attached.w.runner.getResultFromOrder(attached.record);
+  assert.ok(answer.resultTold.includes('The task is not sent again.'), 'a call that sends nothing again says so');
+});
+
+test('a stored result that fails fields is the enclave\'s result in no form the validators pay: its text is read and given, and so it is told', async (t) => {
+  const o = await ended(t, 0, { text: 'the enclave\'s own text', fields: 20, unsafe: true });
+  assert.equal(await resultOf(o), null);
+  const structured = o.w.runner.getStructuredResult();
+  assert.deepEqual([structured.resultReading, structured.report.row], ['fields', 'waived']);
+  assert.equal(await o.w.runner.getResult(), 'the enclave\'s own text');
+  assert.equal(o.w.runner.getLastError(), "The stored result of order 0 fails its test fields: it is the enclave's result of this order, in no form the validators pay.");
+  assert.ok(o.w.events.some(([message]) => message === "The stored result of order 0 fails its test fields (storedResult.READ_TESTS): it is the enclave's result of this order, in no form the validators pay."));
+  assert.ok(structured.resultTold.includes('the runner reads no text of a result whose signer, form or tag fails'), structured.resultTold);
 });
 
 test('a result another wallet signed is not sent again on an -unsafe network, and is sent again on another', async (t) => {

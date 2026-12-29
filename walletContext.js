@@ -56,6 +56,18 @@ export class ProviderAccountSigner extends ethers.AbstractSigner {
   }
 }
 
+// The milliseconds after which a JSON-RPC request of a provider the runner
+// builds from an RPC URL ends without an answer: a read that ends so is made
+// again by the read's own tries.
+export const RPC_TIMEOUT_MS = 10000;
+
+// The request of the RPC at `url`, bounded by RPC_TIMEOUT_MS.
+const rpcRequest = (url) => {
+  const request = new ethers.FetchRequest(url);
+  request.timeout = RPC_TIMEOUT_MS;
+  return request;
+};
+
 /**
  * The provider and signer a contract uses: the wallet context's, else the
  * browser wallet's (window.ethereum). signer is null for a provider that
@@ -103,8 +115,9 @@ export function resolveWalletContext(networkRpc, opts = {}) {
     }
     // polling: contract events are read with eth_getLogs, which any backend
     // behind a load-balanced RPC answers, rather than through an eth_newFilter
-    // id that only the backend which created it knows.
-    const rpcProvider = provider || new ethers.JsonRpcProvider(rpc, undefined, { polling: true });
+    // id that only the backend which created it knows. Each request ends
+    // after RPC_TIMEOUT_MS without an answer.
+    const rpcProvider = provider || new ethers.JsonRpcProvider(rpcRequest(rpc), undefined, { polling: true });
     const wallet = new ethers.Wallet(privateKey, rpcProvider);
     return {
       provider: rpcProvider,

@@ -104,21 +104,24 @@ const imageOutcome = async ({ value, session, record, unsafe }) => {
 // contract of poxAbi.REGISTRY_ABI) and, on the attested road, their session
 // names and the records of the key store `keyStore()` resolves to (an ethers
 // contract of KEY_STORE_ABI), each call at `blockTag` (the default block
-// where none is given). Returns { publicKey, keyVersion } of the
-// trustedzone's value where both pass; throws KeySetRefusedError otherwise.
-export const readKeySets = async ({ registry, keyStore = null, securelockHash, trustedzoneHash, unsafe, blockTag = undefined }) => {
+// where none is given) and made through `read(call)`, which answers
+// `call()` (the runner's makes it again at that block while the replica
+// that answers holds no such block). Returns { publicKey, keyVersion } of
+// the trustedzone's value where both pass; throws KeySetRefusedError
+// otherwise.
+export const readKeySets = async ({ registry, keyStore = null, securelockHash, trustedzoneHash, unsafe, blockTag = undefined, read = (call) => call() }) => {
   const at = blockTag === undefined ? [] : [{ blockTag }];
   let store = null;
   const recordOf = async (session) => {
-    if (!store) store = await keyStore();
-    const [version, key] = await store.identityKey(keySetRecordName(session), ...at);
+    if (!store) store = await read(() => keyStore());
+    const [version, key] = await read(() => store.identityKey(keySetRecordName(session), ...at));
     return { version, key: hexToBytes(key) };
   };
   const securelock = {
     hash: securelockHash,
     ...await imageOutcome({
-      value: () => registry.imageKeySet(securelockHash, SUITE2, ...at),
-      session: () => registry.getImageSession(securelockHash, ...at),
+      value: () => read(() => registry.imageKeySet(securelockHash, SUITE2, ...at)),
+      session: () => read(() => registry.getImageSession(securelockHash, ...at)),
       record: recordOf,
       unsafe
     })
@@ -126,8 +129,8 @@ export const readKeySets = async ({ registry, keyStore = null, securelockHash, t
   const trustedzone = {
     hash: trustedzoneHash,
     ...await imageOutcome({
-      value: () => registry.trustedZoneImageKeySet(trustedzoneHash, SUITE2, ...at),
-      session: () => registry.getTrustedZoneImageSession(trustedzoneHash, ...at),
+      value: () => read(() => registry.trustedZoneImageKeySet(trustedzoneHash, SUITE2, ...at)),
+      session: () => read(() => registry.getTrustedZoneImageSession(trustedzoneHash, ...at)),
       record: recordOf,
       unsafe
     })
