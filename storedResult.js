@@ -269,6 +269,27 @@ export const statedRows = (fields) => {
   };
 };
 
+// The three fields after the fifteen of v5 (result-fields.json fields):
+// [index, bound] of landedAt, ranUntil and slClass.
+export const CLASS_FIELDS = Object.freeze([[15, UINT64_MAX], [16, UINT64_MAX], [17, 1n]]);
+const CLASS_FIELDS_LEAST = 18;
+
+// Fields 15, 16 and 17 of the result whose fields are `fields`, read as
+// result-fields.json reads them: where it has eighteen fields or more and
+// each of the three is a plain decimal of at most its bound (fieldRefusal),
+// { landedAt, ranUntil, slClass }, the two times as their decimal text and
+// the class a Number (0 the custom class, 1 the default); else
+// { field, why }, the first field that fails and its test, field null and
+// why 'absent' for fewer than eighteen fields: the result has no class.
+export const classFields = (fields) => {
+  if (fields.length < CLASS_FIELDS_LEAST) return { field: null, why: 'absent' };
+  for (const [field, bound] of CLASS_FIELDS) {
+    const why = fieldRefusal(fields[field], bound);
+    if (why !== null) return { field, why };
+  }
+  return { landedAt: fields[15], ranUntil: fields[16], slClass: Number(fields[17]) };
+};
+
 // Field 20, the number of the run's block (a bigint), of the result whose
 // body (the fields before a suite-2 result's tag) is `body`: 0 for no run;
 // { invalid } for a body of twenty fields or fewer, a suite-2 result of fewer

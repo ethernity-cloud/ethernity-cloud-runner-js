@@ -13,17 +13,19 @@ import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { specOrSkip } from './helpers/litvmSpec.js';
-import { orderOf, posts } from './helpers/orderWorld.js';
+import { at, orderOf, posts } from './helpers/orderWorld.js';
 import { CAT } from './helpers/kubo.js';
+import { resultOrder } from './helpers/poxModels.js';
 import { TOKEN, WALLET } from './helpers/runnerWorld.js';
 import { runOf, worldOrSkip } from './helpers/flowWorld.js';
 import {
   ANSWER_LATE, ANSWER_UNREAD, BEFORE_PROGRAM_CODES, INPUT_LATE, INPUT_ROW_BOUND, INPUT_UNREAD, REFUNDED, ROWS, ROWS_BY_NAME, RUN_TEXTS,
   limitText, rowOf, told
 } from '../resultReport.js';
-import { READ_TESTS } from '../storedResult.js';
+import { CLASS_FIELDS, READ_TESTS, classFields } from '../storedResult.js';
+import { utf8Bytes } from '../suite2Crypto.js';
 import { ECLog, ECStatus } from '../enums.js';
-import { LARGE_FILES_KEPT, RESENT_UNCOVERED, SAVES_STAND, STARTED_LATE, STARTED_NO_PROGRAM } from '../runner.js';
+import { LARGE_FILES_KEPT, RESENT_UNCOVERED, SAVES_STAND, STARTED_LATE, STARTED_NO_PROGRAM, TERMINATED_KEPT } from '../runner.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 
 const RUN = 30001190n;
@@ -76,12 +78,37 @@ test('the rows paid on every class are the codes of ends[0]', (t) => {
 
 test('20 and 62 on both classes', () => {
   assert.deepEqual([row(20).name, row(20).paid, row(20).sentAgain], ['signatureCustom', true, false]);
-  assert.deepEqual([row(20, { slClass: 1 }).name, row(20, { slClass: 1 }).paid, row(20, { slClass: 1 }).sentAgain], ['signatureDefault', false, true]);
+  assert.deepEqual([row(20, { slClass: 1 }).name, row(20, { slClass: 1 }).paid, row(20, { slClass: 1 }).sentAgain], ['signatureDefault', false, false]);
   assert.deepEqual([row(62).name, row(62).paid, row(62).sentAgain], ['silentCustom', true, false]);
   assert.deepEqual([row(62, { slClass: 1 }).name, row(62, { slClass: 1 }).paid, row(62, { slClass: 1 }).sentAgain], ['silentDefault', false, false]);
   assert.equal(row(20, { slClass: null }).name, 'signatureCustom');
   assert.equal(row(33, { slClass: 1 }).name, 'timeoutDefault');
   for (const r of [row(62), row(62, { slClass: 1 })]) assert.ok(r.pays.includes('without the mark'));
+});
+
+test('the default class\'s 20 is not sent again, and its row names both readings: refunded on a marked template whose parameter set counts 20 among its default fault codes, paid on any other', (t) => {
+  const vw = specOrSkip(t, 'verdict-word.json');
+  if (!vw) return;
+  const r = row(20, { slClass: 1 });
+  assert.equal(r.sentAgain, false);
+  assert.equal(r.pays, `${REFUNDED} on a template with the mark whose parameter set counts 20 among its default fault codes; paid on any other`);
+  assert.ok(told(r, 7, 20, 'SIGNATURE_FAULT').includes('The task is not sent again.'));
+  assert.ok(vw.tests.matching.reasons['4'].includes("on a marked template a default class's code of defaultFaultCodes (its 20"));
+  assert.ok(vw.tests.matching.reasons['4'].endsWith('With no set in force no code charges'));
+});
+
+test('the class of a result is read where fields 15, 16 and 17 all stand in their form: the accepted and refused results of result-fields.json', (t) => {
+  const r = specOrSkip(t, 'result-fields.json');
+  if (!r) return;
+  assert.deepEqual(CLASS_FIELDS.map(([field, bound]) => [field, String(bound)]), r.fields.filter((f) => [15, 16, 17].includes(f.index)).map((f) => [f.index, f.max]));
+  assert.deepEqual(r.tests, ['empty', 'leadingZero', 'notDigit', 'aboveMax']);
+  assert.equal(r.accepted.length, 14);
+  assert.equal(r.refused.length, 31);
+  for (const v of r.accepted) {
+    const { landedAt, ranUntil, slClass } = v.expected;
+    assert.deepEqual(classFields(v.result.split(':')), { landedAt, ranUntil, slClass }, v.name);
+  }
+  for (const v of r.refused) assert.deepEqual(classFields(v.result.split(':')), { field: v.field, why: v.why }, v.name);
 });
 
 test('a field 20 of 0 is no program started but under the ends before a program', () => {
@@ -305,6 +332,71 @@ test('a delivery fault of files above the bound the validators check is not sent
   assert.equal(await resultOf(o), null);
   assert.equal(o.w.runner.getStructuredResult().report.row, 'delivery');
   assert.ok(o.w.events.some(([message]) => message === LARGE_FILES_KEPT));
+});
+
+test('a 45 or a 46 of files above the bound the validators check is not sent again whatever row its field 20 of 0 gives, nor an expiry of such an order with no start; one that started is', async (t) => {
+  for (const code of [45, 46]) {
+    const o = await ended(t, code, { text: '', runBlock: '0' });
+    o.record.largeFiles = true;
+    assert.equal(await resultOf(o), null, String(code));
+    assert.equal(o.w.runner.getStructuredResult().report.row, 'noRun', String(code));
+    assert.ok(o.w.events.some(([message, level]) => message === LARGE_FILES_KEPT && level === ECLog.WARNING), String(code));
+  }
+  assert.equal(LARGE_FILES_KEPT, "The order's files are above the bound the validators check, so a fault of their delivery and an order that never started are the requester's: the task is not sent again.");
+  const unstarted = await orderOf(t);
+  unstarted.record.largeFiles = true;
+  assert.equal(await resultOf(unstarted), null);
+  const structured = unstarted.w.runner.getStructuredResult();
+  assert.deepEqual([structured.ended, structured.outcome, structured.report.row], ['it expired', 3, 'ended']);
+  assert.ok(unstarted.w.events.some(([message]) => message === LARGE_FILES_KEPT));
+  // An order that started and has no result is expired past its deadline,
+  // its placement and an hour and an epoch on, and sent again.
+  const started = await orderOf(t);
+  started.record.largeFiles = true;
+  const order = started.w.pox.state.orders[0];
+  Object.assign(order, { startedAt: order.placedAt, startBlock: 1, taskWallet: WALLET, sessionStatus: 1 });
+  started.w.chain.every = null;
+  await started.w.clock.sleep(7200);
+  started.w.chain.every = 5;
+  started.w.chain.lastAuto = started.w.clock.now();
+  started.w.chain.mine();
+  const error = await resultOf(started);
+  assert.ok(error && error.sendAgain, error && error.message);
+  assert.ok(!started.w.events.some(([message]) => message === LARGE_FILES_KEPT));
+});
+
+test('a result of field 17 1 whose field 15 or 16 is outside its form has no class: its 20 is the custom class\'s, and a default class\'s 20 is kept and not sent again', async (t) => {
+  for (const [settings, name] of [[{ landedAt: 'landed=0' }, 'signatureCustom'], [{ landedAt: '01' }, 'signatureCustom'], [{}, 'signatureDefault']]) {
+    const o = await ended(t, 20, { text: 'an object did not open', slClass: '1', ...settings });
+    assert.equal(await resultOf(o), null, name);
+    const { report } = o.w.runner.getStructuredResult();
+    assert.deepEqual([report.row, report.sentAgain], [name, false], JSON.stringify(settings));
+    assert.equal(o.w.runner.getResultTaskCode().code, 20);
+  }
+});
+
+// The node's own failure result of an order its data owner terminated
+// before its start landed (agent-objects.json result.notPosted, case 4).
+const TERMINATED_BEFORE_START = (order) => `Order ${order}: Task execution failed, its start was refused (order not live): the order was terminated before its start landed`;
+
+test('an order its data owner terminated is not sent again, and the run tells the termination: the node\'s own failure result, and the expiry of an order with no start', async (t) => {
+  for (const ending of ['result', 'expiry']) {
+    const o = await orderOf(t);
+    at(o.w, 10, () => o.w.chain.actions.push((ctx) => {
+      o.w.pox.state.orders[0].terminatedAt = ctx.timestamp;
+    }));
+    if (ending === 'result') {
+      at(o.w, 30, () => o.w.chain.actions.push((ctx) => resultOrder(o.w.pox, 0, utf8Bytes(TERMINATED_BEFORE_START(0)), ctx)));
+    }
+    assert.equal(await resultOf(o), null, ending);
+    const structured = o.w.runner.getStructuredResult();
+    assert.equal(structured.report.row, ending === 'result' ? 'noTransaction' : 'ended', ending);
+    assert.equal(structured.report.sentAgain, true, ending);
+    assert.ok(o.w.events.some(([message, level]) => message === TERMINATED_KEPT(0) && level === ECLog.WARNING), ending);
+    assert.equal(TERMINATED_KEPT(0), 'Order 0 was terminated by its data owner: the task is not sent again.');
+    assert.equal(o.w.runner.getStatus(), ECStatus.ERROR);
+    assert.ok(o.w.runner.getLastError().startsWith('Order 0 was terminated by its data owner: the hours it served are billed, at least one once it started'), o.w.runner.getLastError());
+  }
 });
 
 test('a task sent again whose wallet does not cover the second request ends with the first attempt\'s sentence', async (t) => {

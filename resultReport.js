@@ -15,15 +15,20 @@
 // refunded where its result landed past its limit or the validators could
 // not get its file (ends[25], ends[29]). Where the template's mark decides an
 // end (47, 59, 62 and 63 are paid whole on a template without it: ends[30]
-// to ends[32]), the row names both readings.
+// to ends[32]), the row names both readings; so does the default class's 20,
+// which charges only on a marked template whose parameter set counts it
+// among its defaultFaultCodes, and is paid on any other (ends[4],
+// tests.matching.reasons 4).
 //
 // rowOf picks a result's row, in this order: a stored result that fails a
 // test of its reading; on a network that is not -unsafe, whose validators
 // test field 20 there, a field 20 outside its form and a field 20 of 0 under
 // a code other than those of BEFORE_PROGRAM_CODES; a 62 over one of
 // RUN_TEXTS; a 39 or a 47 by the text of its limit; then the code's row, by
-// the class where it decides. A code without a row (37 among them: no
-// enclave of the release signs it, ends[9]) is told by its number.
+// the class where it decides (a result with no class,
+// storedResult.classFields, takes the custom class's row). A code without a
+// row (37 among them: no enclave of the release signs it, ends[9]) is told
+// by its number.
 import { sha256 } from './crypto.js';
 
 export const REFUNDED = "refunded, less the whole hours the order's rows on the chain prove";
@@ -111,7 +116,9 @@ export const ROWS = Object.freeze([
     `paid; ${REFUNDED} where it ended before its time (early33 of the network's PoxMatching)`, false, false, [0, 4],
     "The program ran to the order's end without a result."),
   row('signatureCustom', [20], 0, "the developer's securelock", PAID, true, false, [5], 'An object between the two enclaves did not open.'),
-  row('signatureDefault', [20], 1, 'the node', REFUNDED, false, true, [4], 'An object between the two enclaves did not open.'),
+  row('signatureDefault', [20], 1, 'the node where it is refunded',
+    `${REFUNDED} on a template with the mark whose parameter set counts 20 among its default fault codes; ${PAID} on any other`, false, false, [4],
+    'An object between the two enclaves did not open.'),
   row('silentCustom', [62], 0, "the developer's securelock", `${PAID}, on a template without the mark too`, true, false, [5, 32],
     'The securelock fell silent.'),
   row('silentDefault', [62], 1, "the node or the network's RPC", `${REFUNDED}, or billed to field 15; paid whole on a template without the mark`,

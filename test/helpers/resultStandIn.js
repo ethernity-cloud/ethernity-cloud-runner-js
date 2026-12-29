@@ -55,18 +55,19 @@ export const field2Of = async (keys, orderId, chainId, pox, text, { key = null, 
   return bytesToHex(await resultDigest(await resultDigestKey(keys.clientChallenge), { chainId, pox, orderId, taskWallet }, plain));
 };
 
-// The v6t result string of `code` whose field 2 is `field2`, fields 9, 10
-// and 15 `head`, `outputs` and `landedAt` (by default no output row, over
-// the zero head the stand-in's PoX gives a session with none), tagged for
-// the order over `cid`'s pointer (null: no object) by the task wallet of
-// `key` (the derived one where null).
+// The v6t result string of `code` whose field 2 is `field2`, fields 9, 10,
+// 15 and 17 `head`, `outputs`, `landedAt` and `slClass` (by default no
+// output row, over the zero head the stand-in's PoX gives a session with
+// none, and the custom class), tagged for the order over `cid`'s pointer
+// (null: no object) by the task wallet of `key` (the derived one where
+// null).
 export const resultString = async ({
   keys, orderId, chainId, pox, code, field2, cid, runBlock = '30001190', status = '0f', key = null, fields = 21, head = '0'.repeat(64), outputs = '0',
-  landedAt = '0'
+  landedAt = '0', slClass = '0'
 }) => {
   const wallet = new ethers.Wallet(key || taskKey(keys.clientChallenge));
   const body = ['v6t', String(code), field2, ENCLAVE_CHALLENGE, '0'.repeat(64), '00', '', '0'.repeat(64), '0', head, outputs, status,
-    'etny-esr-commits=0', 'etny-cu-delivered-gflops=', 'etny-esr-gas=0', landedAt, '1795464060', '0', '0', '0', runBlock].slice(0, fields).join(':');
+    'etny-esr-commits=0', 'etny-cu-delivered-gflops=', 'etny-esr-gas=0', landedAt, '1795464060', slClass, '0', '0', runBlock].slice(0, fields).join(':');
   const order = { chainId, pox, orderId, taskWallet: wallet.address };
   const tagHex = bytesToHex(await tag(await proofKey(keys.clientChallenge), await resultTagMessage(order, utf8Bytes(body), pointerOf(cid))));
   return `${body}:${tagHex}`;
@@ -86,7 +87,7 @@ export const signedStored = async (result, key, chainId, pox, orderId, cid) => {
 // ended the order over a fixed text under its code); with `storedObject`
 // false no result.txt is stored (null, null).
 export const storedOf = async (keys, orderId, chainId, pox, {
-  code = 0, text = 'Hello, World!', storedObject = true, key = null, runBlock = '30001190', fields = 21, head, outputs, status, landedAt, ownEnd = false
+  code = 0, text = 'Hello, World!', storedObject = true, key = null, runBlock = '30001190', fields = 21, head, outputs, status, landedAt, slClass, ownEnd = false
 } = {}) => {
   const plain = utf8Bytes(text);
   let resultTxt = null;
@@ -97,6 +98,6 @@ export const storedOf = async (keys, orderId, chainId, pox, {
   }
   const signer = key || taskKey(keys.clientChallenge);
   const field2 = await field2Of(keys, orderId, chainId, pox, text, { key: signer, ownEnd });
-  const result = await resultString({ keys, orderId, chainId, pox, code, field2, cid, runBlock, key: signer, fields, head, outputs, status, landedAt });
+  const result = await resultString({ keys, orderId, chainId, pox, code, field2, cid, runBlock, key: signer, fields, head, outputs, status, landedAt, slClass });
   return { stored: await signedStored(result, signer, chainId, pox, orderId, cid), resultTxt, cid };
 };
