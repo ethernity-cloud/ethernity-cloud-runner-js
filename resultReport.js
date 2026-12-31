@@ -142,7 +142,7 @@ export const ROWS = Object.freeze([
     false, false, [8, 31], 'A service outside the enclave failed the program.'),
   row('noRun', [], null, 'the node', REFUNDED, false, true, [0], 'No program was started: refunded.'),
   row('runForm', [], null, 'the node', REFUNDED, false, true, [0, 25], 'The result states its run\'s block in no form the validators read: refunded.'),
-  row('noTransaction', [], null, 'the node', REFUNDED, false, true, [11, 33], "The node's result carries no transaction of the enclave: refunded."),
+  row('noTransaction', [], null, 'the node', REFUNDED, false, true, [11, 33, 38], "The node's result carries no transaction of the enclave: refunded."),
   row('invalid', [], null, 'the node', `${REFUNDED}; the node is banned where the validators' verdict lays the result on it`, false, true, [10, 35],
     "The stored result is not the enclave's result of this order."),
   row('waived', [], null, 'the node', 'paid where the validators find nothing else', false, false, [10],

@@ -59,6 +59,24 @@ test('each row rests on ends whose words say what it pays', (t) => {
   assert.ok(ends[9].end.includes('task code 37: no end'));
 });
 
+test('a result with no enclave transaction rests on the ends that refund one: after a start on a marked template, after a start that is no not-run fault, and with no start that is no never-started fault', (t) => {
+  const vw = specOrSkip(t, 'verdict-word.json');
+  if (!vw) return;
+  const { ends } = vw;
+  const named = [
+    'not run after its start, on the chain', 'a result with no enclave transaction after a start that is no not-run fault',
+    'a result with no enclave transaction and no start that is no never-started fault'
+  ].map((words) => {
+    const found = ends.map((end, index) => [end.end, index]).filter(([end]) => end.startsWith(words)).map(([, index]) => index);
+    assert.equal(found.length, 1, words);
+    return found[0];
+  });
+  assert.deepEqual(ROWS_BY_NAME.noTransaction.ends, named);
+  // The two that lay no fault on the node are one word, the refund's alone.
+  assert.deepEqual(named.slice(1).map((index) => BigInt(ends[index].word)), [REFUND, REFUND]);
+  assert.equal(BigInt(ends[named[0]].word) & REFUND, REFUND);
+});
+
 test('the rows paid on every class are the codes of ends[0]', (t) => {
   const vw = specOrSkip(t, 'verdict-word.json');
   if (!vw) return;
@@ -407,7 +425,9 @@ test('an order its data owner terminated is not sent again, and the run tells th
     }
     assert.equal(await resultOf(o), null, ending);
     const structured = o.w.runner.getStructuredResult();
-    assert.equal(structured.report.row, ending === 'result' ? 'noTransaction' : 'ended', ending);
+    const name = ending === 'result' ? 'noTransaction' : 'ended';
+    assert.equal(structured.report.row, name, ending);
+    assert.deepEqual(structured.report.ends, [...ROWS_BY_NAME[name].ends], ending);
     assert.equal(structured.report.sentAgain, true, ending);
     assert.ok(o.w.events.some(([message, level]) => message === TERMINATED_KEPT(0) && level === ECLog.WARNING), ending);
     assert.equal(TERMINATED_KEPT(0), 'Order 0 was terminated by its data owner: the task is not sent again.');
