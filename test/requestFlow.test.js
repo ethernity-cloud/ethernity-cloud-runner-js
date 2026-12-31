@@ -16,8 +16,8 @@ import { createHash } from 'node:crypto';
 import { ethers } from 'ethers';
 import { ECError, ECLog, ECStatus } from '../enums.js';
 import {
-  ADD_ATTEMPTS, CAME_BACK, CAME_BACK_LESS, CAME_BACK_UNREAD, CHAIN_POLL_SECONDS, CREDIT_REJECTION, ENDED_BEFORE_APPROVAL, IS_CANCELED, NO_STORAGE,
-  NoNodeError, RECOVER, RECOVER_TASK, RequestError, UNAPPROVED_CANCELED, WAS_CANCELLED
+  ADD_ATTEMPTS, CAME_BACK, CAME_BACK_LESS, CAME_BACK_UNREAD, CANCEL_LOG_READS, CHAIN_POLL_SECONDS, CREDIT_REJECTION, ENDED_BEFORE_APPROVAL, IS_CANCELED,
+  NO_STORAGE, NoNodeError, RECOVER, RECOVER_TASK, RequestError, UNAPPROVED_CANCELED, WAS_CANCELLED
 } from '../runner.js';
 import { CLAIMS_ON, LARGE_FILE, STILL_OPEN, TermsRefused, imageKey } from '../requestTerms.js';
 import { SendReverted } from '../sends.js';
@@ -582,7 +582,7 @@ test('an order its node rejected ends the run as a cancelled request\'s where th
     assert.deepEqual([w.pox.state.requests[0].status, w.pox.state.requests[0].escrow], [2, 0n]);
     assert.deepEqual([w.pox.state.ledger[WALLET.toLowerCase()], w.pox.state.ledger[NODE.toLowerCase()]], [ESCROW - credit, credit]);
   }
-  assert.equal(UNAPPROVED_CANCELED(4, 2, CAME_BACK_LESS(4, 70n, 30n)), "Order 4 ended unapproved. Request 2 is canceled; order 4's rejection by its node ended it, which put 70 wei of its escrow in your balance inside the PoX and paid the node 30 wei of it, the gas of its placement and of that rejection.");
+  assert.equal(UNAPPROVED_CANCELED(4, 2, CAME_BACK_LESS(4, 70n, 30n)), "Order 4 ended unapproved. Request 2 is canceled; the node of order 4 rejected that order, which was not approved, and so ended the request: 30 wei of the request's escrow went to the node, for the gas of its placement and its rejection, and the rest, 70 wei, is in your balance inside the PoX.");
 });
 
 test('a wait for a node ends where it reads the request CANCELED, and sends no cancel: by its order\'s node, with the refund and the credit, or by its data owner, with the whole escrow', async (t) => {
@@ -949,22 +949,27 @@ test('cancelRequest of a request its order\'s node ends ahead of the wallet\'s r
   assert.equal(w.chain.sentNames().length, 3);
 });
 
-test('the logs of a canceled request a replica behind answers empty are read again, and where none answers them what came back is told without figures', async (t) => {
+test('the logs of a canceled request a replica behind answers empty are read again CHAIN_POLL_SECONDS later, CANCEL_LOG_READS times in all, and where none answers them what came back is told without figures', async (t) => {
+  assert.equal(CANCEL_LOG_READS, 5);
   // How many answers of the log of the request's cancel, and of the receipt
-  // of its transaction, are a replica's behind: an empty list, no receipt.
-  for (const [logs, receipts, told] of [
-    [1, 1, CAME_BACK_LESS(0, ESCROW - NODE_CREDIT, NODE_CREDIT)],
-    [Infinity, 0, CAME_BACK_UNREAD(0)],
-    [0, Infinity, CAME_BACK_UNREAD(0)]
+  // of its transaction, are a replica's behind: an empty list, no receipt;
+  // what is told, and after how many reads.
+  for (const [logs, receipts, told, read] of [
+    [1, 1, CAME_BACK_LESS(0, ESCROW - NODE_CREDIT, NODE_CREDIT), 3],
+    [CANCEL_LOG_READS - 1, 0, CAME_BACK_LESS(0, ESCROW - NODE_CREDIT, NODE_CREDIT), CANCEL_LOG_READS],
+    [Infinity, 0, CAME_BACK_UNREAD, CANCEL_LOG_READS],
+    [0, Infinity, CAME_BACK_UNREAD, CANCEL_LOG_READS]
   ]) {
     const w = await worldOrSkip(t);
     if (!w) return;
     await nodeRejectsFirst(w);
     const cancelled = w.pox.iface.getEvent('DORequestCancelled').topicHash;
     const behind = { eth_getLogs: logs, eth_getTransactionReceipt: receipts };
+    const readAt = [];
     const answer = w.chain.answer.bind(w.chain);
     w.chain.answer = (method, params, index) => {
       const given = answer(method, params, index);
+      if (method === 'eth_getLogs' && params[0].topics[0] === cancelled) readAt.push(w.clock.now());
       const asked = method === 'eth_getLogs'
         ? params[0].topics[0] === cancelled
         : method === 'eth_getTransactionReceipt' && given !== null && given.from === NODE.toLowerCase();
@@ -975,9 +980,12 @@ test('the logs of a canceled request a replica behind answers empty are read aga
     assert.equal(await w.runner.cancelRequest(0), true);
     assert.ok(w.events.some(([message]) => message === IS_CANCELED(0, told)), w.events.map(([m]) => m).join('\n'));
     const unread = w.events.filter(([message, level]) => message.startsWith('The logs of the cancel of request 0 were not read (') && level === ECLog.DEBUG);
-    assert.equal(unread.length, told === CAME_BACK_UNREAD(0) ? 1 : 0);
+    assert.equal(unread.length, told === CAME_BACK_UNREAD ? 1 : 0);
+    assert.equal(readAt.length, read);
+    for (let i = 1; i < read; i += 1) assert.equal(readAt[i] - readAt[i - 1], CHAIN_POLL_SECONDS);
   }
-  assert.equal(CAME_BACK_UNREAD(9), 'its escrow is in your balance inside the PoX, less what the node of order 9 was credited of it where the node rejected that order (the logs that state it were not read)');
+  assert.equal(CAME_BACK, 'its escrow is in your balance inside the PoX');
+  assert.equal(CAME_BACK_UNREAD, 'what came back of its escrow is in your balance inside the PoX (the logs that state the figures were not read)');
 });
 
 // ---- what follows a send is read with the send in it ----

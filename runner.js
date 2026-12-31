@@ -169,11 +169,14 @@ export const CREDIT_REJECTION = 12;
 // `order` rejected that order, from its placement plus the start time-out
 // frozen on it, which credits the node `credit` wei out of the escrow,
 // cancels the request and refunds the rest, `refund` wei (runner-terms.json
-// rules.approval). CAME_BACK_UNREAD: its order `order` was rejected, and the
+// rules.approval). CAME_BACK_UNREAD: its last order was rejected, and the
 // logs that tell the one from the other were not read.
 export const CAME_BACK = 'its escrow is in your balance inside the PoX';
-export const CAME_BACK_LESS = (order, refund, credit) => `order ${order}'s rejection by its node ended it, which put ${refund} wei of its escrow in your balance inside the PoX and paid the node ${credit} wei of it, the gas of its placement and of that rejection`;
-export const CAME_BACK_UNREAD = (order) => `its escrow is in your balance inside the PoX, less what the node of order ${order} was credited of it where the node rejected that order (the logs that state it were not read)`;
+export const CAME_BACK_LESS = (order, refund, credit) => `the node of order ${order} rejected that order, which was not approved, and so ended the request: ${credit} wei of the request's escrow went to the node, for the gas of its placement and its rejection, and the rest, ${refund} wei, is in your balance inside the PoX`;
+export const CAME_BACK_UNREAD = 'what came back of its escrow is in your balance inside the PoX (the logs that state the figures were not read)';
+// How many times the logs of the end of a request that is CANCELED are
+// read, CHAIN_POLL_SECONDS apart, before CAME_BACK_UNREAD is told.
+export const CANCEL_LOG_READS = 5;
 // What is told of request `id`, `came` what came back of its escrow: a
 // request the runner cancelled; one that is CANCELED as it is read; and one
 // that is CANCELED where a run's order ended unapproved.
@@ -1516,49 +1519,54 @@ class EthernityCloudRunner extends EventTarget {
   // cancelled by its data owner after that rejection, or ended by the
   // rejection where the order's node sent it and was credited: no view of
   // the PoX tells the two apart, and the logs do (cancelOf: CAME_BACK_LESS
-  // with the refund and the node's credit). Where they are not read,
-  // CAME_BACK_UNREAD, told at DEBUG.
+  // with the refund and the node's credit). A read of them that fails, or
+  // that a replica behind answers with no log or no receipt, is made again
+  // CHAIN_POLL_SECONDS later, CANCEL_LOG_READS times in all; then
+  // CAME_BACK_UNREAD, the failure told at DEBUG.
   async canceled(reads, block, id) {
     const pox = this.pox.getContract();
-    const [orderId, outcome] = await this.polled(async () => {
+    const [orderId, outcome, created] = await this.polled(async () => {
       const last = await this.lastOrder(reads, block, id);
-      return [last, last === null ? 0 : Number(await reads.call(block, pox, 'settlementOutcome', last))];
+      return [
+        last, last === null ? 0 : Number(await reads.call(block, pox, 'settlementOutcome', last)),
+        Number((await reads.call(block, pox, 'getDORequestStamp', id))[7])
+      ];
     });
     if (outcome !== OUTCOME_REJECTED) return { orderId, came: CAME_BACK };
-    try {
-      const { refundWei, creditWei } = await this.cancelOf(reads, block, id, orderId);
-      return { orderId, came: creditWei === null ? CAME_BACK : CAME_BACK_LESS(orderId, refundWei, creditWei) };
-    } catch (error) {
-      this.dispatchECEvent(`The logs of the cancel of request ${id} were not read (${providerMessage(error)})`, ECLog.DEBUG);
-      return { orderId, came: CAME_BACK_UNREAD(orderId) };
+    for (let read = 1; ; read += 1) {
+      try {
+        const { refundWei, creditWei } = await this.cancelOf(reads, created, block, id, orderId);
+        return { orderId, came: creditWei === null ? CAME_BACK : CAME_BACK_LESS(orderId, refundWei, creditWei) };
+      } catch (error) {
+        if (read === CANCEL_LOG_READS || this.closed) {
+          this.dispatchECEvent(`The logs of the cancel of request ${id} were not read (${providerMessage(error)})`, ECLog.DEBUG);
+          return { orderId, came: CAME_BACK_UNREAD };
+        }
+      }
+      await this.clock.sleep(CHAIN_POLL_SECONDS);
     }
   }
 
-  // { refundWei, creditWei } of the cancel of request `id`, CANCELED at
-  // `block` after its order `orderId` was rejected: the refund its one
-  // DORequestCancelled log states, and the amount of the order's
-  // LedgerCredited of kind CREDIT_REJECTION in the receipt of the same
-  // transaction, null where it holds none. The log is looked for from the
-  // first block at or past the order's placement to `block`, in queries of at
-  // most LOG_RANGE_BLOCKS blocks. A replica behind answers no log or no
-  // receipt, which is no answer: the reads are made again at the block
-  // (ChainReads.at), and then NotHeld.
-  async cancelOf(reads, block, id, orderId) {
+  // { refundWei, creditWei } of the cancel of request `id`, added in block
+  // `created` and CANCELED at `block` after its order `orderId` was
+  // rejected: the refund its one DORequestCancelled log states, and the
+  // amount of the order's LedgerCredited of kind CREDIT_REJECTION in the
+  // receipt of the same transaction, null where it holds none. The cancel is
+  // the last thing that happens to a request: its log is looked for from
+  // `block` down to `created`, in queries of at most LOG_RANGE_BLOCKS
+  // blocks, the newest first, up to the first that holds it. NotHeld where
+  // none does, and where no receipt is answered: a replica behind answers so.
+  async cancelOf(reads, created, block, id, orderId) {
     const pox = this.pox.getContract();
-    const placedAt = Number(await reads.call(block, pox, 'orderPlacedAt', orderId));
-    const first = await reads.at(block, () => blockAtTime(reads, placedAt, { number: block }));
-    return reads.at(block, async () => {
-      for (let from = first; from <= block; from += LOG_RANGE_BLOCKS) {
-        const [log] = await pox.queryFilter(pox.filters.DORequestCancelled(id), from, Math.min(from + LOG_RANGE_BLOCKS - 1, block));
-        if (log) {
-          const receipt = await reads.receipt(log.transactionHash);
-          if (!receipt) throw new NotHeld(`no receipt of transaction ${log.transactionHash}`);
-          const credit = receiptLogs(pox, receipt).find(({ name, args }) => name === 'LedgerCredited' && Number(args.kind) === CREDIT_REJECTION && Number(args.orderId) === orderId);
-          return { refundWei: BigInt(log.args.refundWei), creditWei: credit === undefined ? null : BigInt(credit.args.amount) };
-        }
-      }
-      throw new NotHeld(`no DORequestCancelled of request ${id} in blocks ${first} to ${block}`);
-    });
+    for (let to = block; to >= created; to -= LOG_RANGE_BLOCKS) {
+      const [log] = await pox.queryFilter(pox.filters.DORequestCancelled(id), Math.max(created, to - LOG_RANGE_BLOCKS + 1), to);
+      if (!log) continue;
+      const receipt = await reads.receipt(log.transactionHash);
+      if (!receipt) throw new NotHeld(`no receipt of transaction ${log.transactionHash}`);
+      const credit = receiptLogs(pox, receipt).find(({ name, args }) => name === 'LedgerCredited' && Number(args.kind) === CREDIT_REJECTION && Number(args.orderId) === orderId);
+      return { refundWei: BigInt(log.args.refundWei), creditWei: credit === undefined ? null : BigInt(credit.args.amount) };
+    }
+    throw new NotHeld(`no DORequestCancelled of request ${id} in blocks ${created} to ${block}`);
   }
 
   // Cancels the AVAILABLE request `id` (_cancelDORequest, its effect the

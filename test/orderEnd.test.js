@@ -714,7 +714,7 @@ test('attachTask of an order too near whose node rejects it ahead of the runner 
     assert.deepEqual([w.pox.state.requests[requestId].status, w.pox.state.ledger[WALLET.toLowerCase()]], [2, ATTACHED_ESCROW - credit]);
   }
   assert.equal(TOO_NEAR_CANCELLED(4, 2), 'Order 4 ends too near to run: it is rejected, and request 2 was cancelled; its escrow is in your balance inside the PoX.');
-  assert.equal(TOO_NEAR_CANCELLED(4, 2, CAME_BACK_LESS(4, 70n, 30n)), "Order 4 ends too near to run: it is rejected, and request 2 was cancelled; order 4's rejection by its node ended it, which put 70 wei of its escrow in your balance inside the PoX and paid the node 30 wei of it, the gas of its placement and of that rejection.");
+  assert.equal(TOO_NEAR_CANCELLED(4, 2, CAME_BACK_LESS(4, 70n, 30n)), "Order 4 ends too near to run: it is rejected, and request 2 was cancelled; the node of order 4 rejected that order, which was not approved, and so ended the request: 30 wei of the request's escrow went to the node, for the gas of its placement and its rejection, and the rest, 70 wei, is in your balance inside the PoX.");
 });
 
 // The attachable request whose OPEN order `by` rejects its start time-out
@@ -744,25 +744,33 @@ test('attachTask of a request that is CANCELED tells what came back of its escro
   }
 });
 
-test('the log of a cancel long after the order\'s placement is found in queries of at most LOG_RANGE_BLOCKS blocks', async (t) => {
-  const { w, requestId, orderId } = await attachable(t, { placedAgo: 900 });
-  w.chain.sendAs(WALLET, POX, 'rejectOrder', [orderId]);
-  w.chain.mine(LOG_RANGE_BLOCKS + 100);
-  w.chain.sendAs(WALLET, POX, '_cancelDORequest', [requestId]);
-  w.chain.mine();
-  const queries = [];
-  const cancelled = w.pox.iface.getEvent('DORequestCancelled').topicHash;
-  const answer = w.chain.answer.bind(w.chain);
-  w.chain.answer = (method, params, index) => {
-    if (method === 'eth_getLogs' && params[0].topics[0] === cancelled) queries.push([Number(BigInt(params[0].fromBlock)), Number(BigInt(params[0].toBlock))]);
-    return answer(method, params, index);
-  };
-  const error = await w.runner.attachTask(orderId).catch((e) => e);
-  assert.equal(error.message, IS_CANCELED(requestId, CAME_BACK));
-  assert.equal(queries.length, 2);
-  const placed = w.chain.blocks.findIndex((block) => block.timestamp >= w.pox.state.orders[orderId].placedAt);
-  assert.deepEqual(queries[0], [placed, placed + LOG_RANGE_BLOCKS - 1]);
-  assert.equal(queries[1][0], placed + LOG_RANGE_BLOCKS);
+test('the log of a request\'s cancel is looked for from the block of the read down, in queries of at most LOG_RANGE_BLOCKS blocks, up to the first that holds it: one query for a cancel some hundred thousand blocks after the request was made; and never below the block it was made in', async (t) => {
+  // [the blocks between the request's order's rejection and its cancel, those
+  // after the cancel, the queries asked].
+  for (const [between, later, asked] of [[250000, 10, 1], [0, 2 * LOG_RANGE_BLOCKS + 5, 3]]) {
+    const { w, requestId, orderId } = await attachable(t, { placedAgo: 900 });
+    const created = w.pox.state.requests[requestId].createdBlock;
+    w.chain.sendAs(WALLET, POX, 'rejectOrder', [orderId]);
+    w.chain.mine();
+    w.chain.idle(between);
+    w.chain.sendAs(WALLET, POX, '_cancelDORequest', [requestId]);
+    w.chain.mine();
+    w.chain.idle(later);
+    const { head } = w.chain;
+    w.chain.every = null;
+    const queries = [];
+    const cancelled = w.pox.iface.getEvent('DORequestCancelled').topicHash;
+    const answer = w.chain.answer.bind(w.chain);
+    w.chain.answer = (method, params, index) => {
+      if (method === 'eth_getLogs' && params[0].topics[0] === cancelled) queries.push([Number(BigInt(params[0].fromBlock)), Number(BigInt(params[0].toBlock))]);
+      return answer(method, params, index);
+    };
+    const error = await w.runner.attachTask(orderId).catch((e) => e);
+    assert.equal(error.message, IS_CANCELED(requestId, CAME_BACK));
+    assert.equal(queries.length, asked);
+    queries.forEach(([from, to], i) => assert.deepEqual([from, to], [Math.max(created, head - (i + 1) * LOG_RANGE_BLOCKS + 1), head - i * LOG_RANGE_BLOCKS]));
+    if (between === 0) assert.equal(queries[asked - 1][0], created, 'the last query begins at the block the request was made in');
+  }
 });
 
 test('settlement answers alike for an order whose node\'s rejection ended its request and one whose data owner rejected it and cancelled the request: zeros and the outcome rejected', async (t) => {
