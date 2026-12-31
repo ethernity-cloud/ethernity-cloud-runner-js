@@ -16,8 +16,10 @@
 // or with a file nobody serves, and whose order too near its end is
 // rejected and its request cancelled where the rejection stands; a request
 // its order's node ended by its rejection, and one its data owner cancelled
-// after its own; and a read of an id the PoX does not hold, which ends with
-// the PoX's reason.
+// after its own; the result of an order that was rejected; the reads that
+// follow each send of the runner's own, answered by a replica a block behind
+// it; and a read of an id the PoX does not hold, which ends with the PoX's
+// reason.
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
@@ -927,6 +929,32 @@ test('a cancel refused over the status of a request that reads AVAILABLE is sent
       assert.deepEqual(sent(w).map(([name]) => name), ['rejectOrder']);
       assert.deepEqual([w.pox.state.requests[requestId].status, w.pox.state.requests[requestId].escrow], [0, ATTACHED_ESCROW]);
     }
+  }
+});
+
+test('an answer that names the rejected order as the one that books its request is asked again: the request is cancelled, and the rejected order is not named as placed', async (t) => {
+  for (const stale of [2, 4]) {
+    const { w, requestId, orderId } = await attachable(t, { placedAgo: 2600 });
+    // The first `stale` reads of the request's status and of its order after
+    // the rejection are answered on the state before it.
+    const replica = w.chain.behindSends(WALLET, 0);
+    replica.passesOn = true;
+    const index = w.chain.replicas.indexOf(replica);
+    const selectors = ['getDORequestStamp', 'orderOfDORequest'].map((name) => w.pox.iface.getFunction(name).selector);
+    const answer = w.chain.answer.bind(w.chain);
+    let left = stale;
+    w.chain.answer = (method, params, asked) => {
+      const read = method === 'eth_call' && selectors.some((selector) => String(params[0].data).startsWith(selector));
+      if (!read || replica.frozen === null || left === 0) return answer(method, params, asked);
+      left -= 1;
+      return answer(method, params, index);
+    };
+    const error = await w.runner.attachTask(orderId).catch((e) => e);
+    assert.equal(left, 0);
+    assert.ok(error instanceof NoNodeError, error && error.message);
+    assert.equal(error.message, TOO_NEAR_CANCELLED(orderId, requestId, CAME_BACK));
+    assert.deepEqual(sent(w).map(([name]) => name), ['rejectOrder', '_cancelDORequest']);
+    assert.equal(w.pox.state.ledger[WALLET.toLowerCase()], ATTACHED_ESCROW);
   }
 });
 

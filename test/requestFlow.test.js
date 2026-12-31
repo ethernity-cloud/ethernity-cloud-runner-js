@@ -7,9 +7,10 @@
 // escrow), the add, the wait for a node by orderOfDORequest and its cancel in
 // chain time, the approval while the order's end lies far enough ahead and
 // the rejection otherwise; an order its node rejected, and a request that is
-// CANCELED, with what is told of its escrow. What follows the approval is a
-// later step's: the wait for the result and its reading stand in for
-// themselves here.
+// CANCELED, with what is told of its escrow; the reads that follow each send
+// of the run, answered by a replica a block behind it. What follows the
+// approval is a later step's: the wait for the result and its reading stand
+// in for themselves here.
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
