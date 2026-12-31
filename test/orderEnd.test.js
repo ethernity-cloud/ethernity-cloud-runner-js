@@ -28,10 +28,11 @@ import { CAT } from './helpers/kubo.js';
 import { Revert, rpcError } from './helpers/chainStandIn.js';
 import { storedOf, taskKey } from './helpers/resultStandIn.js';
 import {
-  CAME_BACK, CAME_BACK_LESS, CANCEL_AFTER_SECONDS, CANCEL_ATTEMPTS, CHAIN_POLL_SECONDS, END_NODE_ANSWER, EXPIRY_OFF, FILE_NOT_SERVED, IS_CANCELED,
-  KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE, NoNodeError, ORDER_WAIT_TOLD_SECONDS, READS_FAILING_SECONDS, RequestError, STATUS_REFUSED, TOO_NEAR_BOOKED,
-  TOO_NEAR_CANCELLED, VALIDATORS_JUDGE, VERDICT_HELD, WAIT_ANSWERS, WAIT_FAILING
+  CAME_BACK, CAME_BACK_LESS, CANCEL_AFTER_SECONDS, CANCEL_ATTEMPTS, CHAIN_POLL_SECONDS, ENDED_STANDS, END_NODE_ANSWER, EXPIRY_OFF, FILE_NOT_SERVED,
+  IS_CANCELED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE, NoNodeError, ORDER_WAIT_TOLD_SECONDS, READS_FAILING_SECONDS, REJECTED_UNRUN, RequestError,
+  STATUS_REFUSED, TOO_NEAR_BOOKED, TOO_NEAR_CANCELLED, VALIDATORS_JUDGE, VERDICT_HELD, WAIT_ANSWERS, WAIT_FAILING
 } from '../runner.js';
+import { REQUEST_AVAILABLE, REQUEST_CANCELED } from '../requestTerms.js';
 import { CAP_BELOW_BASE_FEE } from '../sends.js';
 import { LOG_RANGE_BLOCKS } from '../utils.js';
 import { ECLog, ECStatus } from '../enums.js';
@@ -771,6 +772,56 @@ test('the log of a request\'s cancel is looked for from the block of the read do
     queries.forEach(([from, to], i) => assert.deepEqual([from, to], [Math.max(created, head - (i + 1) * LOG_RANGE_BLOCKS + 1), head - i * LOG_RANGE_BLOCKS]));
     if (between === 0) assert.equal(queries[asked - 1][0], created, 'the last query begins at the block the request was made in');
   }
+});
+
+test('the result of an order that was rejected says that it has none and gets no verdict, and what stands of its request: AVAILABLE, booked by another order, or CANCELED with what came back; it points to no verdict and no settlement', async (t) => {
+  const escrow = 10n ** 18n;
+  // Who rejects the OPEN order 0 of request 0, what then happens to the
+  // request, whether it is a session's, and what the result says of it.
+  for (const [by, then, session, stands] of [
+    [WALLET, null, false, ENDED_STANDS[REQUEST_AVAILABLE](0)],
+    [WALLET, 'placed', false, 'is booked by order 1: attachTask(1) goes on with the task and answers its result.'],
+    [WALLET, 'placed', true, 'is booked by order 1: attachSession(1) approves it and gives its handle.'],
+    [WALLET, 'cancelled', false, ENDED_STANDS[REQUEST_CANCELED](0, 0, CAME_BACK)],
+    [NODE, null, false, ENDED_STANDS[REQUEST_CANCELED](0, 0, CAME_BACK_LESS(0, escrow - NODE_CREDIT, NODE_CREDIT))]
+  ]) {
+    const { w, record } = await endOf(t);
+    Object.assign(w.pox.state.orders[0], { status: 0, approvedAt: 0 });
+    w.pox.state.nodeCredit = NODE_CREDIT;
+    await jump(w, START_TIMEOUT);
+    w.chain.sendAs(by, POX, 'rejectOrder', [0]);
+    if (then === 'cancelled') w.chain.sendAs(by, POX, '_cancelDORequest', [0]);
+    w.chain.mine();
+    if (then === 'placed') w.chain.actions.push((ctx) => placeOrder(w.pox, 0, OTHER, ctx.timestamp));
+    w.chain.mine();
+    const result = await w.runner.getResultFromOrder({ ...record, session });
+    const name = `${by} ${then} ${session}`;
+    const block = Number(/At block (\d+) request 0 /.exec(result.resultTold)[1]);
+    assert.equal(result.resultTold, `${REJECTED_UNRUN(0, block, 0)}${stands}`, name);
+    assert.deepEqual([result.ended, result.outcome, result.success, result.report, result.resultTaskCodeInt], ['it was rejected', 4, false, null, null], name);
+    assert.doesNotMatch(result.resultTold, /validators|decides|settlement/, name);
+    assert.equal(w.events.filter(([message, level]) => message === result.resultTold && level === ECLog.WARNING).length, 1, name);
+    assert.ok(!w.events.some(([message]) => message.includes('settlement(0)')), name);
+    assert.deepEqual(sent(w), [], name);
+  }
+  assert.equal(REJECTED_UNRUN(7, 12, 3), 'Order 7 was rejected before it ran: it has no result and gets no verdict. At block 12 request 3 ');
+});
+
+test('attachTask of an order its node rejects while the call reads it answers the result of a rejected order, with what came back of the request the rejection ended', async (t) => {
+  const { w, requestId, orderId } = await attachable(t, { placedAgo: 900 });
+  w.pox.state.nodeCredit = NODE_CREDIT;
+  const dispatch = w.runner.dispatchECEvent;
+  w.runner.dispatchECEvent = (message, ...more) => {
+    dispatch(message, ...more);
+    if (message !== `Order ${orderId} of node ${NODE} is placed on request ${requestId}.`) return;
+    w.chain.sendAs(NODE, POX, 'rejectOrder', [orderId]);
+    w.chain.mine();
+  };
+  const result = await w.runner.attachTask(orderId);
+  const block = Number(/At block (\d+) request /.exec(result.resultTold)[1]);
+  assert.equal(result.resultTold, `${REJECTED_UNRUN(orderId, block, requestId)}${ENDED_STANDS[REQUEST_CANCELED](requestId, orderId, CAME_BACK_LESS(orderId, ATTACHED_ESCROW - NODE_CREDIT, NODE_CREDIT))}`);
+  assert.deepEqual([result.ended, result.outcome, result.report], ['it was rejected', 4, null]);
+  assert.deepEqual(sent(w), []);
 });
 
 test('settlement answers alike for an order whose node\'s rejection ended its request and one whose data owner rejected it and cancelled the request: zeros and the outcome rejected', async (t) => {

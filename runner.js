@@ -193,9 +193,13 @@ export const TOO_NEAR_CANCELLED = (order, id, came = CAME_BACK) => `Order ${orde
 export const TOO_NEAR_BOOKED = (order, id, placed, call) => `Order ${order} ends too near to run: it is rejected, and a node placed order ${placed} on request ${id} before its cancel: ${call}(${placed}) serves that order.`;
 // What attachSession() ends with (RequestError) where the OPEN order it was
 // given ended unapproved: ENDED_UNAPPROVED, then what stands of its request
-// at the block read, by the request's status (ENDED_STANDS, `placed` the
-// order that books it, `came` what came back of its escrow).
+// at the block read (runner.requestStands), by the request's status
+// (ENDED_STANDS, `placed` the order that books it, `came` what came back of
+// its escrow, `session` whether the request is a session's).
 export const ENDED_UNAPPROVED = (order, block, id) => `Order ${order} ended unapproved: attachSession() approves no other order and makes no handle. At block ${block} request ${id} `;
+// What is told of the result of an order that was rejected (settlementOutcome
+// OUTCOME_REJECTED), then what stands of its request, as above.
+export const REJECTED_UNRUN = (order, block, id) => `Order ${order} was rejected before it ran: it has no result and gets no verdict. At block ${block} request ${id} `;
 // What the approval of a run's order (approveTask) ends with, a
 // RequestError, where the order ended with no approval time and a
 // settlementOutcome other than OUTCOME_REJECTED: its request stays booked
@@ -203,7 +207,7 @@ export const ENDED_UNAPPROVED = (order, block, id) => `Order ${order} ended unap
 export const ENDED_BEFORE_APPROVAL = (order, outcome) => `Order ${order} ended before its approval, with the settlement outcome ${outcome} (${OUTCOMES[outcome] || 'unknown'}), and its request stays booked by it.`;
 export const ENDED_STANDS = {
   [REQUEST_AVAILABLE]: (id) => `is AVAILABLE with its escrow: listRequests() names the order a node places on it, and cancelRequest(${id}) returns the escrow.`,
-  [REQUEST_BOOKED]: (id, placed) => `is booked by order ${placed}: attachSession(${placed}) approves it and gives its handle.`,
+  [REQUEST_BOOKED]: (id, placed, came, session = true) => `is booked by order ${placed}: ${session ? `attachSession(${placed}) approves it and gives its handle` : `attachTask(${placed}) goes on with the task and answers its result`}.`,
   [REQUEST_CANCELED]: (id, placed, came) => `is canceled: ${came}.`
 };
 
@@ -2877,7 +2881,10 @@ class EthernityCloudRunner extends EventTarget {
   //
   // The order's end is waited for at one block (orderEnd). An order CANCELED
   // with no result answers the result's members with no code, `ended`, what
-  // ended it, and `outcome`, its settlementOutcome. An order with a result:
+  // ended it, and `outcome`, its settlementOutcome; of one that was rejected
+  // (OUTCOME_REJECTED), which no verdict judges, resultTold is REJECTED_UNRUN
+  // and what stands of its request at that block (requestStands), told at
+  // WARNING, and report null. An order with a result:
   // the stored result is the bytes of the one OrderResult log of the block
   // orderResultAt names, held to orderResultDigest (storedOf), read in the
   // members' order with the keys' client challenge (storedResult.readResult:
@@ -2932,6 +2939,12 @@ class EthernityCloudRunner extends EventTarget {
       this.dispatchECEvent(`Order ${record.orderId} was canceled without a result: ${ended}.`, ECLog.WARNING);
       const endRow = end.outcome === 2 || end.outcome === 3 ? ROWS_BY_NAME.ended : null;
       const facts = { ...answer, ended, outcome: end.outcome };
+      if (end.outcome === OUTCOME_REJECTED) {
+        const stands = await this.requestStands(reads, end.head, record.doRequestId, record.session);
+        const resultTold = `${REJECTED_UNRUN(record.orderId, end.head, record.doRequestId)}${stands}`;
+        this.dispatchECEvent(resultTold, ECLog.WARNING);
+        return { answer: { ...facts, resultTold }, view: textResult(null), fields: [], head: end.head, end, again: false };
+      }
       const again = endRow !== null && endRow.sentAgain && sendsAgain !== null && await sendsAgain(facts, end);
       return { answer: { ...facts, ...this.report(endRow, record.orderId, null, again) }, view: textResult(null), fields: [], head: end.head, end, again };
     }
@@ -3695,17 +3708,23 @@ class EthernityCloudRunner extends EventTarget {
 
   // attachSession()'s RequestError where the OPEN order `orderId` of request
   // `requestId` ended unapproved: ENDED_UNAPPROVED and what stands of the
-  // request at `block` (ENDED_STANDS by its status: AVAILABLE, BOOKED with
-  // the order orderOfDORequest names, or CANCELED with what came back of its
-  // escrow, canceled).
+  // request at `block` (requestStands).
   async endedUnapproved(reads, block, orderId, requestId) {
+    return new RequestError(`${ENDED_UNAPPROVED(orderId, block, requestId)}${await this.requestStands(reads, block, requestId, true)}`, requestId, orderId);
+  }
+
+  // What stands of request `requestId` at `block`, a session's where
+  // `session`: ENDED_STANDS by its status, AVAILABLE, BOOKED with the order
+  // orderOfDORequest names, or CANCELED with what came back of its escrow
+  // (canceled).
+  async requestStands(reads, block, requestId, session) {
     const pox = this.pox.getContract();
     const [status, placed] = await this.polled(async () => [
       await this.requestStatus(reads, block, requestId),
       Number((await reads.call(block, pox, 'orderOfDORequest', requestId))[1])
     ], reads);
     const came = status === REQUEST_CANCELED ? (await this.canceled(reads, block, requestId)).came : null;
-    return new RequestError(`${ENDED_UNAPPROVED(orderId, block, requestId)}${ENDED_STANDS[status](requestId, placed, came)}`, requestId, orderId);
+    return ENDED_STANDS[status](requestId, placed, came, session);
   }
 
   /**
