@@ -42,7 +42,7 @@ test('each row rests on ends whose words say what it pays', (t) => {
   const vw = specOrSkip(t, 'verdict-word.json');
   if (!vw) return;
   const { ends } = vw;
-  assert.equal(ends.length, 38);
+  assert.equal(ends.length, 39);
   assert.equal(new Set(ROWS.map((r) => r.name)).size, ROWS.length);
   for (const r of ROWS) {
     const words = r.ends.filter((i) => ends[i].word !== null).map((i) => BigInt(ends[i].word));
