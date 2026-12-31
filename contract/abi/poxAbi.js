@@ -59,6 +59,8 @@ export const POX_ABI = [
   'function addInput(uint256 orderId, bytes row) returns (uint256 position)',
   'event _addDORequestEV(address indexed _from, uint256 _rowNumber)',
   'event DORequestData(uint256 indexed doRequestId, string metadata1, string metadata2, string metadata3, string metadata4)',
+  'event DORequestCancelled(uint256 indexed doRequestId, address indexed owner, uint256 refundWei, bool toLedger)',
+  'event LedgerCredited(address indexed account, uint256 indexed orderId, uint8 kind, uint256 amount)',
   'event OrderResult(uint256 indexed orderId, string result)',
   'event OrderNoticed(uint256 indexed orderId, address indexed sender)',
   'event OrderExpired(uint256 indexed orderId, uint256 refundWei)',

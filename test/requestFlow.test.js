@@ -6,14 +6,19 @@
 // inside the PoX first, the faucet, the token's approval for the whole
 // escrow), the add, the wait for a node by orderOfDORequest and its cancel in
 // chain time, the approval while the order's end lies far enough ahead and
-// the rejection otherwise. What follows the approval is a later step's: the
-// wait for the result and its reading stand in for themselves here.
+// the rejection otherwise; an order its node rejected, and a request that is
+// CANCELED, with what is told of its escrow. What follows the approval is a
+// later step's: the wait for the result and its reading stand in for
+// themselves here.
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { ethers } from 'ethers';
 import { ECError, ECLog, ECStatus } from '../enums.js';
-import { ADD_ATTEMPTS, CHAIN_POLL_SECONDS, ENDED_BEFORE_APPROVAL, NO_STORAGE, RECOVER, RECOVER_TASK, RequestError } from '../runner.js';
+import {
+  ADD_ATTEMPTS, CAME_BACK, CAME_BACK_LESS, CAME_BACK_UNREAD, CHAIN_POLL_SECONDS, CREDIT_REJECTION, ENDED_BEFORE_APPROVAL, IS_CANCELED, NO_STORAGE,
+  NoNodeError, RECOVER, RECOVER_TASK, RequestError, UNAPPROVED_CANCELED, WAS_CANCELLED
+} from '../runner.js';
 import { CLAIMS_ON, LARGE_FILE, STILL_OPEN, TermsRefused, imageKey } from '../requestTerms.js';
 import { SendReverted } from '../sends.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
@@ -508,30 +513,160 @@ test('an order whose end is too near is rejected and the request waits for anoth
   assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2', 'rejectOrder', '_approveOrder']);
 });
 
-test('an order its node rejected sends the run back to the wait', async (t) => {
+// The start time-out of the orders the tests place, in seconds
+// (poxModels.placeOrder), and what the gas table credits a node for its two
+// sends of an order it rejects, in wei.
+const START_TIMEOUT = 900;
+const NODE_CREDIT = 3n * 10n ** 14n;
+
+// The test's clock `seconds` on with no block between.
+const standstill = (w, seconds) => {
+  w.clock.at += seconds;
+  w.chain.lastAuto = w.clock.at;
+};
+
+// NODE places its order on request 0 once it is on chain, and rejects it
+// once its start time-out has passed, `credit` wei its credit by the gas
+// table: the chain makes no block from the run's first approval on until
+// then, and the rejection is mined ahead of the approval in one block.
+// `w.rejectedAt` keeps the clock's time of the rejection's hand-over.
+const rejectedByItsNode = (w, credit) => {
+  w.pox.state.nodeCredit = credit;
+  w.clock.waits.push(() => {
+    if (!w.pox.state.requests.length || w.placed.length) return;
+    w.placed.push(0);
+    w.chain.actions.push((ctx) => placeOrder(w.pox, 0, NODE, ctx.timestamp));
+  });
+  w.chain.aheadOf('_approveOrder', () => {
+    standstill(w, START_TIMEOUT);
+    w.rejectedAt = w.clock.now();
+    w.chain.sendAs(NODE, POX, 'rejectOrder', [0]);
+  });
+};
+
+test('an order its node rejected sends the run back to the wait, where the rejection credits the node nothing and leaves the request AVAILABLE', async (t) => {
   const w = await worldOrSkip(t, { place: false });
   if (!w) return;
+  rejectedByItsNode(w, 0n);
   w.clock.waits.push(() => {
     const { requests, orders } = w.pox.state;
-    if (requests.length && !w.placed.length) {
-      w.placed.push(0);
-      w.chain.actions.push((ctx) => {
-        placeOrder(w.pox, 0, NODE, ctx.timestamp);
-        // The node rejects its order in the block of its placement.
-        Object.assign(w.pox.state.orders[0], { status: 3, outcome: 4 });
-        w.pox.state.requests[0].status = 0;
-      });
-    } else if (w.placed.length === 1 && orders.length && orders[0].outcome === 4 && w.chain.head > 10) {
-      w.placed.push(1);
-      w.chain.actions.push((ctx) => placeOrder(w.pox, 0, OTHER_NODE, ctx.timestamp));
-    }
+    if (w.placed.length !== 1 || !orders.length || orders[0].outcome !== 4) return;
+    assert.deepEqual([requests[0].status, requests[0].escrow], [0, ESCROW]);
+    w.placed.push(1);
+    w.chain.actions.push((ctx) => placeOrder(w.pox, 0, OTHER_NODE, ctx.timestamp));
   });
   assert.equal(await runOf(w), null);
   assert.equal(w.pox.state.orders[1].node, OTHER_NODE);
   assert.equal(w.pox.state.orders[1].status, 2);
+  assert.ok(w.events.some(([message]) => message === 'Order 0 ended unapproved; the request waits for another node.'));
   // The task is not sent again: the rejection left its request open.
   assert.equal(w.chain.sentNames().filter((name) => name === 'addDORequestV2').length, 1);
   assert.equal(w.pox.state.requests.length, 1);
+});
+
+test('an order its node rejected ends the run as a cancelled request\'s where the rejection credits the node: no cancel is sent, no other node is waited for, and the error states the refund and the credit', async (t) => {
+  for (const table of [NODE_CREDIT, ESCROW + 1n]) {
+    const w = await worldOrSkip(t, { place: false });
+    if (!w) return;
+    rejectedByItsNode(w, table);
+    const credit = table < ESCROW ? table : ESCROW;
+    const error = await runOf(w);
+    assert.ok(error instanceof NoNodeError, error && error.message);
+    assert.equal(error.code, ECError.NO_NODE);
+    assert.deepEqual([error.doRequestId, error.orderId], [0, 0]);
+    assert.equal(error.message, UNAPPROVED_CANCELED(0, 0, CAME_BACK_LESS(0, ESCROW - credit, credit)));
+    assert.equal(w.runner.getStatus(), ECStatus.ERROR);
+    assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2', '_approveOrder']);
+    assert.ok(w.clock.now() - w.rejectedAt <= 30, `${w.clock.now() - w.rejectedAt} s`);
+    assert.equal(w.pox.state.requests.length, 1, 'the task is not sent again');
+    assert.deepEqual([w.pox.state.requests[0].status, w.pox.state.requests[0].escrow], [2, 0n]);
+    assert.deepEqual([w.pox.state.ledger[WALLET.toLowerCase()], w.pox.state.ledger[NODE.toLowerCase()]], [ESCROW - credit, credit]);
+  }
+  assert.equal(UNAPPROVED_CANCELED(4, 2, CAME_BACK_LESS(4, 70n, 30n)), "Order 4 ended unapproved. Request 2 is canceled; order 4's rejection by its node ended it, which put 70 wei of its escrow in your balance inside the PoX and paid the node 30 wei of it, the gas of its placement and of that rejection.");
+});
+
+test('a wait for a node ends where it reads the request CANCELED, and sends no cancel: by its order\'s node, with the refund and the credit, or by its data owner, with the whole escrow', async (t) => {
+  for (const by of [NODE, WALLET]) {
+    const w = await worldOrSkip(t, { place: false });
+    if (!w) return;
+    w.pox.state.nodeCredit = NODE_CREDIT;
+    // The order's placement and the end of its request between two reads of
+    // the wait.
+    w.clock.waits.push(() => {
+      const [request] = w.pox.state.requests;
+      if (!request || w.placed.length || w.chain.head < request.createdBlock + 3) return;
+      w.placed.push(0);
+      w.chain.actions.push((ctx) => placeOrder(w.pox, 0, NODE, ctx.timestamp));
+      w.chain.mine();
+      standstill(w, START_TIMEOUT);
+      w.chain.sendAs(by, POX, 'rejectOrder', [0]);
+      if (by === WALLET) w.chain.sendAs(by, POX, '_cancelDORequest', [0]);
+      w.chain.mine();
+      w.rejectedAt = w.clock.now();
+    });
+    const error = await runOf(w);
+    assert.ok(error instanceof NoNodeError, error && error.message);
+    assert.equal(error.code, ECError.NO_NODE);
+    assert.deepEqual([error.doRequestId, error.orderId], [0, 0]);
+    assert.equal(error.message, IS_CANCELED(0, by === NODE ? CAME_BACK_LESS(0, ESCROW - NODE_CREDIT, NODE_CREDIT) : CAME_BACK));
+    assert.equal(w.pox.state.ledger[WALLET.toLowerCase()], by === NODE ? ESCROW - NODE_CREDIT : ESCROW);
+    assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2']);
+    assert.ok(w.clock.now() - w.rejectedAt <= 30, `${w.clock.now() - w.rejectedAt} s`);
+  }
+  assert.equal(IS_CANCELED(3, CAME_BACK), 'Request 3 is canceled; its escrow is in your balance inside the PoX.');
+});
+
+test('an order too near its end whose node rejects it ahead of the run\'s rejection, credited, ends the run and is waited on no further', async (t) => {
+  const w = await worldOrSkip(t, { place: false });
+  if (!w) return;
+  w.pox.state.nodeCredit = NODE_CREDIT;
+  w.clock.waits.push(() => {
+    if (!w.pox.state.requests.length || w.placed.length) return;
+    w.placed.push(0);
+    w.chain.actions.push((ctx) => placeOrder(w.pox, 0, NODE, ctx.timestamp));
+    w.chain.mine();
+    // The order's end, an hour after its placement, lies 1,000 s ahead.
+    standstill(w, 2600);
+    w.chain.mine();
+  });
+  w.chain.aheadOf('rejectOrder', () => w.chain.sendAs(NODE, POX, 'rejectOrder', [0]));
+  const error = await runOf(w);
+  assert.ok(error instanceof NoNodeError, error && error.message);
+  assert.equal(error.message, IS_CANCELED(0, CAME_BACK_LESS(0, ESCROW - NODE_CREDIT, NODE_CREDIT)));
+  assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2', 'rejectOrder']);
+});
+
+test('a cancel refused because the request is CANCELED by then is answered as cancelled', async (t) => {
+  const w = await worldOrSkip(t, { place: false });
+  if (!w) return;
+  // Another program of the wallet cancels the request ahead of the run.
+  w.chain.aheadOf('_cancelDORequest', () => w.chain.sendAs(WALLET, POX, '_cancelDORequest', [0]));
+  const error = await runOf(w, { options: { ...OPTIONS, orderWaitSeconds: 60 } });
+  assert.ok(error instanceof NoNodeError, error && error.message);
+  assert.equal(error.code, ECError.NO_NODE);
+  assert.equal(error.message, WAS_CANCELLED(0, CAME_BACK));
+  assert.ok(w.events.some(([message]) => message === IS_CANCELED(0, CAME_BACK)));
+  assert.equal(w.pox.state.ledger[WALLET.toLowerCase()], ESCROW);
+  const refused = [...new Set(w.chain.sent)].filter((hash) => w.chain.receipts.has(hash) && w.chain.receipts.get(hash).status === '0x0');
+  assert.deepEqual(refused.map((hash) => w.pox.iface.parseTransaction({ data: w.chain.transactions.get(hash).data }).name), ['_cancelDORequest']);
+});
+
+test('runner-terms.json rules.approval and ledger.json payments state the ends of an unapproved order the run reads', (t) => {
+  const terms = specOrSkip(t, 'runner-terms.json');
+  const ledger = specOrSkip(t, 'ledger.json');
+  if (!terms || !ledger) return;
+  for (const clause of [
+    'The start time-out frozen on an order is also the time its data owner has to approve or reject it: from then on its node\'s rejection ends the request.',
+    'The data owner\'s rejection, after that time too, credits nobody and makes its request AVAILABLE again with its whole escrow',
+    'it is CANCELED and the rest of its escrow is in the data owner\'s ledger balance (DORequestCancelled(doRequestId, owner, refundWei, true), a refundWei of 0 where the credit took the whole escrow)',
+    'a cancel and a raise of it are refused ("status must be available")',
+    'A credit of 0 leaves the request AVAILABLE again with its whole escrow, as the data owner\'s rejection does: the request\'s status says whether it stands, not who rejected.',
+    'settlementOf answers zeros for a rejected order: what its node\'s rejection credited and refunded is read from the two logs.'
+  ]) {
+    assert.ok(terms.rules.approval.includes(clause), clause);
+  }
+  const rows = ledger.payments.filter((row) => row.function === 'rejectOrder');
+  assert.deepEqual(rows.map((row) => [row.event, row.kind]), [['LedgerCredited', CREDIT_REJECTION], ['DORequestCancelled', null]]);
 });
 
 // Closes the runner of `w` once its chain has answered more than `bound`
@@ -787,6 +922,62 @@ test('cancelRequest of a request a node books between the rejection and the canc
   assert.deepEqual(w.pox.state.orders.map((o) => o.outcome), [4, 4]);
   assert.equal(w.pox.state.requests[0].status, 2);
   assert.deepEqual(w.chain.sentNames().slice(-3), ['rejectOrder', 'rejectOrder', '_cancelDORequest']);
+});
+
+// The order of request 0, OPEN on the world `w`, its start time-out passed,
+// its node's rejection of it, credited, ahead of the wallet's.
+const nodeRejectsFirst = async (w) => {
+  assert.equal(await placedOnly(w), null);
+  w.pox.state.nodeCredit = NODE_CREDIT;
+  standstill(w, START_TIMEOUT);
+  w.chain.mine();
+  w.chain.aheadOf('rejectOrder', () => w.chain.sendAs(NODE, POX, 'rejectOrder', [0]));
+};
+
+test('cancelRequest of a request its order\'s node ends ahead of the wallet\'s rejection answers true, sends no cancel and tells the refund and the credit', async (t) => {
+  const w = await worldOrSkip(t);
+  if (!w) return;
+  await nodeRejectsFirst(w);
+  const told = IS_CANCELED(0, CAME_BACK_LESS(0, ESCROW - NODE_CREDIT, NODE_CREDIT));
+  assert.equal(await w.runner.cancelRequest(0), true);
+  assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2', 'rejectOrder']);
+  assert.equal(w.events.filter(([message]) => message === told).length, 1);
+  assert.ok(w.events.some(([message]) => message === 'The rejection of order 0 was refused (execution reverted: order must be open).'));
+  // Asked again, the call tells it again and sends nothing.
+  assert.equal(await w.runner.cancelRequest(0), true);
+  assert.equal(w.events.filter(([message]) => message === told).length, 2);
+  assert.equal(w.chain.sentNames().length, 3);
+});
+
+test('the logs of a canceled request a replica behind answers empty are read again, and where none answers them what came back is told without figures', async (t) => {
+  // How many answers of the log of the request's cancel, and of the receipt
+  // of its transaction, are a replica's behind: an empty list, no receipt.
+  for (const [logs, receipts, told] of [
+    [1, 1, CAME_BACK_LESS(0, ESCROW - NODE_CREDIT, NODE_CREDIT)],
+    [Infinity, 0, CAME_BACK_UNREAD(0)],
+    [0, Infinity, CAME_BACK_UNREAD(0)]
+  ]) {
+    const w = await worldOrSkip(t);
+    if (!w) return;
+    await nodeRejectsFirst(w);
+    const cancelled = w.pox.iface.getEvent('DORequestCancelled').topicHash;
+    const behind = { eth_getLogs: logs, eth_getTransactionReceipt: receipts };
+    const answer = w.chain.answer.bind(w.chain);
+    w.chain.answer = (method, params, index) => {
+      const given = answer(method, params, index);
+      const asked = method === 'eth_getLogs'
+        ? params[0].topics[0] === cancelled
+        : method === 'eth_getTransactionReceipt' && given !== null && given.from === NODE.toLowerCase();
+      if (!asked || behind[method] === 0) return given;
+      behind[method] -= 1;
+      return method === 'eth_getLogs' ? [] : null;
+    };
+    assert.equal(await w.runner.cancelRequest(0), true);
+    assert.ok(w.events.some(([message]) => message === IS_CANCELED(0, told)), w.events.map(([m]) => m).join('\n'));
+    const unread = w.events.filter(([message, level]) => message.startsWith('The logs of the cancel of request 0 were not read (') && level === ECLog.DEBUG);
+    assert.equal(unread.length, told === CAME_BACK_UNREAD(0) ? 1 : 0);
+  }
+  assert.equal(CAME_BACK_UNREAD(9), 'its escrow is in your balance inside the PoX, less what the node of order 9 was credited of it where the node rejected that order (the logs that state it were not read)');
 });
 
 test('cancelRequest refuses a request whose order runs', async (t) => {

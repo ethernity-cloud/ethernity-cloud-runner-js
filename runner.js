@@ -155,16 +155,39 @@ export const RECOVER_TASK = 'on a connected runner of the same network and walle
 export const SET_NETWORK_IN_FLIGHT = 'setNetwork: a run of this runner is in flight; the network is set once it has ended.';
 // What attachSession(orderId, { approve: false }) tells of an OPEN order.
 export const NOT_APPROVED = (order) => `Order ${order} waits for its approval and was not approved: its handle sends nothing until the order is approved, which attachSession(${order}) does.`;
+// The kind of the LedgerCredited that credits an order's node the gas of its
+// placement and of its rejection of the order (ledger.json payments,
+// rejectOrder).
+export const CREDIT_REJECTION = 12;
+// What came back of the escrow of a request that is CANCELED, a clause of
+// what is told of it (runner.canceled). CAME_BACK: its data owner cancelled
+// it, and the whole escrow came back. CAME_BACK_LESS: the node of its order
+// `order` rejected that order, from its placement plus the start time-out
+// frozen on it, which credits the node `credit` wei out of the escrow,
+// cancels the request and refunds the rest, `refund` wei (runner-terms.json
+// rules.approval). CAME_BACK_UNREAD: its order `order` was rejected, and the
+// logs that tell the one from the other were not read.
+export const CAME_BACK = 'its escrow is in your balance inside the PoX';
+export const CAME_BACK_LESS = (order, refund, credit) => `order ${order}'s rejection by its node ended it, which put ${refund} wei of its escrow in your balance inside the PoX and paid the node ${credit} wei of it, the gas of its placement and of that rejection`;
+export const CAME_BACK_UNREAD = (order) => `its escrow is in your balance inside the PoX, less what the node of order ${order} was credited of it where the node rejected that order (the logs that state it were not read)`;
+// What is told of request `id`, `came` what came back of its escrow: a
+// request the runner cancelled; one that is CANCELED as it is read; and one
+// that is CANCELED where a run's order ended unapproved.
+export const WAS_CANCELLED = (id, came) => `Request ${id} was cancelled; ${came}.`;
+export const IS_CANCELED = (id, came) => `Request ${id} is canceled; ${came}.`;
+export const UNAPPROVED_CANCELED = (order, id, came) => `Order ${order} ended unapproved. ${IS_CANCELED(id, came)}`;
 // What attachSession() and attachTask() end with of an OPEN order whose end
 // lies too near to run (tooLate) and whose rejection stands: its request
-// cancelled, NoNodeError (TOO_NEAR_CANCELLED); a node's order placed on the
-// request before its cancel, RequestError (TOO_NEAR_BOOKED), `call` the call
-// that serves the order placed.
-export const TOO_NEAR_CANCELLED = (order, id) => `Order ${order} ends too near to run: it is rejected, and request ${id} was cancelled; its escrow is in your balance inside the PoX.`;
+// cancelled, NoNodeError (TOO_NEAR_CANCELLED, `came` what came back of its
+// escrow); a node's order placed on the request before its cancel,
+// RequestError (TOO_NEAR_BOOKED), `call` the call that serves the order
+// placed.
+export const TOO_NEAR_CANCELLED = (order, id, came = CAME_BACK) => `Order ${order} ends too near to run: it is rejected, and request ${id} was cancelled; ${came}.`;
 export const TOO_NEAR_BOOKED = (order, id, placed, call) => `Order ${order} ends too near to run: it is rejected, and a node placed order ${placed} on request ${id} before its cancel: ${call}(${placed}) serves that order.`;
 // What attachSession() ends with (RequestError) where the OPEN order it was
 // given ended unapproved: ENDED_UNAPPROVED, then what stands of its request
-// at the block read, by the request's status (ENDED_STANDS).
+// at the block read, by the request's status (ENDED_STANDS, `placed` the
+// order that books it, `came` what came back of its escrow).
 export const ENDED_UNAPPROVED = (order, block, id) => `Order ${order} ended unapproved: attachSession() approves no other order and makes no handle. At block ${block} request ${id} `;
 // What the approval of a run's order (approveTask) ends with, a
 // RequestError, where the order ended with no approval time and a
@@ -174,7 +197,7 @@ export const ENDED_BEFORE_APPROVAL = (order, outcome) => `Order ${order} ended b
 export const ENDED_STANDS = {
   [REQUEST_AVAILABLE]: (id) => `is AVAILABLE with its escrow: listRequests() names the order a node places on it, and cancelRequest(${id}) returns the escrow.`,
   [REQUEST_BOOKED]: (id, placed) => `is booked by order ${placed}: attachSession(${placed}) approves it and gives its handle.`,
-  [REQUEST_CANCELED]: () => 'is canceled: its escrow is in your balance inside the PoX.'
+  [REQUEST_CANCELED]: (id, placed, came) => `is canceled: ${came}.`
 };
 
 // A run's failure after its request was added: `doRequestId` and, once
@@ -188,9 +211,10 @@ export class RequestError extends Error {
   }
 }
 
-// No node placed an order on the request in its wait: it is cancelled, and
-// its escrow is in the wallet's balance inside the PoX. Its code is
-// ECError.NO_NODE.
+// The request is cancelled and no order of it runs: no node placed an order
+// on it in its wait, its order ended too near to run, or it was CANCELED
+// while the run waited for a node or for its order's approval. The message
+// says what came back of its escrow. Its code is ECError.NO_NODE.
 export class NoNodeError extends RequestError {
   constructor(message, doRequestId, orderId) {
     super(message, doRequestId, orderId);
@@ -208,6 +232,22 @@ const typeName = (value) => {
 
 // The { to, data } of the call of `contract`'s function `name` with `args`.
 const callOf = async (contract, name, ...args) => ({ to: await contract.getAddress(), data: contract.interface.encodeFunctionData(name, args) });
+
+// The logs of `contract` in the receipt `receipt` that its fragments name,
+// parsed, in their order.
+const receiptLogs = (contract, receipt) => {
+  const address = String(contract.target).toLowerCase();
+  const parsed = [];
+  for (const log of receipt.logs || []) {
+    if (String(log.address).toLowerCase() !== address) continue;
+    try {
+      parsed.push(contract.interface.parseLog(log));
+    } catch (error) {
+      parsed.push(null);
+    }
+  }
+  return parsed.filter((log) => log !== null);
+};
 
 // Refuses a key of the esr call `call` that is no string, or the empty
 // string, before anything is read.
@@ -1266,19 +1306,8 @@ class EthernityCloudRunner extends EventTarget {
   // where it carries none.
   // eslint-disable-next-line class-methods-use-this
   addedId(pox, landed) {
-    if (!landed.receipt) return null;
-    const address = String(pox.target).toLowerCase();
-    for (const log of landed.receipt.logs || []) {
-      if (String(log.address).toLowerCase() !== address) continue;
-      let parsed = null;
-      try {
-        parsed = pox.interface.parseLog(log);
-      } catch (error) {
-        parsed = null;
-      }
-      if (parsed && parsed.name === '_addDORequestEV') return Number(parsed.args[1]);
-    }
-    return null;
+    const added = landed.receipt ? receiptLogs(pox, landed.receipt).find((log) => log.name === '_addDORequestEV') : undefined;
+    return added === undefined ? null : Number(added.args[1]);
   }
 
   // The id of the request an add landed without its _addDORequestEV: the
@@ -1321,19 +1350,22 @@ class EthernityCloudRunner extends EventTarget {
   }
 
   // The wait for a node's order on the request: orderOfDORequest at one
-  // block every CHAIN_POLL_SECONDS, `booked` deciding (a request a rejection
-  // freed keeps the rejected order's id); told every minute. After
+  // block every CHAIN_POLL_SECONDS, `booked` deciding (a request keeps a
+  // rejected order's id until the next is placed); told every minute. After
   // record.orderWaitSeconds of chain time from `since` (the request's
   // createdAt where null is given) the request is cancelled at a block at
   // least CANCEL_AFTER_SECONDS of chain time after the first one read past
   // that time, once it is held to this run's challenge (heldToRequest: where
   // its id names another request, the wait starts again for the request
-  // found again); a cancel a node's placement overtook takes the order.
-  // Where the record holds the ask of its add (addRequest), each line of the
-  // wait adds what the PoX's reader answered of the AVAILABLE offers when the
-  // wait began and at every OFFERS_EVERY-th line after (offersNote). The
-  // record holds the order once one is placed; NoNodeError once the request
-  // is cancelled.
+  // found again); a cancel a node's placement overtook takes the order. A
+  // request no order books whose status is CANCELED at that block, held to
+  // the challenge in the same way, takes no order: the wait ends and
+  // nothing is sent (IS_CANCELED), whoever cancelled it. Where the
+  // record holds the ask of its add (addRequest), each line of the wait adds
+  // what the PoX's reader answered of the AVAILABLE offers when the wait
+  // began and at every OFFERS_EVERY-th line after (offersNote). The record
+  // holds the order once one is placed; NoNodeError once the request is
+  // cancelled.
   async waitForOrder(record, since = null) {
     this.progress = ECEvent.CREATED;
     const pox = this.pox.getContract();
@@ -1350,11 +1382,17 @@ class EthernityCloudRunner extends EventTarget {
       const head = await this.polled(() => reads.head());
       const [booked, orderId] = await this.polled(() => reads.call(head.number, pox, 'orderOfDORequest', id));
       if (booked) return this.takeOrder(record, Number(orderId), head.number);
+      if (await this.polled(() => this.requestStatus(reads, head.number, id)) === REQUEST_CANCELED) {
+        if (!(await this.heldToRequest(record, reads, head.number))) return this.waitForOrder(record);
+        const { orderId: last, came } = await this.canceled(reads, head.number, id);
+        throw new NoNodeError(IS_CANCELED(id, came), id, last);
+      }
       if (head.timestamp >= from + record.orderWaitSeconds) {
         past = past || head;
         if (head.timestamp >= past.timestamp + CANCEL_AFTER_SECONDS) {
           if (!(await this.heldToRequest(record, reads, head.number))) return this.waitForOrder(record);
-          if (await this.cancelAvailable(id)) throw new NoNodeError(`Request ${id} was cancelled; its escrow is in your balance inside the PoX.`, id, null);
+          const came = await this.cancelAvailable(id);
+          if (came !== null) throw new NoNodeError(WAS_CANCELLED(id, came), id, null);
           continue;
         }
       }
@@ -1432,9 +1470,87 @@ class EthernityCloudRunner extends EventTarget {
     return false;
   }
 
+  // The status of request `id` at `block` (getDORequestStamp's:
+  // requestTerms.REQUEST_AVAILABLE, REQUEST_BOOKED, REQUEST_CANCELED).
+  async requestStatus(reads, block, id) {
+    return Number((await reads.call(block, this.pox.getContract(), 'getDORequestStamp', id))[9]);
+  }
+
+  // The id of the last order placed on request `id`, read at `block`: the
+  // order orderOfDORequest names, while it books the request and once it was
+  // rejected; null for a request no order was placed on, for which
+  // orderOfDORequest names an order of another request, or none.
+  async lastOrder(reads, block, id) {
+    const pox = this.pox.getContract();
+    const [booked, ordered] = await reads.call(block, pox, 'orderOfDORequest', id);
+    if (booked) return Number(ordered);
+    try {
+      const order = await reads.call(block, pox, '_getOrder', ordered);
+      return Number(order[2]) === Number(id) ? Number(ordered) : null;
+    } catch (error) {
+      if (error.code !== 'CALL_EXCEPTION') throw error;
+      return null;
+    }
+  }
+
+  // What stands of request `id`, CANCELED at `block`: { orderId, came }, the
+  // last order placed on it (lastOrder) and what came back of its escrow.
+  // Its data owner's cancel returns the whole escrow (CAME_BACK). A request
+  // whose last order was rejected (settlementOutcome OUTCOME_REJECTED) was
+  // cancelled by its data owner after that rejection, or ended by the
+  // rejection where the order's node sent it and was credited: no view of
+  // the PoX tells the two apart, and the logs do (cancelOf: CAME_BACK_LESS
+  // with the refund and the node's credit). Where they are not read,
+  // CAME_BACK_UNREAD, told at DEBUG.
+  async canceled(reads, block, id) {
+    const pox = this.pox.getContract();
+    const [orderId, outcome] = await this.polled(async () => {
+      const last = await this.lastOrder(reads, block, id);
+      return [last, last === null ? 0 : Number(await reads.call(block, pox, 'settlementOutcome', last))];
+    });
+    if (outcome !== OUTCOME_REJECTED) return { orderId, came: CAME_BACK };
+    try {
+      const { refundWei, creditWei } = await this.cancelOf(reads, block, id, orderId);
+      return { orderId, came: creditWei === null ? CAME_BACK : CAME_BACK_LESS(orderId, refundWei, creditWei) };
+    } catch (error) {
+      this.dispatchECEvent(`The logs of the cancel of request ${id} were not read (${providerMessage(error)})`, ECLog.DEBUG);
+      return { orderId, came: CAME_BACK_UNREAD(orderId) };
+    }
+  }
+
+  // { refundWei, creditWei } of the cancel of request `id`, CANCELED at
+  // `block` after its order `orderId` was rejected: the refund its one
+  // DORequestCancelled log states, and the amount of the order's
+  // LedgerCredited of kind CREDIT_REJECTION in the receipt of the same
+  // transaction, null where it holds none. The log is looked for from the
+  // first block at or past the order's placement to `block`, in queries of at
+  // most LOG_RANGE_BLOCKS blocks. A replica behind answers no log or no
+  // receipt, which is no answer: the reads are made again at the block
+  // (ChainReads.at), and then NotHeld.
+  async cancelOf(reads, block, id, orderId) {
+    const pox = this.pox.getContract();
+    const placedAt = Number(await reads.call(block, pox, 'orderPlacedAt', orderId));
+    const first = await reads.at(block, () => blockAtTime(reads, placedAt, { number: block }));
+    return reads.at(block, async () => {
+      for (let from = first; from <= block; from += LOG_RANGE_BLOCKS) {
+        const [log] = await pox.queryFilter(pox.filters.DORequestCancelled(id), from, Math.min(from + LOG_RANGE_BLOCKS - 1, block));
+        if (log) {
+          const receipt = await reads.receipt(log.transactionHash);
+          if (!receipt) throw new NotHeld(`no receipt of transaction ${log.transactionHash}`);
+          const credit = receiptLogs(pox, receipt).find(({ name, args }) => name === 'LedgerCredited' && Number(args.kind) === CREDIT_REJECTION && Number(args.orderId) === orderId);
+          return { refundWei: BigInt(log.args.refundWei), creditWei: credit === undefined ? null : BigInt(credit.args.amount) };
+        }
+      }
+      throw new NotHeld(`no DORequestCancelled of request ${id} in blocks ${first} to ${block}`);
+    });
+  }
+
   // Cancels the AVAILABLE request `id` (_cancelDORequest, its effect the
-  // request's status CANCELED): true once cancelled, false where a node's
-  // placement booked it first.
+  // request's status CANCELED). Answers what came back of its escrow
+  // (CAME_BACK) once cancelled, told (WAS_CANCELLED); null where a node's
+  // placement booked it first. A cancel refused or reverted of a request
+  // that reads CANCELED is answered as cancelled, with what came back of it
+  // (canceled), told (IS_CANCELED); of any other, RequestError.
   async cancelAvailable(id) {
     const pox = this.pox.getContract();
     const reads = this.chainReads();
@@ -1442,24 +1558,28 @@ class EthernityCloudRunner extends EventTarget {
       await this.sender().send({
         what: `The cancel of request ${id}`,
         build: () => callOf(pox, '_cancelDORequest', id),
-        effect: async (block) => Number((await reads.call(block, pox, 'getDORequestStamp', id))[9]) === REQUEST_CANCELED
+        effect: async (block) => (await this.requestStatus(reads, block, id)) === REQUEST_CANCELED
       });
     } catch (refused) {
       if (!(refused instanceof SendRefused || refused instanceof SendReverted)) throw refused;
       const head = await this.polled(() => reads.head());
-      const [booked] = await this.polled(() => reads.call(head.number, pox, 'orderOfDORequest', id));
-      if (booked) return false;
-      throw new RequestError(`The cancel of request ${id} was refused (${refused.reason}).`, id, null, { cause: refused });
+      const status = await this.polled(() => this.requestStatus(reads, head.number, id));
+      if (status === REQUEST_BOOKED) return null;
+      if (status !== REQUEST_CANCELED) throw new RequestError(`The cancel of request ${id} was refused (${refused.reason}).`, id, null, { cause: refused });
+      const { came } = await this.canceled(reads, head.number, id);
+      this.dispatchECEvent(IS_CANCELED(id, came));
+      return came;
     }
-    this.dispatchECEvent(`Request ${id} was cancelled; its escrow is in your balance inside the PoX.`);
-    return true;
+    this.dispatchECEvent(WAS_CANCELLED(id, CAME_BACK));
+    return CAME_BACK;
   }
 
   // Rejects the OPEN order `orderId` (rejectOrder, its effect
-  // settlementOutcome OUTCOME_REJECTED): its request is AVAILABLE again with
-  // its whole escrow. Answers whether the rejection stands: true once it
-  // landed, false where it was refused (told), which decides nothing: the
-  // caller reads the order again.
+  // settlementOutcome OUTCOME_REJECTED): the data owner's rejection credits
+  // nobody and leaves its request AVAILABLE again with its whole escrow.
+  // Answers whether the rejection stands: true once it landed, false where
+  // it was refused (told), which decides nothing: the caller reads the order
+  // and its request again.
   async reject(orderId) {
     const pox = this.pox.getContract();
     const reads = this.chainReads();
@@ -1480,22 +1600,27 @@ class EthernityCloudRunner extends EventTarget {
   // The end of attachSession() and attachTask() (`call`, the call that
   // serves another order of the request) over the OPEN order `orderId` of
   // request `requestId`, whose end lies too near to run (tooLate): the order
-  // is rejected (reject). Where the rejection was refused, settlementOutcome
-  // of the order is read at a head after it: other than OUTCOME_REJECTED the
+  // is rejected (reject). settlementOutcome of the order and the status of
+  // its request are then read at one block, the head read first. Where the
+  // rejection was refused and the outcome is other than OUTCOME_REJECTED the
   // order is not rejected, nothing is cancelled and null is answered, so
   // that its status decides; OUTCOME_REJECTED (its node rejected it) is a
   // rejection that stands. Where it stands the request is cancelled
-  // (cancelAvailable): NoNodeError (TOO_NEAR_CANCELLED), or, where a node's
-  // placement booked the request first, RequestError (TOO_NEAR_BOOKED)
-  // naming the order orderOfDORequest names at a head read after the
-  // cancel's refusal.
+  // (cancelAvailable), or, CANCELED at that block, is not cancelled again:
+  // NoNodeError (TOO_NEAR_CANCELLED, with what came back of its escrow); or,
+  // where a node's placement booked the request first, RequestError
+  // (TOO_NEAR_BOOKED) naming the order orderOfDORequest names at a head read
+  // after the cancel's refusal.
   async rejectedTooNear(reads, orderId, requestId, call) {
     const pox = this.pox.getContract();
-    if (!(await this.reject(orderId))) {
-      const outcome = Number(await this.polled(async () => reads.call((await reads.head()).number, pox, 'settlementOutcome', orderId)));
-      if (outcome !== OUTCOME_REJECTED) return null;
-    }
-    if (await this.cancelAvailable(requestId)) return new NoNodeError(TOO_NEAR_CANCELLED(orderId, requestId), requestId, orderId);
+    const stands = await this.reject(orderId);
+    const [block, outcome, status] = await this.polled(async () => {
+      const { number } = await reads.head();
+      return [number, Number(await reads.call(number, pox, 'settlementOutcome', orderId)), await this.requestStatus(reads, number, requestId)];
+    });
+    if (!stands && outcome !== OUTCOME_REJECTED) return null;
+    const came = status === REQUEST_CANCELED ? (await this.canceled(reads, block, requestId)).came : await this.cancelAvailable(requestId);
+    if (came !== null) return new NoNodeError(TOO_NEAR_CANCELLED(orderId, requestId, came), requestId, orderId);
     const [, placed] = await this.polled(async () => reads.call((await reads.head()).number, pox, 'orderOfDORequest', requestId));
     return new RequestError(TOO_NEAR_BOOKED(orderId, requestId, Number(placed), call), requestId, orderId);
   }
@@ -1511,7 +1636,7 @@ class EthernityCloudRunner extends EventTarget {
     const instead = await this.polled(async () => {
       let order = orderId;
       if (order === null) {
-        const status = Number((await reads.call(block, pox, 'getDORequestStamp', requestId))[9]);
+        const status = await this.requestStatus(reads, block, requestId);
         if (status === REQUEST_AVAILABLE) return KEYS_CANCEL(requestId);
         if (status !== REQUEST_BOOKED) return '';
         order = Number((await reads.call(block, pox, 'orderOfDORequest', requestId))[1]);
@@ -1528,9 +1653,14 @@ class EthernityCloudRunner extends EventTarget {
   // are read at one block, the head read first: PROCESSING, or neither OPEN
   // nor PROCESSING with an approval time, is an approved order (`Order
   // <order> is approved.` told), whose end is read next. Neither OPEN nor
-  // PROCESSING with no approval time is read by its settlementOutcome at
-  // that block: OUTCOME_REJECTED (its request AVAILABLE again) has the wait
-  // for a node go on (waitForOrder) from that time; any other outcome ends
+  // PROCESSING with no approval time is read by its settlementOutcome and
+  // its request's status at that block: OUTCOME_REJECTED, whoever rejected
+  // it, has the wait for a node go on (waitForOrder) from that time where
+  // the request stands, and ends the run as a cancelled request's where it
+  // is CANCELED: NoNodeError (UNAPPROVED_CANCELED, with what came back of
+  // its escrow), nothing sent. A node's rejection from the order's placement
+  // plus its start time-out on leaves the request CANCELED where it was
+  // credited, and AVAILABLE where its credit is 0. Any other outcome ends
   // the run with a RequestError of the request (ENDED_BEFORE_APPROVAL),
   // whose order takes no other. A pinned request's order is born approved:
   // its status is waited for. Any other order, OPEN at one block, is
@@ -1538,10 +1668,11 @@ class EthernityCloudRunner extends EventTarget {
   // end, orderPlacedAt plus the request's duration, lies at least its start
   // time-out (orderDeclared's third value) and APPROVAL_MARGIN_SECONDS ahead
   // of the block's time; otherwise it is rejected, and the wait for a node
-  // goes on (waitForOrder) from that time, as after a rejection by its node.
-  // Before either the request is held to this run's challenge
-  // (heldToRequest): where its id names another request, the wait goes on
-  // for the request found again. An approval refused or reverted
+  // goes on (waitForOrder) from that time, which ends where the request is
+  // CANCELED. Before the approval, the rejection and the end of a request
+  // CANCELED the request is held to this run's challenge (heldToRequest):
+  // where its id names another request, the wait goes on for the request
+  // found again. An approval refused or reverted
   // (SendRefused, SendReverted) is told and decides nothing, and the order
   // is read again CHAIN_POLL_SECONDS later; an approval the fee ceiling
   // refuses (FeeCeilingError) is told and tried again CHAIN_POLL_SECONDS
@@ -1570,8 +1701,20 @@ class EthernityCloudRunner extends EventTarget {
         return { block: head.number, status };
       }
       if (status !== ORDER_OPEN) {
-        const outcome = Number(await this.polled(() => reads.call(head.number, pox, 'settlementOutcome', orderId)));
+        const requestId = record.doRequestId;
+        const [outcome, requestStatus] = await this.polled(async () => [
+          Number(await reads.call(head.number, pox, 'settlementOutcome', orderId)),
+          await this.requestStatus(reads, head.number, requestId)
+        ]);
         if (outcome !== OUTCOME_REJECTED) throw this.requestFailed(record, ENDED_BEFORE_APPROVAL(orderId, outcome), `settlement(${orderId}) reads what was decided of it`);
+        if (requestStatus === REQUEST_CANCELED) {
+          if (!(await this.heldToRequest(record, reads, head.number))) {
+            await this.waitForOrder(record);
+            continue;
+          }
+          const { came } = await this.canceled(reads, head.number, requestId);
+          throw new NoNodeError(UNAPPROVED_CANCELED(orderId, requestId, came), requestId, orderId);
+        }
         this.dispatchECEvent(`Order ${orderId} ended unapproved; the request waits for another node.`);
         await waitAgain(head.timestamp, orderId);
         continue;
@@ -1620,11 +1763,13 @@ class EthernityCloudRunner extends EventTarget {
   // inside the PoX: an AVAILABLE request is cancelled; one BOOKED by an OPEN
   // order has the order rejected and is then cancelled, again where a node
   // placed in between, CANCEL_ATTEMPTS times at most. True once cancelled,
-  // or where it is cancelled already. RequestError for a request whose
-  // order is running (terminateOrder ends it, not this call) or has ended,
-  // and after CANCEL_ATTEMPTS placements; chainReads.ReadReverted, the PoX's
-  // reason, for an id the PoX does not hold. Nothing is sent where the
-  // request's state refuses.
+  // or where it is CANCELED already, by its order's node's rejection as by a
+  // cancel: no cancel is sent then, and what came back of its escrow is told
+  // (canceled, IS_CANCELED). RequestError for a request whose order is
+  // running (terminateOrder ends it, not this call) or has ended, and after
+  // CANCEL_ATTEMPTS placements; chainReads.ReadReverted, the PoX's reason,
+  // for an id the PoX does not hold. Nothing is sent where the request's
+  // state refuses.
   async cancelRequest(id) {
     await this.resolveNetworkContext();
     this.pox.requireDeployment();
@@ -1632,10 +1777,13 @@ class EthernityCloudRunner extends EventTarget {
     const reads = this.chainReads();
     for (let attempt = 0; attempt < CANCEL_ATTEMPTS; attempt += 1) {
       const head = await this.polled(() => reads.head());
-      const status = Number((await this.polled(() => reads.call(head.number, pox, 'getDORequestStamp', id), reads))[9]);
-      if (status === REQUEST_CANCELED) return true;
+      const status = await this.polled(() => this.requestStatus(reads, head.number, id), reads);
+      if (status === REQUEST_CANCELED) {
+        this.dispatchECEvent(IS_CANCELED(id, (await this.canceled(reads, head.number, id)).came));
+        return true;
+      }
       if (status === REQUEST_AVAILABLE) {
-        if (await this.cancelAvailable(id)) return true;
+        if (await this.cancelAvailable(id) !== null) return true;
         continue;
       }
       const [, ordered] = await this.polled(() => reads.call(head.number, pox, 'orderOfDORequest', id), reads);
@@ -1712,7 +1860,10 @@ class EthernityCloudRunner extends EventTarget {
   // answers its duration until its result lands and the hours to its result
   // from then on; an order that ended before its session's start answers 0,
   // and a terminated one the hours to its termination (IPoxReader
-  // settlementOf). The figures in wei are bigints. The order is read first
+  // settlementOf). A rejected order (outcome 4) answers zeros whoever
+  // rejected it: what its node's rejection credited the node and refunded
+  // stands in no view, and cancelRequest of its request tells it from the
+  // logs (canceled). The figures in wei are bigints. The order is read first
   // (_getOrder) at the same block: an id the PoX does not hold ends the call
   // with chainReads.ReadReverted, the PoX's reason.
   async settlement(orderId) {
@@ -1850,8 +2001,9 @@ class EthernityCloudRunner extends EventTarget {
   // (getResultFromOrder), and answered. The call is the runner's run in
   // progress, as a run() is. TypeError for a target of another form; an
   // Error for an order or a request of another wallet; RequestError for a
-  // request canceled already; chainReads.ReadReverted, the PoX's reason, for
-  // an id it does not hold. An error once the run has begun leaves the
+  // request CANCELED already (IS_CANCELED, with what came back of its
+  // escrow); chainReads.ReadReverted, the PoX's reason, for an id it does
+  // not hold. An error once the run has begun leaves the
   // runner's status ECStatus.ERROR and is dispatched once (handleError), and
   // is thrown as it is.
   async attachTask(target) {
@@ -1911,8 +2063,8 @@ class EthernityCloudRunner extends EventTarget {
     }
     this.holdRequest(id);
     try {
-      const status = Number((await this.polled(() => reads.call(head.number, pox, 'getDORequestStamp', id), reads))[9]);
-      if (status === REQUEST_CANCELED) throw new RequestError(`Request ${id} is canceled; its escrow is in your balance inside the PoX.`, id, orderId);
+      const status = await this.polled(() => this.requestStatus(reads, head.number, id), reads);
+      if (status === REQUEST_CANCELED) throw new RequestError(IS_CANCELED(id, (await this.canceled(reads, head.number, id)).came), id, orderId);
       const [booked, bookedId] = await this.polled(() => reads.call(head.number, pox, 'orderOfDORequest', id), reads);
       if (!booked) await this.waitForOrder(record);
       else await this.takeOrder(record, Number(bookedId), head.number);
@@ -1958,10 +2110,13 @@ class EthernityCloudRunner extends EventTarget {
   // below that depth. An entry for each, in the order of the ids, read at B:
   // doRequestId; status (getDORequestStamp's: requestTerms.REQUEST_AVAILABLE,
   // REQUEST_BOOKED, REQUEST_CANCELED); escrowWei (escrowOf); orderId, the
-  // order orderOfDORequest names where that order is the request's (a
-  // request a rejection freed keeps the rejected order's id), else null;
-  // orderStatus (getOrderStatus) and outcome (settlementOutcome) of that
-  // order, null without one; session, whether metadata3 of the request's
+  // last order placed on it (lastOrder: a request keeps a rejected order
+  // until the next is placed), else null; orderStatus (getOrderStatus) and
+  // outcome (settlementOutcome) of that order, null without one: a request
+  // its data owner cancelled after its order's rejection and one its order's
+  // node ended by the rejection answer alike, CANCELED with no escrow, the
+  // order CANCELED with the outcome OUTCOME_REJECTED (cancelRequest tells
+  // which, canceled); session, whether metadata3 of the request's
   // DORequestData, read in its createdBlock, names a session; keysHeld,
   // whether the key store gives the keys of the challenge field 4 of its
   // metadata1 names (the wallet's signature is asked for a sealed entry).
@@ -2002,19 +2157,9 @@ class EthernityCloudRunner extends EventTarget {
   // listRequests' entry of request `id`, read at `block`.
   async requestEntry(reads, id, block) {
     const pox = this.pox.getContract();
-    const status = Number((await reads.call(block, pox, 'getDORequestStamp', id))[9]);
+    const status = await this.requestStatus(reads, block, id);
     const escrowWei = BigInt(await reads.call(block, pox, 'escrowOf', id));
-    const [booked, ordered] = await reads.call(block, pox, 'orderOfDORequest', id);
-    let orderId = Number(ordered);
-    if (!booked) {
-      let order = null;
-      try {
-        order = await reads.call(block, pox, '_getOrder', orderId);
-      } catch (error) {
-        if (error.code !== 'CALL_EXCEPTION') throw error;
-      }
-      if (order === null || Number(order[2]) !== id) orderId = null;
-    }
+    const orderId = await this.lastOrder(reads, block, id);
     let orderStatus = null;
     let outcome = null;
     if (orderId !== null) {
@@ -2477,17 +2622,8 @@ class EthernityCloudRunner extends EventTarget {
   // null where it carries none.
   // eslint-disable-next-line class-methods-use-this
   receiptRefund(pox, landed, name) {
-    if (!landed.receipt) return null;
-    for (const log of landed.receipt.logs || []) {
-      let parsed = null;
-      try {
-        parsed = pox.interface.parseLog(log);
-      } catch (error) {
-        parsed = null;
-      }
-      if (parsed && parsed.name === name) return BigInt(parsed.args.refundWei);
-    }
-    return null;
+    const refund = landed.receipt ? receiptLogs(pox, landed.receipt).find((log) => log.name === name) : undefined;
+    return refund === undefined ? null : BigInt(refund.args.refundWei);
   }
 
   // The time of the notice of the order of `record` at or after its
@@ -3495,16 +3631,17 @@ class EthernityCloudRunner extends EventTarget {
 
   // attachSession()'s RequestError where the OPEN order `orderId` of request
   // `requestId` ended unapproved: ENDED_UNAPPROVED and what stands of the
-  // request at `block` (ENDED_STANDS by its status, getDORequestStamp's:
-  // AVAILABLE, BOOKED with the order orderOfDORequest names, or CANCELED).
+  // request at `block` (ENDED_STANDS by its status: AVAILABLE, BOOKED with
+  // the order orderOfDORequest names, or CANCELED with what came back of its
+  // escrow, canceled).
   async endedUnapproved(reads, block, orderId, requestId) {
     const pox = this.pox.getContract();
-    const stands = await this.polled(async () => {
-      const status = Number((await reads.call(block, pox, 'getDORequestStamp', requestId))[9]);
-      const placed = Number((await reads.call(block, pox, 'orderOfDORequest', requestId))[1]);
-      return ENDED_STANDS[status](requestId, placed);
-    }, reads);
-    return new RequestError(`${ENDED_UNAPPROVED(orderId, block, requestId)}${stands}`, requestId, orderId);
+    const [status, placed] = await this.polled(async () => [
+      await this.requestStatus(reads, block, requestId),
+      Number((await reads.call(block, pox, 'orderOfDORequest', requestId))[1])
+    ], reads);
+    const came = status === REQUEST_CANCELED ? (await this.canceled(reads, block, requestId)).came : null;
+    return new RequestError(`${ENDED_UNAPPROVED(orderId, block, requestId)}${ENDED_STANDS[status](requestId, placed, came)}`, requestId, orderId);
   }
 
   /**

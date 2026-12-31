@@ -359,8 +359,9 @@ export const resolveNetworkWord = (networkAddress, chainId) => {
 };
 
 export const ECError = {
-  // No node placed an order on the DO request within the wait; the request
-  // was cancelled and its escrow is in the wallet's balance inside the PoX.
+  // The DO request was cancelled and no order of it runs: no node placed an
+  // order on it within the wait, or its order ended unapproved. What came
+  // back of its escrow is in the wallet's balance inside the PoX.
   NO_NODE: 'ECNoNodeError',
   // The runner was closed (close()): no further send, and the wait ended.
   CLOSED: 'ECClosedError'

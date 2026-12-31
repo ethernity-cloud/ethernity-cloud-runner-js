@@ -189,6 +189,33 @@ export class Chain {
     }
   }
 
+  // Puts a transaction another program sent for `sender` in the pool, at the
+  // sender's next nonce: the call of `name` with `args` of the model at
+  // `to`, at a gas price above the runner's, so that a transaction of the
+  // runner at that nonce does not take its place. Mined with a receipt, as
+  // every transaction of the pool; it is none of those sentNames names.
+  sendAs(sender, to, name, args) {
+    const from = sender.toLowerCase();
+    const nonce = (this.nonces.get(from) || 0) + [...this.pool.values()].filter((tx) => tx.sender === from).length;
+    const hash = ethers.id(`a transaction of ${from} at the nonce ${nonce}`);
+    const data = this.model(to).iface.encodeFunctionData(name, args);
+    this.pool.set(hash, { sender: from, nonce, to, data, maxFee: null, gasPrice: 10n ** 18n });
+    this.transactions.set(hash, { nonce, maxFee: null, block: null, to, data });
+  }
+
+  // `act()` once, at the first hand-over of a transaction that calls `name`
+  // and before the pool takes it: a transaction `act` puts in the pool
+  // (sendAs) is mined ahead of it, in the same block.
+  aheadOf(name, act) {
+    let done = false;
+    this.sendHooks.push((hash, handed, tx) => {
+      if (done || this.model(tx.to).iface.parseTransaction({ data: tx.data }).name !== name) return null;
+      done = true;
+      act();
+      return null;
+    });
+  }
+
   // The names of the functions the transactions a node took call, each
   // transaction once, in the order they were first handed over.
   sentNames() {

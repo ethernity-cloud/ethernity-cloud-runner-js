@@ -19,12 +19,13 @@ import { placeOrder } from './helpers/poxModels.js';
 import { Revert } from './helpers/chainStandIn.js';
 import { storedOf } from './helpers/resultStandIn.js';
 import EthernityCloudRunner, {
-  CHAIN_POLL_SECONDS, ENDED_STANDS, ENDED_UNAPPROVED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE, NOT_APPROVED, NoNodeError, RequestError, TOO_NEAR_BOOKED
+  CAME_BACK, CAME_BACK_LESS, CHAIN_POLL_SECONDS, ENDED_STANDS, ENDED_UNAPPROVED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE, NOT_APPROVED, NoNodeError,
+  RequestError, TOO_NEAR_BOOKED, TOO_NEAR_CANCELLED
 } from '../runner.js';
 import { MemoryResultKeyStore, configureResultKeyStore, openResultKeyStore } from '../resultKeyStore.js';
 import { hexToBytes } from '../suite2Crypto.js';
 import { CLOSE_BILLS, SessionError, WAITS_FOR_APPROVAL } from '../session.js';
-import { REQUEST_AVAILABLE, REQUEST_BOOKED } from '../requestTerms.js';
+import { REQUEST_AVAILABLE, REQUEST_BOOKED, REQUEST_CANCELED } from '../requestTerms.js';
 import { ECLog } from '../enums.js';
 
 after(() => configureResultKeyStore());
@@ -252,6 +253,8 @@ test('an OPEN order rejected while the attach\'s approval is on its way ends the
     const w = await attaching(t, { status: 0 });
     if (!w) return;
     const id = w.sr.orderId;
+    // The order's start time-out has passed: its node may reject it.
+    w.mine(900);
     before(w, '_approveOrder', (ctx) => {
       sendOf(w, 'rejectOrder', [BigInt(id)], NODE, ctx);
       if (placed) placeOrder(w.pox, 0, OTHER_NODE, ctx.timestamp);
@@ -268,6 +271,29 @@ test('an OPEN order rejected while the attach\'s approval is on its way ends the
   }
   assert.equal(`${ENDED_UNAPPROVED(7, 12, 0)}${ENDED_STANDS[REQUEST_AVAILABLE](0)}`, 'Order 7 ended unapproved: attachSession() approves no other order and makes no handle. At block 12 request 0 is AVAILABLE with its escrow: listRequests() names the order a node places on it, and cancelRequest(0) returns the escrow.');
   assert.equal(ENDED_STANDS[REQUEST_BOOKED](0, 9), 'is booked by order 9: attachSession(9) approves it and gives its handle.');
+});
+
+test('an OPEN order whose node\'s credited rejection ends its request ahead of the attach\'s approval, or of its rejection of an order too near, ends attachSession with what came back: no handle, and no cancel is sent', async (t) => {
+  const credit = 3n * 10n ** 14n;
+  for (const near of [false, true]) {
+    const w = near ? await tooNear(t) : await attaching(t, { status: 0 });
+    if (!w) return;
+    const id = w.sr.orderId;
+    if (!near) w.mine(900);
+    w.pox.state.nodeCredit = credit;
+    const send = near ? 'rejectOrder' : '_approveOrder';
+    w.chain.aheadOf(send, () => w.chain.sendAs(NODE, w.pox.address, 'rejectOrder', [id]));
+    const error = await w.fresh.attachSession(id).catch((e) => e);
+    const came = CAME_BACK_LESS(id, 10n ** 18n - credit, credit);
+    assert.ok(error instanceof RequestError, error && error.message);
+    assert.equal(error instanceof NoNodeError, near);
+    const block = near ? null : Number(/At block (\d+) request 0 /.exec(error.message)[1]);
+    assert.equal(error.message, near ? TOO_NEAR_CANCELLED(id, 0, came) : `${ENDED_UNAPPROVED(id, block, 0)}${ENDED_STANDS[REQUEST_CANCELED](0, id, came)}`);
+    assert.deepEqual([error.doRequestId, error.orderId], [0, id]);
+    assert.deepEqual(w.chain.sentNames(), [send]);
+    assert.equal(w.pox.state.requests[0].status, 2);
+  }
+  assert.equal(ENDED_STANDS[REQUEST_CANCELED](0, 7, CAME_BACK), 'is canceled: its escrow is in your balance inside the PoX.');
 });
 
 // Request 0's image string names the trustedzone `name`: its strings logged

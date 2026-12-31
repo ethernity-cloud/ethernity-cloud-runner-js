@@ -99,8 +99,9 @@ export const runnerWorld = ({ keySets, matching = true, version = '2.0', token =
   });
   world.pricing = chain.deploy(NAMED.pricing, model(PRICING_ABI, { params: PARAMS, baseFee: false }, { params: (s) => [s.params], hasBaseFee: (s) => s.baseFee }));
   // The reader: its quote, each order's settlementOf from `settlements`,
-  // which a test fills, zeros for an order no test filled (the PoX's
-  // reader's answer of an order it does not hold), and cheapestOffer over
+  // which a test fills, for an order no test filled zeros with the outcome 4
+  // of an order of the PoX that was rejected, else 0 (the PoX's reader's
+  // answer of an order it does not hold), and cheapestOffer over
   // the PoX's offers as PoxReader.cheapestOffer reads them: among DP
   // requests fromId to fromId + count - 1 (or the last), the AVAILABLE one
   // whose every resource is at least the ask's and whose GFLOPS are at most
@@ -108,7 +109,10 @@ export const runnerWorld = ({ keySets, matching = true, version = '2.0', token =
   // zeros where none is.
   world.reader = chain.deploy(NAMED.reader, model(READER_ABI, { settlements: {} }, {
     quote: () => [world.price, 0n, 0n, 0n, 0n, 0n, 0n, PARAMS],
-    settlementOf: (s, [id]) => s.settlements[Number(id)] || [0, 0n, 0n, 0n, 0n, 0],
+    settlementOf: (s, [id], ctx) => {
+      const order = ctx.model(poxAddress).state.orders[Number(id)];
+      return s.settlements[Number(id)] || [0, 0n, 0n, 0n, 0n, order && order.outcome === 4 ? 4 : 0];
+    },
     cheapestOffer: (s, [fromId, count, ask, maxGflops], ctx) => {
       const { offers } = ctx.model(poxAddress).state;
       let best = [0n, 0n, 0];

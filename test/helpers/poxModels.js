@@ -2,8 +2,9 @@
 // in the release's fragments (contract/abi/poxAbi.js, tokenAbi.js): the
 // token, the PoX's requests, escrows, ledger and orders as the
 // specification's rules have them (Ethernity20.sol addDORequestV2,
-// _approveOrder, rejectOrder, _cancelDORequest; ledger.json rules.charge),
-// and the state registry (EnclaveStateRegistry.sol getState, commitFor).
+// _approveOrder; Ethernity20Extension.sol rejectOrder, _cancelDORequest;
+// ledger.json rules.charge and payments), and the state registry
+// (EnclaveStateRegistry.sol getState, commitFor).
 import { ethers } from 'ethers';
 import { POX_ABI, STATE_REGISTRY_ABI } from '../../contract/abi/poxAbi.js';
 import { TOKEN_ABI } from '../../contract/abi/tokenAbi.js';
@@ -99,12 +100,17 @@ const requireSendable = (s, o, ctx) => {
 // graceSeconds]; its pricing (`named.pricing`) holds params and baseFee. Its
 // DP requests, `offers`, each { resources, tip, available }: the offer's
 // seven resources in the order of the struct Resources, its tip per CU-hour
-// and whether it is AVAILABLE.
+// and whether it is AVAILABLE. `nodeCredit`: what a node's rejection of its
+// order credits it, before the bound of the request's escrow (gPlaceSpot and
+// gReject of the order's gas table, gas-table.json rules.rejection); 0 is
+// the credit of a table that holds 0 for both. Its interface holds
+// OrderRejected beside the runner's fragments.
 export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = '2.0', suites = 2, named = {} }) => ({
-  iface: new ethers.Interface(POX_ABI),
+  iface: new ethers.Interface([...POX_ABI, 'event OrderRejected(uint256 indexed orderId, uint256 indexed doRequestId)']),
   address,
   state: {
-    requests: [], orders: [], ledger: {}, version, suites, token: low(token), named, endTerms: [0n, 600, 0, 0, 0], gasCap: 0n, verdicts: {}, offers: []
+    requests: [], orders: [], ledger: {}, version, suites, token: low(token), named, endTerms: [0n, 600, 0, 0, 0], gasCap: 0n, verdicts: {}, offers: [],
+    nodeCredit: 0n
   },
   views: {
     VERSION: (s) => s.version,
@@ -206,21 +212,48 @@ export const poxModel = ({ address, token, escrow = () => 10n ** 18n, version = 
       o.approvedAt = ctx.timestamp;
       return true;
     },
+    // The PoX's rejectOrder: its data owner's at any time credits nobody and
+    // leaves the request AVAILABLE with its whole escrow; its node's from the
+    // order's placement plus its start time-out on credits the node (which
+    // is its own payout address here) nodeCredit, at most the escrow, and a
+    // credit above 0 leaves the request CANCELED, the rest of the escrow in
+    // the data owner's ledger balance, LedgerCredited of kind 12 and
+    // DORequestCancelled before OrderRejected.
     rejectOrder: (s, [id], ctx) => {
       const o = s.orders[Number(id)];
-      if (!o || o.status !== 0) throw new Revert('order must be open');
-      if (low(o.owner) !== ctx.from && low(o.node) !== ctx.from) throw new Revert('allowed only for downer');
+      if (!o) throw new Revert('The order id does not exist');
+      const r = s.requests[o.request];
+      let credit = 0n;
+      if (low(o.owner) !== ctx.from) {
+        if (low(o.node) !== ctx.from) throw new Revert('allowed only for downer');
+        if (ctx.timestamp < o.placedAt + o.startTimeout) throw new Revert('order not yet rejectable');
+        credit = s.nodeCredit < r.escrow ? s.nodeCredit : r.escrow;
+      }
+      if (o.status !== 0) throw new Revert('order must be open');
       o.status = 3;
       o.outcome = 4;
-      s.requests[o.request].status = 0;
+      closeSession(o);
+      r.status = 0;
+      if (credit !== 0n) {
+        const refund = r.escrow - credit;
+        r.status = 2;
+        r.escrow = 0n;
+        s.ledger[low(o.node)] = (s.ledger[low(o.node)] || 0n) + credit;
+        s.ledger[low(o.owner)] = (s.ledger[low(o.owner)] || 0n) + refund;
+        ctx.emit('LedgerCredited', [o.node, id, 12, credit]);
+        ctx.emit('DORequestCancelled', [o.request, ethers.getAddress(o.owner), refund, true]);
+      }
+      ctx.emit('OrderRejected', [id, o.request]);
     },
     _cancelDORequest: (s, [id], ctx) => {
       const r = s.requests[Number(id)];
       if (!r || r.status !== 0) throw new Revert('status must be available');
       if (r.owner !== ctx.from) throw new Revert('Allowed only for delegated owner');
+      const refund = r.escrow;
       r.status = 2;
-      s.ledger[r.owner] = (s.ledger[r.owner] || 0n) + r.escrow;
+      s.ledger[r.owner] = (s.ledger[r.owner] || 0n) + refund;
       r.escrow = 0n;
+      ctx.emit('DORequestCancelled', [id, ethers.getAddress(r.owner), refund, true]);
     },
     terminateOrder: (s, [id], ctx) => {
       const o = s.orders[Number(id)];

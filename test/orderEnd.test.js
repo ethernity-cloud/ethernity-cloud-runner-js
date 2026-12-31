@@ -14,8 +14,10 @@
 // settlement, ledgerBalance, withdraw, reclaim; attachTask, which approves
 // nothing without the keys of its request (naming the call that serves it)
 // or with a file nobody serves, and whose order too near its end is
-// rejected and its request cancelled where the rejection stands; and a read
-// of an id the PoX does not hold, which ends with the PoX's reason.
+// rejected and its request cancelled where the rejection stands; a request
+// its order's node ended by its rejection, and one its data owner cancelled
+// after its own; and a read of an id the PoX does not hold, which ends with
+// the PoX's reason.
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
@@ -26,8 +28,8 @@ import { CAT } from './helpers/kubo.js';
 import { rpcError } from './helpers/chainStandIn.js';
 import { storedOf, taskKey } from './helpers/resultStandIn.js';
 import {
-  CANCEL_AFTER_SECONDS, END_NODE_ANSWER, EXPIRY_OFF, FILE_NOT_SERVED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE, NoNodeError, ORDER_WAIT_TOLD_SECONDS,
-  READS_FAILING_SECONDS, RequestError, TOO_NEAR_BOOKED, TOO_NEAR_CANCELLED, VALIDATORS_JUDGE, VERDICT_HELD, WAIT_ANSWERS, WAIT_FAILING
+  CAME_BACK, CAME_BACK_LESS, CANCEL_AFTER_SECONDS, END_NODE_ANSWER, EXPIRY_OFF, FILE_NOT_SERVED, IS_CANCELED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE,
+  NoNodeError, ORDER_WAIT_TOLD_SECONDS, READS_FAILING_SECONDS, RequestError, TOO_NEAR_BOOKED, TOO_NEAR_CANCELLED, VALIDATORS_JUDGE, VERDICT_HELD, WAIT_ANSWERS, WAIT_FAILING
 } from '../runner.js';
 import { CAP_BELOW_BASE_FEE } from '../sends.js';
 import { LOG_RANGE_BLOCKS } from '../utils.js';
@@ -690,6 +692,86 @@ test('attachTask of an order too near whose cancel a placement overtakes ends wi
   assert.deepEqual([error.doRequestId, error.orderId], [requestId, orderId]);
   assert.deepEqual(sent(w).map(([name]) => name), ['rejectOrder', '_cancelDORequest']);
   assert.equal(w.pox.state.requests[requestId].status, 1);
+});
+
+// The escrow of attachable's request, and what the gas table credits a node
+// for its two sends of an order it rejects, in wei.
+const ATTACHED_ESCROW = 10n ** 18n;
+const NODE_CREDIT = 3n * 10n ** 14n;
+
+test('attachTask of an order too near whose node rejects it ahead of the runner sends no cancel where the rejection ended the request, and cancels one it left AVAILABLE: a NoNodeError with what came back', async (t) => {
+  for (const credit of [NODE_CREDIT, 0n]) {
+    const { w, requestId, orderId } = await attachable(t, { placedAgo: 2600 });
+    w.pox.state.nodeCredit = credit;
+    w.chain.aheadOf('rejectOrder', () => w.chain.sendAs(NODE, POX, 'rejectOrder', [orderId]));
+    const error = await w.runner.attachTask(orderId).catch((e) => e);
+    assert.ok(error instanceof NoNodeError, error && error.message);
+    assert.deepEqual([error.doRequestId, error.orderId], [requestId, orderId]);
+    const came = credit === 0n ? CAME_BACK : CAME_BACK_LESS(orderId, ATTACHED_ESCROW - credit, credit);
+    assert.equal(error.message, TOO_NEAR_CANCELLED(orderId, requestId, came));
+    assert.deepEqual(sent(w).map(([name]) => name), credit === 0n ? ['rejectOrder', '_cancelDORequest'] : ['rejectOrder']);
+    assert.deepEqual([w.pox.state.requests[requestId].status, w.pox.state.ledger[WALLET.toLowerCase()]], [2, ATTACHED_ESCROW - credit]);
+  }
+  assert.equal(TOO_NEAR_CANCELLED(4, 2), 'Order 4 ends too near to run: it is rejected, and request 2 was cancelled; its escrow is in your balance inside the PoX.');
+  assert.equal(TOO_NEAR_CANCELLED(4, 2, CAME_BACK_LESS(4, 70n, 30n)), "Order 4 ends too near to run: it is rejected, and request 2 was cancelled; order 4's rejection by its node ended it, which put 70 wei of its escrow in your balance inside the PoX and paid the node 30 wei of it, the gas of its placement and of that rejection.");
+});
+
+// The attachable request whose OPEN order `by` rejects its start time-out
+// after its placement: NODE, credited NODE_CREDIT, which ends the request,
+// or WALLET, which then cancels it.
+const canceledBy = async (t, by) => {
+  const o = await attachable(t, { placedAgo: 900 });
+  o.w.pox.state.nodeCredit = NODE_CREDIT;
+  o.w.chain.sendAs(by, POX, 'rejectOrder', [o.orderId]);
+  if (by === WALLET) o.w.chain.sendAs(by, POX, '_cancelDORequest', [o.requestId]);
+  o.w.chain.mine();
+  assert.equal(o.w.pox.state.requests[o.requestId].status, 2);
+  return o;
+};
+
+test('attachTask of a request that is CANCELED tells what came back of its escrow by the logs of its end: the whole of it, or the refund and the node\'s credit', async (t) => {
+  for (const by of [NODE, WALLET]) {
+    const { w, requestId, orderId } = await canceledBy(t, by);
+    const came = by === NODE ? CAME_BACK_LESS(orderId, ATTACHED_ESCROW - NODE_CREDIT, NODE_CREDIT) : CAME_BACK;
+    for (const target of [orderId, { request: requestId }]) {
+      const error = await w.runner.attachTask(target).catch((e) => e);
+      assert.ok(error instanceof RequestError && !(error instanceof NoNodeError), error && error.message);
+      assert.equal(error.message, IS_CANCELED(requestId, came));
+      assert.deepEqual([error.doRequestId, error.orderId], [requestId, typeof target === 'number' ? orderId : null]);
+    }
+    assert.deepEqual(sent(w), []);
+  }
+});
+
+test('the log of a cancel long after the order\'s placement is found in queries of at most LOG_RANGE_BLOCKS blocks', async (t) => {
+  const { w, requestId, orderId } = await attachable(t, { placedAgo: 900 });
+  w.chain.sendAs(WALLET, POX, 'rejectOrder', [orderId]);
+  w.chain.mine(LOG_RANGE_BLOCKS + 100);
+  w.chain.sendAs(WALLET, POX, '_cancelDORequest', [requestId]);
+  w.chain.mine();
+  const queries = [];
+  const cancelled = w.pox.iface.getEvent('DORequestCancelled').topicHash;
+  const answer = w.chain.answer.bind(w.chain);
+  w.chain.answer = (method, params, index) => {
+    if (method === 'eth_getLogs' && params[0].topics[0] === cancelled) queries.push([Number(BigInt(params[0].fromBlock)), Number(BigInt(params[0].toBlock))]);
+    return answer(method, params, index);
+  };
+  const error = await w.runner.attachTask(orderId).catch((e) => e);
+  assert.equal(error.message, IS_CANCELED(requestId, CAME_BACK));
+  assert.equal(queries.length, 2);
+  const placed = w.chain.blocks.findIndex((block) => block.timestamp >= w.pox.state.orders[orderId].placedAt);
+  assert.deepEqual(queries[0], [placed, placed + LOG_RANGE_BLOCKS - 1]);
+  assert.equal(queries[1][0], placed + LOG_RANGE_BLOCKS);
+});
+
+test('settlement answers alike for an order whose node\'s rejection ended its request and one whose data owner rejected it and cancelled the request: zeros and the outcome rejected', async (t) => {
+  for (const by of [NODE, WALLET]) {
+    const { w, orderId } = await canceledBy(t, by);
+    assert.deepEqual(await w.runner.settlement(orderId), {
+      orderId, hoursBilled: 0, workWei: 0n, feesWei: 0n, chainPaidWei: 0n, refundWei: 0n, outcome: 4, outcomeName: 'rejected', verdictWord: 0, judgedAt: 0
+    });
+    assert.deepEqual(sent(w), []);
+  }
 });
 
 test('attachTask approves an open order and reads its result', async (t) => {

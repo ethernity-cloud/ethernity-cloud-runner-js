@@ -105,14 +105,30 @@ test('a request a rejection freed keeps the rejected order', async (t) => {
   await run(w);
   w.chain.actions.push((ctx) => placeOrder(w.pox, 0, NODE, ctx.timestamp));
   w.chain.mine();
-  w.chain.actions.push(() => {
-    // The node rejects its order.
-    Object.assign(w.pox.state.orders[0], { status: 3, outcome: 4 });
-    w.pox.state.requests[0].status = 0;
-  });
+  // The node rejects its order once its start time-out has passed, and the
+  // rejection credits it nothing.
+  w.chain.sendAs(NODE, POX, 'rejectOrder', [0]);
+  later(w, 900);
   later(w, 60);
   const [entry] = await listed(w, { hours: 1 });
   assert.deepEqual([entry.status, entry.orderId, entry.orderStatus, entry.outcome], [REQUEST_AVAILABLE, 0, ORDER_CANCELED, 4]);
+});
+
+test('a request its order\'s node ended by its rejection is listed as one its data owner cancelled after its own rejection', async (t) => {
+  const w = await listingWorld(t);
+  if (!w) return;
+  for (let i = 0; i < 2; i += 1) await run(w);
+  for (const id of [0, 1]) w.chain.actions.push((ctx) => placeOrder(w.pox, id, NODE, ctx.timestamp));
+  w.chain.mine();
+  w.pox.state.nodeCredit = 3n * 10n ** 14n;
+  w.chain.sendAs(NODE, POX, 'rejectOrder', [0]);
+  w.chain.sendAs(WALLET, POX, 'rejectOrder', [1]);
+  w.chain.sendAs(WALLET, POX, '_cancelDORequest', [1]);
+  later(w, 900);
+  later(w, 60);
+  assert.ok(w.pox.state.ledger[NODE.toLowerCase()] > 0n);
+  const alike = { status: REQUEST_CANCELED, escrowWei: 0n, orderStatus: ORDER_CANCELED, outcome: 4, session: false, keysHeld: true };
+  assert.deepEqual(await listed(w, { hours: 1 }), [{ doRequestId: 0, orderId: 0, ...alike }, { doRequestId: 1, orderId: 1, ...alike }]);
 });
 
 test("another wallet's requests and the requests before the hours are not listed", async (t) => {
