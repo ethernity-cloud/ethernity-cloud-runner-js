@@ -12,7 +12,7 @@ import { CHAIN_POLL_SECONDS, NotHeld } from './chainReads.js';
 import { SendRefused, SendReverted, runEnded } from './sends.js';
 import { READER_ABI, SET_INPUT_BLOCKS, SET_INPUT_SECONDS, SET_MESSAGE_MAX_BYTES } from './contract/abi/poxAbi.js';
 import { ECError, ECLog, taskStatusName } from './enums.js';
-import { ORDER_PROCESSING } from './requestTerms.js';
+import { ORDER_OPEN, ORDER_PROCESSING } from './requestTerms.js';
 import { providerMessage } from './utils.js';
 
 /**
@@ -135,8 +135,8 @@ export class SessionError extends Error {
 // The text of the end of a wait for an answer where the output rows number
 // the rows the purchase admits and none answers the input.
 export const ROWS_USED = 'the rows of this purchase are used: this input gets no answer';
-// What sendInput() and close() of a handle whose order holds no approval
-// time end with (a SessionError), nothing sent.
+// What sendInput() and close() of a handle whose order waits for its
+// approval end with (a SessionError), nothing sent.
 export const WAITS_FOR_APPROVAL = (order) => `Order ${order} waits for its approval: nothing was sent. attachSession(${order}) approves it.`;
 
 const ZERO_HEAD = ethers.ZeroHash;
@@ -251,8 +251,8 @@ export class EthernityCloudSession {
   // clock, whether it is closed, its entry's inputLimit and its PoX
   // contract's contracts at an address (pox.at); it calls its chainReads,
   // sender, polled, keysOf, verifyProtocol, setInForce, resultLimit,
-  // runAllowance, trustedZoneBuilds, keySetOf, terminateOrder, orderResult
-  // and dispatchECEvent.
+  // runAllowance, trustedZoneBuilds, keySetOf, endedUnapproved,
+  // terminateOrder, orderResult and dispatchECEvent.
   constructor(runner, record) {
     this.runner = runner;
     this.record = { ...record, secureLock: { ...record.secureLock }, trustedZone: { ...record.trustedZone } };
@@ -706,9 +706,11 @@ export class EthernityCloudSession {
       its handle, { orderId, position }: the order and the position of its
       input row. It waits for this handle's sends before it; a handle whose
       order held no approval time reads it first (_approved), and while there
-      is none ends with a SessionError (WAITS_FOR_APPROVAL). It waits for the
-      session's start (to its start deadline) and for a read that holds every
-      row of the session (_ready); then it refuses with a SessionError,
+      is none ends with a SessionError (WAITS_FOR_APPROVAL), or, once the
+      order has ended unapproved, with the runner's RequestError that says so
+      and what stands of its request. It waits for the session's start (to
+      its start deadline) and for a read that holds every row of the session
+      (_ready); then it refuses with a SessionError,
       sending nothing: an order terminated (terminated) or a session that
       takes no input (closed); from SEND_CUTOFF_SECONDS before the order's
       end on, by the read's block time, and by the head's time read once
@@ -741,19 +743,29 @@ export class EthernityCloudSession {
   }
 
   // The approval of a handle whose order held no approval time when it was
-  // read (an attach that did not approve): orderApprovedAt and orderDeclared
-  // read at one block, the head read first, made again while a read fails
-  // (runner.polled). While the approval time is 0 a SessionError
-  // (WAITS_FOR_APPROVAL), nothing sent; else the handle takes its approval
-  // time and its start deadline from that read.
+  // read (an attach that did not approve, or of an order that had ended
+  // unapproved): orderApprovedAt, orderDeclared and getOrderStatus read at
+  // one block, the head read first, made again while a read fails
+  // (runner.polled). While the approval time is 0 nothing is sent: a
+  // SessionError (WAITS_FOR_APPROVAL) of an order that waits for it, and of
+  // one that has ended the runner's RequestError of an order that ended
+  // unapproved, with what stands of its request at that block
+  // (runner.endedUnapproved). Else the handle takes its approval time and
+  // its start deadline from that read.
   async _approved() {
     if (this.approvedAt !== 0) return;
     const reads = this.runner.chainReads();
     const contract = this.record.poxContract.getContract();
-    const [approvedAt, declared] = await this.runner.polled(async () => {
-      const block = (await reads.head()).number;
-      return [Number(await reads.call(block, contract, 'orderApprovedAt', this.orderId)), await reads.call(block, contract, 'orderDeclared', this.orderId)];
+    const [block, approvedAt, declared, status] = await this.runner.polled(async () => {
+      const { number } = await reads.head();
+      return [
+        number, Number(await reads.call(number, contract, 'orderApprovedAt', this.orderId)), await reads.call(number, contract, 'orderDeclared', this.orderId),
+        Number(await reads.call(number, contract, 'getOrderStatus', this.orderId))
+      ];
     });
+    if (approvedAt === 0 && status !== ORDER_OPEN && status !== ORDER_PROCESSING) {
+      throw await this.runner.endedUnapproved(reads, block, this.orderId, this.record.doRequestId, 'nothing was sent');
+    }
     if (approvedAt === 0) throw new SessionError(WAITS_FOR_APPROVAL(this.orderId));
     this.approvedAt = approvedAt;
     this.startDeadline = approvedAt + Number(declared[2]) + 1;
@@ -1005,9 +1017,9 @@ export class EthernityCloudSession {
 
   /** Closes the session's inputs once this handle's sends before it have
       ended (a handle whose order held no approval time reads it first,
-      _approved, and while there is none ends with WAITS_FOR_APPROVAL) and a
-      read holds every row (_ready): the close row (0x02 and the
-      order) through the runner's sender, its effect orderCloseRowAt not 0 at
+      _approved, and while there is none ends as sendInput() does) and a read
+      holds every row (_ready): the close row (0x02 and the order) through
+      the runner's sender, its effect orderCloseRowAt not 0 at
       the block the send is judged at, CLOSE_BILLS told at WARNING before it
       where 3,600 s or more of the order are left at the read's block; where
       the rows bought leave no place for it among the inputs the order is

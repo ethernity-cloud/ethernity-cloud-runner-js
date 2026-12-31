@@ -20,7 +20,7 @@ import { Revert } from './helpers/chainStandIn.js';
 import { storedOf } from './helpers/resultStandIn.js';
 import EthernityCloudRunner, {
   CAME_BACK, CAME_BACK_LESS, CHAIN_POLL_SECONDS, ENDED_STANDS, ENDED_UNAPPROVED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE, NOT_APPROVED, NoNodeError,
-  RequestError, TOO_NEAR_BOOKED, TOO_NEAR_CANCELLED
+  RequestError, STAYS_BOOKED, TOO_NEAR_BOOKED, TOO_NEAR_CANCELLED
 } from '../runner.js';
 import { MemoryResultKeyStore, configureResultKeyStore, openResultKeyStore } from '../resultKeyStore.js';
 import { hexToBytes } from '../suite2Crypto.js';
@@ -221,6 +221,48 @@ test('attachSession(order, { approve: false }) of an OPEN order sends nothing an
   assert.deepEqual(await session.sendInput('approved'), { orderId: id, position: 0 });
   assert.equal(session.approvedAt, approvedAt);
   assert.equal(session.startDeadline, approvedAt + 900 + 1);
+});
+
+test('sendInput() and close() of a handle whose order ended unapproved, after the attach that did not approve it or before it, end with the text of such an order and what stands of its request, and send nothing', async (t) => {
+  const credit = 3n * 10n ** 14n;
+  // Who rejects the OPEN order once its start time-out has passed, what then
+  // happens to its request, and what stands of it. An order another sender
+  // expired keeps its request booked.
+  for (const [by, then, stands] of [
+    [NODE, null, () => ENDED_STANDS[REQUEST_CANCELED](0, 0, CAME_BACK_LESS(7, 10n ** 18n - credit, credit))],
+    [WALLET, null, () => ENDED_STANDS[REQUEST_AVAILABLE](0)],
+    [WALLET, 'placed', (w) => ENDED_STANDS[REQUEST_BOOKED](0, w.pox.state.orders.length - 1)],
+    [WALLET, 'cancelled', () => ENDED_STANDS[REQUEST_CANCELED](0, 0, CAME_BACK)],
+    [null, 'expired', () => STAYS_BOOKED(7)]
+  ]) {
+    for (const attachFirst of [true, false]) {
+      const w = await attaching(t, { status: 0 });
+      if (!w) return;
+      const id = w.sr.orderId;
+      assert.equal(id, 7);
+      const name = `${by} ${then} ${attachFirst}`;
+      let session = attachFirst ? await w.fresh.attachSession(id, { approve: false }) : null;
+      w.mine(900);
+      w.pox.state.nodeCredit = credit;
+      if (then === 'expired') Object.assign(w.pox.state.orders[id], { status: 3, outcome: 3 });
+      else w.chain.sendAs(by, w.pox.address, 'rejectOrder', [id]);
+      if (then === 'cancelled') w.chain.sendAs(by, w.pox.address, '_cancelDORequest', [0]);
+      w.mine();
+      if (then === 'placed') w.chain.actions.push((ctx) => placeOrder(w.pox, 0, OTHER_NODE, ctx.timestamp));
+      w.mine();
+      if (!attachFirst) session = await w.fresh.attachSession(id, { approve: false });
+      for (const call of [() => session.sendInput('late'), () => session.close(), () => session.close(false)]) {
+        const error = await call().catch((e) => e);
+        assert.ok(error instanceof RequestError, `${name}: ${error && error.message}`);
+        const block = Number(/At block (\d+) request 0 /.exec(error.message)[1]);
+        assert.equal(error.message, `${ENDED_UNAPPROVED(id, block, 0, 'nothing was sent')}${stands(w)}`, name);
+        assert.deepEqual([error.doRequestId, error.orderId], [0, id]);
+      }
+      assert.deepEqual(w.chain.sentNames(), [], name);
+    }
+  }
+  assert.equal(`${ENDED_UNAPPROVED(7, 12, 0, 'nothing was sent')}${ENDED_STANDS[REQUEST_AVAILABLE](0)}`, 'Order 7 ended unapproved: nothing was sent. At block 12 request 0 is AVAILABLE with its escrow: listRequests() names the order a node places on it, and cancelRequest(0) returns the escrow.');
+  assert.equal(STAYS_BOOKED(7), 'stays booked by that order: settlement(7) reads what was decided of it.');
 });
 
 test('the attach of a session whose order has ended with its result gives its handle and sends nothing, whatever approve, and its close() answers the summary; so does the attach of an order CANCELED', async (t) => {
