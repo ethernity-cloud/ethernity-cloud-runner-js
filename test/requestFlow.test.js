@@ -651,6 +651,34 @@ test('a cancel refused because the request is CANCELED by then is answered as ca
   assert.deepEqual(refused.map((hash) => w.pox.iface.parseTransaction({ data: w.chain.transactions.get(hash).data }).name), ['_cancelDORequest']);
 });
 
+test('a cancel no replica answers the receipt of is told by the request\'s logs: the whole escrow of one that landed, and the refund and the credit of a request its order\'s node ended ahead of it', async (t) => {
+  for (const ended of [false, true]) {
+    const w = await worldOrSkip(t, { place: false });
+    if (!w) return;
+    w.pox.state.nodeCredit = NODE_CREDIT;
+    const { selector } = w.pox.iface.getFunction('_cancelDORequest');
+    const answer = w.chain.answer.bind(w.chain);
+    w.chain.answer = (method, params, index) => {
+      const tx = method === 'eth_getTransactionReceipt' ? w.chain.transactions.get(params[0]) : null;
+      return tx && tx.data.startsWith(selector) ? null : answer(method, params, index);
+    };
+    if (ended) {
+      // Between the run's read of the request and its cancel's block, an
+      // order whose start time-out has passed is placed and its node rejects
+      // it.
+      w.chain.aheadOf('_cancelDORequest', () => {
+        w.chain.actions.push((ctx) => placeOrder(w.pox, 0, NODE, ctx.timestamp - START_TIMEOUT));
+        w.chain.sendAs(NODE, POX, 'rejectOrder', [0]);
+      });
+    }
+    const error = await runOf(w, { options: { ...OPTIONS, orderWaitSeconds: 60 } });
+    assert.ok(error instanceof NoNodeError, error && error.message);
+    assert.equal(error.message, WAS_CANCELLED(0, ended ? CAME_BACK_LESS(0, ESCROW - NODE_CREDIT, NODE_CREDIT) : CAME_BACK));
+    assert.equal(w.pox.state.ledger[WALLET.toLowerCase()], ended ? ESCROW - NODE_CREDIT : ESCROW);
+    assert.equal(w.chain.sentNames().filter((name) => name === '_cancelDORequest').length, 1);
+  }
+});
+
 test('runner-terms.json rules.approval and ledger.json payments state the ends of an unapproved order the run reads', (t) => {
   const terms = specOrSkip(t, 'runner-terms.json');
   const ledger = specOrSkip(t, 'ledger.json');

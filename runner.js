@@ -1579,8 +1579,10 @@ class EthernityCloudRunner extends EventTarget {
   }
 
   // Cancels the AVAILABLE request `id` (_cancelDORequest, its effect the
-  // request's status CANCELED). Answers what came back of its escrow
-  // (CAME_BACK) once cancelled, told (WAS_CANCELLED); null where a node's
+  // request's status CANCELED). Answers what came back of its escrow once
+  // cancelled, told (WAS_CANCELLED): CAME_BACK for a cancel its receipt
+  // landed, and for one its effect alone did, which the end of the request
+  // by its order's node gives too, what canceled reads; null where a node's
   // placement booked it first. After a cancel refused or reverted the
   // request's status is read at a head, which is not below the block the
   // cancel was refused or mined at (chainReads): one that reads CANCELED is
@@ -1595,13 +1597,14 @@ class EthernityCloudRunner extends EventTarget {
     for (let attempt = 1; ; attempt += 1) {
       let refused;
       try {
-        await this.sender().send({
+        const landed = await this.sender().send({
           what: `The cancel of request ${id}`,
           build: () => callOf(pox, '_cancelDORequest', id),
           effect: async (block) => (await this.requestStatus(reads, block, id)) === REQUEST_CANCELED
         });
-        this.dispatchECEvent(WAS_CANCELLED(id, CAME_BACK));
-        return CAME_BACK;
+        const came = landed.receipt !== null ? CAME_BACK : (await this.canceled(reads, (await this.polled(() => reads.head())).number, id)).came;
+        this.dispatchECEvent(WAS_CANCELLED(id, came));
+        return came;
       } catch (error) {
         if (!(error instanceof SendRefused || error instanceof SendReverted)) throw error;
         refused = error;
