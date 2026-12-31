@@ -17,7 +17,7 @@ import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import { NO_INPUT_ACK, sessionWorld, texts } from './helpers/sessionWorld.js';
 import { rpcError } from './helpers/chainStandIn.js';
-import { KEY, TOKEN } from './helpers/runnerWorld.js';
+import { KEY, TOKEN, WALLET } from './helpers/runnerWorld.js';
 import EthernityCloudRunner from '../runner.js';
 import { TermsRefused } from '../requestTerms.js';
 import * as ipfs from '../ipfs.js';
@@ -91,6 +91,22 @@ test('an input is sealed as kind 0x04 for its order, added to the caller\'s API 
   const another = await EthernityCloudSession.create(w.runner, w.record);
   assert.deepEqual(await another.sendInput('third'), { orderId: w.sr.orderId, position: 2 });
   assert.equal(readBe(w.rows()[2], 1, 8), 2n, 'a handle made later writes the seq after the order\'s rows');
+});
+
+test('inputs sent one after another take the next seq and the next position each, the reads after each row a replica\'s a block behind it, and what is sent after the close row is refused', async (t) => {
+  for (const behind of [1, 2, 4, 8]) {
+    const w = await inputSession(t);
+    if (!w) return;
+    w.chain.behindSends(WALLET, behind);
+    for (const position of [0, 1, 2]) {
+      assert.deepEqual(await w.session.sendInput(`input ${position}`), { orderId: w.sr.orderId, position }, String(behind));
+    }
+    assert.deepEqual(w.rows().map((row) => Number(readBe(row, 1, 8))), [0, 1, 2], String(behind));
+    assert.deepEqual((await w.session.getStatus()).inputs, 3, String(behind));
+    await w.session.close(false);
+    await assert.rejects(w.session.sendInput('after the close'), (e) => e instanceof SessionError && e.reason === 'closed', String(behind));
+    assert.deepEqual(w.chain.sentNames(), Array(4).fill('addInput'), String(behind));
+  }
 });
 
 test('an input row\'s checksum is the input row\'s digest of its text at its seq: the same text at another seq has another', async (t) => {

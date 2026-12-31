@@ -564,6 +564,90 @@ test('a hand-over no node received, a refused connection, a name that does not r
   }
 });
 
+// ---- the block a send is decided at ----
+
+// A sender of `w`'s wallet that keeps the blocks its sends are decided at in
+// `blocks`, the newest of them its least().
+const deciding = (w, blocks = []) => new Sender({
+  provider: w.provider, signer: w.signer, entry: w.entry, told: (t) => w.told.push(t), clock: w.clock,
+  decided: (block) => blocks.push(block), least: () => (blocks.length ? Math.max(...blocks) : null)
+});
+
+test('a send gives the block it is decided at: its receipt\'s, landed or reverted; its effect\'s without one; the head its call reverts at', async () => {
+  // Landed, by its receipt.
+  let w = world();
+  let blocks = [];
+  let landed = await deciding(w, blocks).send(add(w));
+  assert.deepEqual(blocks, [Number(BigInt(landed.receipt.blockNumber))]);
+  // Mined reverted.
+  w = world();
+  blocks = [];
+  w.chain.sendHooks.push(() => {
+    w.chain.model(TOKEN).state.allowances = {};
+    return null;
+  });
+  const reverted = await deciding(w, blocks).send(add(w)).catch((e) => e);
+  assert.ok(reverted instanceof SendReverted, reverted.message);
+  assert.deepEqual(blocks, [w.chain.transactions.get(reverted.transactionHash).block]);
+  // Landed by its effect, read eight blocks below the head.
+  w = world();
+  blocks = [];
+  receiptsLate(w, 10 ** 6);
+  const read = [];
+  const send = add(w);
+  const { effect } = send;
+  send.effect = (block) => {
+    read.push(block);
+    return effect(block);
+  };
+  landed = await deciding(w, blocks).send(send);
+  assert.equal(landed.receipt, null);
+  assert.deepEqual(blocks, [read[read.length - 1]]);
+  // Refused at the estimate.
+  w = world();
+  blocks = [];
+  w.chain.model(TOKEN).state.allowances = {};
+  w.chain.mine();
+  const { head } = w.chain;
+  await assert.rejects(deciding(w, blocks).send(add(w)), (e) => e instanceof SendRefused);
+  assert.deepEqual(blocks, [head]);
+});
+
+test('after a send is decided, an estimate a replica behind it reverts is no refusal, the nonce is not below the wallet\'s count at its block, and a revert\'s reason is read at a replica that holds it', async () => {
+  const w = world();
+  const blocks = [];
+  const sender = deciding(w, blocks);
+  const approve = (amount) => ({
+    what: 'The approval',
+    build: () => ({ to: TOKEN, data: tokenIface.encodeFunctionData('approve', [POX, amount]) }),
+    effect: async () => true,
+    again: false
+  });
+  // The reads after each send are a replica's a block behind it: the estimate
+  // of the add on the state of no allowance, and the count of the wallet's
+  // transactions before the approval.
+  await sender.send(approve(0n));
+  for (const behind of [1, 2, 4, 7]) {
+    w.chain.behindSends(WALLET, behind);
+    await sender.send(approve(10n ** 21n));
+    const landed = await sender.send({ ...add(w), again: false });
+    assert.ok(landed.receipt !== null, String(behind));
+    await sender.send(approve(0n));
+  }
+  assert.deepEqual(w.told, []);
+  assert.deepEqual(w.chain.refusals, [], 'no transaction is handed over at a nonce used');
+  assert.equal(requests(w), 4);
+  assert.deepEqual([...w.chain.sentNames()], ['approve', ...Array(4).fill(['approve', 'addDORequestV2', 'approve']).flat()]);
+  // The reason of a revert, its replay asked of a replica behind first.
+  await sender.send(approve(10n ** 21n));
+  w.chain.sendHooks.push(() => {
+    w.chain.model(TOKEN).state.allowances = {};
+    return null;
+  });
+  w.chain.behindSends(WALLET, 2);
+  await assert.rejects(sender.send(add(w)), (e) => e instanceof SendReverted && e.reason === 'execution reverted: token transfer failed');
+});
+
 // ---- the reads ----
 
 test('a read at a block a replica does not hold is made again at that block', async () => {
@@ -591,6 +675,36 @@ test('a read no replica holds throws NotHeld after its tries', async () => {
   const reads = new ChainReads(w.provider, w.clock);
   await assert.rejects(reads.call(w.chain.head, w.contract, '_getDORequestsCount'), (e) => e instanceof NotHeld);
   assert.deepEqual(w.clock.slept, [2, 2, 2, 2]);
+});
+
+test('a head is not below the least block the reads are given: the newest block where it is at or past it, else that block, asked for again while the replica that answers does not hold it, then NotHeld', async () => {
+  const w = world();
+  w.chain.every = null;
+  w.chain.mine(6);
+  w.chain.replicas[1].lag = 2;
+  const { head } = w.chain;
+  let least = null;
+  const reads = new ChainReads(w.provider, w.clock, () => false, () => least);
+  // [the least block, the replicas that answer in their order (0 the head's,
+  // 1 the one two blocks behind), the head answered, the pauses].
+  for (const [given, turns, answered, slept] of [
+    [null, [1], head - 2, []],
+    [head - 2, [1], head - 2, []],
+    [head - 1, [0], head, []],
+    [head, [1, 0], head, []],
+    [head, [1, 1, 1, 0], head, [2, 2]],
+    [head, Array(6).fill(1), null, [2, 2, 2, 2]]
+  ]) {
+    least = given;
+    const order = [...turns];
+    w.chain.route = () => order.shift() ?? 0;
+    w.clock.slept.length = 0;
+    const name = `${given} ${turns}`;
+    if (answered === null) await assert.rejects(reads.head(), (e) => e instanceof NotHeld, name);
+    else assert.equal((await reads.head()).number, answered, name);
+    assert.deepEqual(w.clock.slept, slept, name);
+    assert.equal(order.length, 0, name);
+  }
 });
 
 test('the highest count read stands', () => {

@@ -23,7 +23,7 @@ import { CLAIMS_ON, LARGE_FILE, STILL_OPEN, TermsRefused, imageKey } from '../re
 import { SendReverted } from '../sends.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 import { entrySealed } from '../entrySeal.js';
-import { challengeOf } from '../chainReads.js';
+import { AT_BLOCK_ATTEMPTS, NotHeld, challengeOf } from '../chainReads.js';
 import { cidv1Raw, pointerCid, unixfsCid } from '../ipfs.js';
 import { bytesToHex } from '../suite2Crypto.js';
 import { requestDigest, requestDigestKey } from '../taskDigest.js';
@@ -978,6 +978,82 @@ test('the logs of a canceled request a replica behind answers empty are read aga
     assert.equal(unread.length, told === CAME_BACK_UNREAD(0) ? 1 : 0);
   }
   assert.equal(CAME_BACK_UNREAD(9), 'its escrow is in your balance inside the PoX, less what the node of order 9 was credited of it where the node rejected that order (the logs that state it were not read)');
+});
+
+// ---- what follows a send is read with the send in it ----
+
+// The lines of `w` that tell a send that was refused, and how many of its
+// lines are `text`.
+const refusals = (w) => w.events.map(([message]) => message).filter((message) => message.includes(' was refused ('));
+const toldTimes = (w, text) => w.events.filter(([message]) => message === text).length;
+
+test('a run whose reads after each of its sends are a replica\'s a block behind it draws the faucet once, approves the token once, adds one request and approves its order once', async (t) => {
+  for (const behind of [1, 3, 6, 12]) {
+    const w = await worldOrSkip(t);
+    if (!w) return;
+    w.chain.model(TOKEN).state.balances[WALLET.toLowerCase()] = 0n;
+    w.chain.mine();
+    const replica = w.chain.behindSends(WALLET, behind);
+    const error = await runOf(w);
+    assert.equal(error, null, `${behind}: ${error && error.message}`);
+    assert.equal(w.runner.getStatus(), ECStatus.SUCCESS);
+    assert.deepEqual(w.chain.sentNames(), ['faucet', 'approve', 'addDORequestV2', '_approveOrder'], String(behind));
+    assert.deepEqual(refusals(w), [], String(behind));
+    assert.equal(toldTimes(w, `Order 0 of node ${NODE} is placed on request 0.`), 1);
+    assert.equal(toldTimes(w, 'Order 0 is approved.'), 1);
+    assert.equal(w.pox.state.requests.length, 1);
+    assert.equal(replica.answered, 4 * behind);
+  }
+});
+
+test('a run that rejected an order too near takes it no more, its reads after the rejection a replica\'s a block behind it: the wait goes on to the next node\'s order', async (t) => {
+  for (const behind of [1, 2, 5, 9]) {
+    const w = await worldOrSkip(t, { place: false });
+    if (!w) return;
+    w.clock.waits.push(() => {
+      const { requests, orders } = w.pox.state;
+      if (requests.length && !w.placed.length) {
+        w.placed.push(0);
+        // The first order declares a start time-out of the request's whole hour.
+        w.chain.actions.push((ctx) => placeOrder(w.pox, 0, NODE, ctx.timestamp, 3600));
+      } else if (w.placed.length === 1 && orders.length && orders[0].outcome === 4) {
+        w.placed.push(1);
+        w.rejectedAt = w.clock.now();
+      } else if (w.placed.length === 2 && w.clock.now() >= w.rejectedAt + 60) {
+        w.placed.push(2);
+        w.chain.actions.push((ctx) => placeOrder(w.pox, 0, OTHER_NODE, ctx.timestamp));
+      }
+    });
+    w.chain.behindSends(WALLET, behind);
+    assert.equal(await runOf(w), null, String(behind));
+    assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2', 'rejectOrder', '_approveOrder'], String(behind));
+    assert.equal(toldTimes(w, `Order 0 of node ${NODE} is placed on request 0.`), 1, String(behind));
+    assert.equal(toldTimes(w, `Order 1 of node ${OTHER_NODE} is placed on request 0.`), 1, String(behind));
+    assert.deepEqual(refusals(w), [], String(behind));
+  }
+});
+
+test('cancelRequest of a request an OPEN order books rejects it once and cancels the request once, its reads after each a replica\'s a block behind it', async (t) => {
+  for (const behind of [1, 3, 5, 12]) {
+    const w = await worldOrSkip(t);
+    if (!w) return;
+    assert.equal(await placedOnly(w), null);
+    w.chain.behindSends(WALLET, behind);
+    assert.equal(await w.runner.cancelRequest(0), true, String(behind));
+    assert.deepEqual(w.chain.sentNames().slice(-2), ['rejectOrder', '_cancelDORequest'], String(behind));
+    assert.equal(w.chain.sentNames().filter((name) => name === 'rejectOrder').length, 1);
+    assert.deepEqual(refusals(w), [], String(behind));
+    assert.equal(toldTimes(w, WAS_CANCELLED(0, CAME_BACK)), 1);
+    assert.deepEqual([w.pox.state.requests[0].status, w.pox.state.ledger[WALLET.toLowerCase()]], [2, ESCROW]);
+    // Asked right after, the wallet's list reads it canceled, or ends with
+    // NotHeld where no replica that holds the cancel's block answers in the
+    // tries of one read; the call itself sends nothing more.
+    const listed = await w.runner.listRequests({ hours: 1 }).catch((e) => e);
+    if (behind > AT_BLOCK_ATTEMPTS) assert.ok(listed instanceof NotHeld, String(behind));
+    else assert.deepEqual(listed.map((entry) => [entry.doRequestId, entry.status, entry.escrowWei, entry.outcome]), [[0, 2, 0n, 4]], String(behind));
+    assert.equal(await w.runner.cancelRequest(0), true);
+    assert.equal(w.chain.sentNames().filter((name) => name === '_cancelDORequest').length, 1);
+  }
 });
 
 test('cancelRequest refuses a request whose order runs', async (t) => {

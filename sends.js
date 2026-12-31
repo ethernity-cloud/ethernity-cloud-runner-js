@@ -73,6 +73,12 @@
 //    above the last, within the ceiling; a receipt of any of its hashes lands
 //    the send. The wait ends where the run ends (`ended()`): an Error whose
 //    code is ECError.CLOSED, naming the hash handed over.
+// 6. The block a send is decided at is given to `decided(block)`: its
+//    receipt's, whether it landed or reverted; without one, the block its
+//    effect was read at; of a send refused because its call reverts, the head
+//    it reverts at. `least()` answers the newest block a send of the runner
+//    was decided at: the head an estimate that reverts is replayed at is not
+//    below it, and the nonce is not below the wallet's count at it.
 import { ethers } from 'ethers';
 import { ChainReads, Clock, isRevert, nodeErrorMessage } from './chainReads.js';
 import { ECError } from './enums.js';
@@ -198,9 +204,13 @@ const gwei = (wei) => {
 export class Sender {
   // The sends of a runner on network `entry` through `provider` and
   // `signer`, told through `told(text)`; `ended()` answers whether the run
-  // has ended, `clock` gives the steady clock and the waits, and
-  // `maxFeePerGasGwei()` the ceiling setMaxFeePerGas gave, null for none.
-  constructor({ provider, signer, entry, told = () => {}, ended = () => false, clock = new Clock(), maxFeePerGasGwei = () => null }) {
+  // has ended, `clock` gives the steady clock and the waits,
+  // `maxFeePerGasGwei()` the ceiling setMaxFeePerGas gave, null for none,
+  // `decided(block)` is given the block each send is decided at, and
+  // `least()` answers the newest of the runner's, null before one.
+  constructor({
+    provider, signer, entry, told = () => {}, ended = () => false, clock = new Clock(), maxFeePerGasGwei = () => null, decided = () => {}, least = () => null
+  }) {
     this.provider = provider;
     this.signer = signer;
     this.entry = entry;
@@ -208,7 +218,9 @@ export class Sender {
     this.ended = ended;
     this.clock = clock;
     this.maxFeePerGasGwei = maxFeePerGasGwei;
-    this.reads = new ChainReads(provider, clock, ended);
+    this.decided = decided;
+    this.least = least;
+    this.reads = new ChainReads(provider, clock, ended, least);
     // Whether the program holds the key: it signs and hands the bytes over.
     this.held = Boolean(signer && signer.signingKey);
   }
@@ -263,7 +275,7 @@ export class Sender {
     this.ensureRunning();
     let baseFee = null;
     try {
-      baseFee = (await this.reads.head()).baseFee;
+      baseFee = (await this.reads.block()).baseFee;
     } catch (error) {
       baseFee = null;
     }
@@ -295,7 +307,7 @@ export class Sender {
     for (;;) {
       this.ensureRunning();
       try {
-        return (await this.reads.head()).baseFee;
+        return (await this.reads.block()).baseFee;
       } catch (error) {
         // A read that fails decides nothing: it is made again.
       }
@@ -321,14 +333,15 @@ export class Sender {
   }
 
   // The gas of `call`: its estimate and GAS_MARGIN on top, at the head read
-  // before it. An estimate that reverts where the call reverts at that head
-  // too is SendRefused; one whose call does not is made again at the next
-  // poll, as are an estimate no node answered and a read of the head that
-  // failed. The estimate and its replay revert only where chainReads.isRevert
-  // holds: an answer of a block the answering replica does not hold, and an
-  // error that carries no node's answer, are none. Another error the node
-  // answers to the estimate is told (ESTIMATE_ANSWERED) and thrown as it is:
-  // nothing is sent.
+  // before it, which is not below least() (ChainReads.head). An estimate that
+  // reverts where the call reverts at that head too is SendRefused, decided
+  // at that head; one whose call does not is made again at the next poll, as
+  // are an estimate no node answered and a read of the head that failed. The
+  // estimate and its replay revert only where chainReads.isRevert holds: an
+  // answer of a block the answering replica does not hold, and an error that
+  // carries no node's answer, are none. Another error the node answers to the
+  // estimate is told (ESTIMATE_ANSWERED) and thrown as it is: nothing is
+  // sent.
   async estimate(send, call) {
     const from = await this.account();
     for (;;) {
@@ -353,7 +366,10 @@ export class Sender {
             try {
               await this.provider.call({ from, ...call, blockTag: head });
             } catch (reverted) {
-              if (isRevert(reverted)) throw new SendRefused(send.what, providerMessage(reverted));
+              if (isRevert(reverted)) {
+                this.decided(head);
+                throw new SendRefused(send.what, providerMessage(reverted));
+              }
             }
           }
         }
@@ -366,26 +382,29 @@ export class Sender {
     return `${this.entry.chainId}|${String(this.address).toLowerCase()}`;
   }
 
-  // The largest of the pending count, `least` and one past the highest
-  // nonce of a send open in this process on the chain and the account, kept
-  // open, chosen under the lock of the nonces. A read of the pending count
-  // that fails is made again every POLL_SECONDS, the run's end between two
-  // tries; the pause is taken outside the lock, which is one for every chain
-  // and account of the process.
-  async chooseNonce(least) {
+  // The largest of the pending count, the count at the block least() names
+  // (where it names one), `lowest` and one past the highest nonce of a send
+  // open in this process on the chain and the account, kept open, chosen
+  // under the lock of the nonces. A read of a count that fails, or that a
+  // replica answers for a block it does not hold, is made again every
+  // POLL_SECONDS, the run's end between two tries; the pause is taken
+  // outside the lock, which is one for every chain and account of the
+  // process.
+  async chooseNonce(lowest) {
     const account = await this.account();
     for (;;) {
       this.ensureRunning();
       const nonce = await underNonceLock(async () => {
-        let pending;
+        const block = this.least();
+        let counts;
         try {
-          pending = await this.reads.count(account, 'pending');
+          counts = [await this.reads.count(account, 'pending'), block === null ? 0 : await this.reads.count(account, block)];
         } catch (error) {
           return null;
         }
         const held = OPEN.get(this.key()) || new Set();
         OPEN.set(this.key(), held);
-        const chosen = Math.max(pending, least, ...[...held].map((n) => n + 1));
+        const chosen = Math.max(...counts, lowest, ...[...held].map((n) => n + 1));
         held.add(chosen);
         return chosen;
       });
@@ -504,8 +523,7 @@ export class Sender {
     }
     const opened = { nonce: null, gas, call, signed: hash ? [[hash, null, null]] : [], handedAt: this.clock.now(), rehandedAt: null, unseen: !hash };
     if (opened.unseen) {
-      const head = await this.reads.head();
-      opened.unseenFrom = head;
+      opened.unseenFrom = await this.reads.block();
     }
     return opened;
   }
@@ -523,10 +541,13 @@ export class Sender {
     return null;
   }
 
-  // The reason a mined send reverted, read by replaying its call at its block.
-  async reason(send, receipt) {
+  // The reason a send mined in `block` reverted, read by replaying its call
+  // at that block, again while the replica that answers does not hold it
+  // (ChainReads.at).
+  async reason(send, block) {
     try {
-      await this.provider.call({ from: await this.account(), ...(await send.build()), blockTag: Number(BigInt(receipt.blockNumber)) });
+      const call = { from: await this.account(), ...(await send.build()) };
+      await this.reads.at(block, (number) => this.provider.call({ ...call, blockTag: number }));
     } catch (reverted) {
       if (reverted.code === 'CALL_EXCEPTION') return providerMessage(reverted);
       return `its reason was not read: ${providerMessage(reverted)}`;
@@ -550,13 +571,15 @@ export class Sender {
       const found = await this.receiptOf(opened);
       if (found) {
         const [hash, receipt] = found;
+        const block = Number(BigInt(receipt.blockNumber));
+        this.decided(block);
         if (Number(BigInt(receipt.status)) === 1) return { receipt, effect: null, transactionHash: hash };
-        throw new SendReverted(send.what, await this.reason(send, receipt), hash);
+        throw new SendReverted(send.what, await this.reason(send, block), hash);
       }
       const now = this.clock.now();
       let head = null;
       try {
-        head = await this.reads.head();
+        head = await this.reads.block();
       } catch (error) {
         head = null;
       }
@@ -627,6 +650,7 @@ export class Sender {
       }
       return 'lost';
     }
+    this.decided(block);
     return { receipt: null, effect, transactionHash: this.lastHash(opened) };
   }
 
@@ -641,7 +665,10 @@ export class Sender {
     } catch (error) {
       return null;
     }
-    if (effect !== null && effect !== undefined && effect !== false) return { receipt: null, effect, transactionHash: null };
+    if (effect !== null && effect !== undefined && effect !== false) {
+      this.decided(block);
+      return { receipt: null, effect, transactionHash: null };
+    }
     if (head.timestamp >= opened.unseenFrom.timestamp + UNSEEN_SECONDS && block >= opened.unseenFrom.number) {
       throw new Error(`${send.what}: the wallet gave neither a transaction hash nor a refusal, and nothing of it stands on chain after ${UNSEEN_SECONDS} s: look at the wallet's list of transactions and at listRequests() before another run.`);
     }

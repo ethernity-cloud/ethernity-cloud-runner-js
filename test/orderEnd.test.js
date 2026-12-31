@@ -22,14 +22,15 @@ import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { CHAIN, NODE, at, judgedLive, newKeys, orderOf } from './helpers/orderWorld.js';
-import { KEY, POX, WALLET } from './helpers/runnerWorld.js';
+import { KEY, NAMED, POX, WALLET } from './helpers/runnerWorld.js';
 import { placeOrder, resultOrder, startOrder } from './helpers/poxModels.js';
 import { CAT } from './helpers/kubo.js';
-import { rpcError } from './helpers/chainStandIn.js';
+import { Revert, rpcError } from './helpers/chainStandIn.js';
 import { storedOf, taskKey } from './helpers/resultStandIn.js';
 import {
-  CAME_BACK, CAME_BACK_LESS, CANCEL_AFTER_SECONDS, END_NODE_ANSWER, EXPIRY_OFF, FILE_NOT_SERVED, IS_CANCELED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE,
-  NoNodeError, ORDER_WAIT_TOLD_SECONDS, READS_FAILING_SECONDS, RequestError, TOO_NEAR_BOOKED, TOO_NEAR_CANCELLED, VALIDATORS_JUDGE, VERDICT_HELD, WAIT_ANSWERS, WAIT_FAILING
+  CAME_BACK, CAME_BACK_LESS, CANCEL_AFTER_SECONDS, CANCEL_ATTEMPTS, CHAIN_POLL_SECONDS, END_NODE_ANSWER, EXPIRY_OFF, FILE_NOT_SERVED, IS_CANCELED,
+  KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE, NoNodeError, ORDER_WAIT_TOLD_SECONDS, READS_FAILING_SECONDS, RequestError, STATUS_REFUSED, TOO_NEAR_BOOKED,
+  TOO_NEAR_CANCELLED, VALIDATORS_JUDGE, VERDICT_HELD, WAIT_ANSWERS, WAIT_FAILING
 } from '../runner.js';
 import { CAP_BELOW_BASE_FEE } from '../sends.js';
 import { LOG_RANGE_BLOCKS } from '../utils.js';
@@ -806,6 +807,205 @@ test('attachTask of an order a LIVE verdict ends while it waits, or ended before
     assert.ok(w.clock.now() - w.pox.state.verdicts[orderId][1] <= 10);
     assert.deepEqual(sent(w), []);
   }
+});
+
+// ---- what follows a send is read with the send in it ----
+
+// The lines of `w` that tell a send that was refused.
+const refusals = (w) => w.events.map(([message]) => message).filter((message) => message.includes(' was refused ('));
+
+test('attachTask of an order too near, the reads after each of its sends answered by a replica a block behind it: the request is cancelled, its whole escrow is told, and no text names the rejected order as placed', async (t) => {
+  for (const behind of [1, 3, 6, 10, 16]) {
+    const { w, requestId, orderId } = await attachable(t, { placedAgo: 2600 });
+    const replica = w.chain.behindSends(WALLET, behind);
+    const error = await w.runner.attachTask(orderId).catch((e) => e);
+    assert.ok(error instanceof NoNodeError, `${behind}: ${error && error.message}`);
+    assert.equal(error.message, TOO_NEAR_CANCELLED(orderId, requestId, CAME_BACK), String(behind));
+    assert.deepEqual(sent(w).map(([name]) => name), ['rejectOrder', '_cancelDORequest'], String(behind));
+    const request = w.pox.state.requests[requestId];
+    assert.deepEqual([request.status, request.escrow, w.pox.state.ledger[WALLET.toLowerCase()]], [2, 0n, ATTACHED_ESCROW], String(behind));
+    assert.deepEqual(refusals(w), [], String(behind));
+    assert.equal(replica.answered, behind);
+  }
+});
+
+// The cancels of `w` whose gas estimate and its replay a replica answers on
+// the state before the runner's last send, the first `count` of them: the
+// PoX's refusal of a request that is BOOKED. Answers the times of the test's
+// clock at which a cancel was estimated.
+const cancelsRefused = (w, count) => {
+  const replica = w.chain.behindSends(WALLET, 0);
+  replica.passesOn = true;
+  const index = w.chain.replicas.indexOf(replica);
+  const { selector } = w.pox.iface.getFunction('_cancelDORequest');
+  const estimated = [];
+  const answer = w.chain.answer.bind(w.chain);
+  w.chain.answer = (method, params, asked) => {
+    const cancels = ['eth_estimateGas', 'eth_call'].includes(method) && String(params[0].data).startsWith(selector);
+    if (method === 'eth_estimateGas' && cancels) estimated.push(w.clock.now());
+    return answer(method, params, cancels && estimated.length <= count ? index : asked);
+  };
+  return estimated;
+};
+
+test('a cancel refused over the status of a request that reads AVAILABLE is sent again CHAIN_POLL_SECONDS later and lands, CANCEL_ATTEMPTS times in all; refused each time it ends with the PoX\'s reason, the request AVAILABLE and no order named as placed', async (t) => {
+  assert.equal(CANCEL_ATTEMPTS, 3);
+  for (let refused = 0; refused <= CANCEL_ATTEMPTS; refused += 1) {
+    const { w, requestId, orderId } = await attachable(t, { placedAgo: 2600 });
+    const estimated = cancelsRefused(w, refused);
+    const error = await w.runner.attachTask(orderId).catch((e) => e);
+    assert.equal(estimated.length, Math.min(refused + 1, CANCEL_ATTEMPTS));
+    for (let i = 1; i < estimated.length; i += 1) assert.ok(estimated[i] - estimated[i - 1] >= CHAIN_POLL_SECONDS, `${estimated}`);
+    assert.ok(error instanceof RequestError, error && error.message);
+    if (refused < CANCEL_ATTEMPTS) {
+      assert.ok(error instanceof NoNodeError, error.message);
+      assert.equal(error.message, TOO_NEAR_CANCELLED(orderId, requestId, CAME_BACK));
+      assert.deepEqual(sent(w).map(([name]) => name), ['rejectOrder', '_cancelDORequest']);
+      assert.deepEqual([w.pox.state.requests[requestId].status, w.pox.state.ledger[WALLET.toLowerCase()]], [2, ATTACHED_ESCROW]);
+    } else {
+      assert.ok(!(error instanceof NoNodeError));
+      assert.equal(error.message, `The cancel of request ${requestId} was refused (execution reverted: ${STATUS_REFUSED}).`);
+      assert.deepEqual(sent(w).map(([name]) => name), ['rejectOrder']);
+      assert.deepEqual([w.pox.state.requests[requestId].status, w.pox.state.requests[requestId].escrow], [0, ATTACHED_ESCROW]);
+    }
+  }
+});
+
+test('a cancel the PoX refuses for a reason other than the request\'s status is sent once and ends with that reason', async (t) => {
+  const { w, requestId, orderId } = await attachable(t, { placedAgo: 2600 });
+  let asked = 0;
+  w.pox.sends._cancelDORequest = () => {
+    asked += 1;
+    throw new Revert('request escrowed by another implementation');
+  };
+  const error = await w.runner.attachTask(orderId).catch((e) => e);
+  assert.ok(error instanceof RequestError && !(error instanceof NoNodeError));
+  assert.equal(error.message, `The cancel of request ${requestId} was refused (execution reverted: request escrowed by another implementation).`);
+  assert.equal(asked, 2, 'one estimate and its replay');
+});
+
+test('an order another node places between the rejection and the cancel is the one named, with the reads after the rejection answered by a replica a block behind it; placed in the rejection\'s own block, no cancel is sent', async (t) => {
+  for (const behind of [0, 3, 6, 10]) {
+    for (const sameBlock of [false, true]) {
+      const { w, requestId, orderId } = await attachable(t, { placedAgo: 2600 });
+      w.chain.behindSends(WALLET, behind);
+      if (sameBlock) {
+        // The placement follows the rejection's execution in its block.
+        const { rejectOrder } = w.pox.sends;
+        let armed = false;
+        w.chain.aheadOf('rejectOrder', () => { armed = true; });
+        w.pox.sends.rejectOrder = (s, args, ctx) => {
+          rejectOrder(s, args, ctx);
+          if (!armed) return;
+          armed = false;
+          placeOrder(w.pox, requestId, OTHER, ctx.timestamp);
+        };
+      } else {
+        before(w, '_cancelDORequest', (ctx) => placeOrder(w.pox, requestId, OTHER, ctx.timestamp));
+      }
+      const error = await w.runner.attachTask(orderId).catch((e) => e);
+      const placed = w.pox.state.orders.length - 1;
+      assert.notEqual(placed, orderId);
+      assert.ok(error instanceof RequestError && !(error instanceof NoNodeError), `${behind} ${sameBlock}: ${error && error.message}`);
+      assert.equal(error.message, TOO_NEAR_BOOKED(orderId, requestId, placed, 'attachTask'), `${behind} ${sameBlock}`);
+      assert.deepEqual(sent(w).map(([name]) => name), sameBlock ? ['rejectOrder'] : ['rejectOrder', '_cancelDORequest'], `${behind} ${sameBlock}`);
+      assert.equal(w.pox.state.requests[requestId].status, 1);
+    }
+  }
+});
+
+test('terminateOrder, ledgerBalance, withdraw and cancelRequest called right after a send of the runner\'s read it, whichever replica answers', async (t) => {
+  for (const behind of [1, 3, 6]) {
+    const { w } = await endOf(t);
+    w.pox.state.ledger[WALLET.toLowerCase()] = 100n;
+    w.chain.mine();
+    w.chain.behindSends(WALLET, behind);
+    // A termination that landed is not sent again.
+    assert.equal(await w.runner.terminateOrder(0), true);
+    assert.equal(await w.runner.terminateOrder(0), true, String(behind));
+    assert.deepEqual(sent(w).map(([name]) => name), ['terminateOrder']);
+    // A withdrawal that landed has left the balance, and the next takes the rest.
+    assert.equal(await w.runner.withdraw(30n), 30n);
+    assert.equal(await w.runner.ledgerBalance(), 70n, String(behind));
+    assert.equal(await w.runner.withdraw(), 70n, String(behind));
+    assert.equal(await w.runner.withdraw(), 0n, String(behind));
+    // What a cancel returned is in the balance the withdrawal reads.
+    const now = headTime(w);
+    w.pox.state.requests.push({
+      owner: WALLET.toLowerCase(), hours: 1, status: 0, escrow: 10n ** 18n, taken: 0n, createdAt: now, createdBlock: w.chain.head, session: false,
+      pinned: null, order: null, strings: ['', '', '', ''], arguments: []
+    });
+    w.chain.mine();
+    assert.equal(await w.runner.cancelRequest(1), true);
+    assert.equal(await w.runner.withdraw(), 10n ** 18n, String(behind));
+    assert.equal(await w.runner.cancelRequest(1), true);
+    assert.deepEqual(sent(w).map(([name]) => name), ['terminateOrder', 'withdraw', 'withdraw', '_cancelDORequest', 'withdraw']);
+    assert.deepEqual(refusals(w), []);
+  }
+});
+
+test('the settlement reclaim answers holds the reclaim, whichever replica answers', async (t) => {
+  for (const behind of [1, 2, 4, 8]) {
+    const { w } = await endOf(t);
+    w.pox.state.endTerms[2] = 1200;
+    Object.assign(w.pox.state.orders[0], { status: 2, resultAt: headTime(w), resultBlock: w.chain.head });
+    const { reclaim } = w.pox.sends;
+    w.pox.sends.reclaim = (s, args, ctx) => {
+      reclaim(s, args, ctx);
+      ctx.model(NAMED.reader).state.settlements[0] = [0, 0n, 0n, 0n, 10n ** 18n, 5];
+    };
+    await jump(w, 1300);
+    w.chain.behindSends(WALLET, behind);
+    const settled = await w.runner.reclaim(0);
+    assert.deepEqual([settled.outcome, settled.refundWei], [5, 10n ** 18n], String(behind));
+    assert.deepEqual(sent(w).map(([name]) => name), ['reclaim']);
+  }
+});
+
+test('one notice and one expiry end an order, the reads after each answered by a replica a block behind it', async (t) => {
+  for (const behind of [3, 14, 30]) {
+    const { w, record } = await endOf(t, 1000000n);
+    w.chain.behindSends(WALLET, behind);
+    const result = await w.runner.getResultFromOrder(record);
+    assert.deepEqual(sent(w).map(([name]) => name), ['notice', 'expire'], String(behind));
+    assert.ok(sent(w).every(([, , time]) => time !== null));
+    assert.deepEqual(refusals(w), [], String(behind));
+    assert.equal(result.outcome, 3);
+  }
+});
+
+test('a notice that stands is looked for again where a replica answers its logs empty, and is sent again only where none of those answers holds it', async (t) => {
+  // How many of the queries of the notice's logs after its landing are
+  // answered empty.
+  for (const empty of [1, 4]) {
+    const { w, record } = await endOf(t, 1000000n);
+    const noticed = w.pox.iface.getEvent('OrderNoticed').topicHash;
+    const answer = w.chain.answer.bind(w.chain);
+    let left = empty;
+    w.chain.answer = (method, params, index) => {
+      const given = answer(method, params, index);
+      if (method !== 'eth_getLogs' || params[0].topics[0] !== noticed || !given.length || left === 0) return given;
+      left -= 1;
+      return [];
+    };
+    assert.equal((await w.runner.getResultFromOrder(record)).outcome, 3);
+    assert.equal(left, 0);
+    assert.deepEqual(sent(w).map(([name]) => name), ['notice', 'expire'], String(empty));
+    assert.deepEqual(refusals(w), [], String(empty));
+  }
+  // A reorganization of the chain drops the notice that landed.
+  const { w, record } = await endOf(t, 1000000n);
+  const noticed = w.pox.iface.getEvent('OrderNoticed').topicHash;
+  const [order] = w.pox.state.orders;
+  let dropped = false;
+  w.clock.waits.push(() => {
+    if (dropped || !order.noticedAt) return;
+    dropped = true;
+    order.noticedAt = 0;
+    for (const block of w.chain.blocks) block.logs = block.logs.filter((log) => log.topics[0] !== noticed);
+  });
+  assert.equal((await w.runner.getResultFromOrder(record)).outcome, 3);
+  assert.deepEqual(sent(w).map(([name]) => name), ['notice', 'notice', 'expire']);
 });
 
 // ---- a read that reverts ----

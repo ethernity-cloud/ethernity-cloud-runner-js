@@ -21,6 +21,7 @@ import { at, judgedLive } from './helpers/orderWorld.js';
 import { storedOf } from './helpers/resultStandIn.js';
 import { OPTIONS, RESOURCES, CODE, worldOrSkip } from './helpers/flowWorld.js';
 import { KEY, SECURELOCK, TOKEN, WALLET, parameterSet } from './helpers/runnerWorld.js';
+import { rpcError } from './helpers/chainStandIn.js';
 import { hexToBytes } from '../suite2Crypto.js';
 import { closeRow } from '../sessionRows.js';
 import {
@@ -248,6 +249,39 @@ test('with less than an hour of the order left the close tells no bill, and noth
   assert.equal(await w.session.close(false), null);
   assert.equal(w.inputRows().length, 1, 'no second close row');
   assert.match(texts(w), /takes no close row \(its status is 2\): nothing was sent/);
+});
+
+test('close() and terminate() called again right after their send send nothing more and tell the bill and what a termination pays once, the reads after it a replica\'s a block behind it or failing', async (t) => {
+  for (const behind of [1, 3, 6]) {
+    const w = await closing(t, { hours: 2 });
+    if (!w) return;
+    w.chain.behindSends(WALLET, behind);
+    assert.equal(await w.session.close(false), null);
+    assert.equal(await w.session.close(false), null);
+    assert.deepEqual(w.chain.sentNames(), ['addInput'], String(behind));
+    assert.equal(w.events.filter(([message]) => message === CLOSE_BILLS(w.sr.orderId, 2)).length, 1, String(behind));
+    assert.equal(w.order().sessionStatus, 2);
+    assert.equal(await w.session.terminate(false), null);
+    assert.equal(await w.session.isRunning(), false, String(behind));
+    assert.equal(await w.session.terminate(false), null);
+    assert.deepEqual(w.chain.sentNames(), ['addInput', 'terminateOrder'], String(behind));
+    assert.equal(w.events.filter(([message]) => message === TERMINATE_PAYS).length, 1, String(behind));
+    assert.ok(!w.events.some(([message]) => message.includes('was refused')), String(behind));
+  }
+  // The read of the session's state made for the second terminate() fails:
+  // the state held is older than the termination and decides nothing.
+  const w = await closing(t);
+  await w.session.terminate(false);
+  assert.equal(w.session.state.terminatedAt, 0);
+  const { selector } = w.pox.iface.getFunction('sessionOf');
+  const answer = w.chain.answer.bind(w.chain);
+  w.chain.answer = (method, params, index) => {
+    if (method === 'eth_call' && String(params[0].data).startsWith(selector)) throw rpcError(-32005, 'the node is out of its request quota');
+    return answer(method, params, index);
+  };
+  assert.equal(await w.session.terminate(false), null);
+  assert.equal(w.events.filter(([message]) => message === TERMINATE_PAYS).length, 1);
+  assert.deepEqual(w.chain.sentNames(), ['terminateOrder']);
 });
 
 test('a session that uses its rows up is terminated by its close, and its result counts the answers that reached the chain', async (t) => {

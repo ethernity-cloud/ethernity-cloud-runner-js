@@ -14,7 +14,7 @@ import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { specOrSkip } from './helpers/litvmSpec.js';
 import { CHALLENGE_CID, NODE, sessionWorld } from './helpers/sessionWorld.js';
-import { IMAGE_CID, KEY, TOKEN, TRUSTEDZONE, ZONE_CID } from './helpers/runnerWorld.js';
+import { IMAGE_CID, KEY, TOKEN, TRUSTEDZONE, WALLET, ZONE_CID } from './helpers/runnerWorld.js';
 import { placeOrder } from './helpers/poxModels.js';
 import { Revert } from './helpers/chainStandIn.js';
 import { storedOf } from './helpers/resultStandIn.js';
@@ -434,6 +434,27 @@ test('an order too near whose cancel a placement overtakes ends attachSession wi
   assert.ok(error instanceof RequestError && !(error instanceof NoNodeError));
   assert.equal(error.message, TOO_NEAR_BOOKED(id, 0, placed, 'attachSession'));
   assert.deepEqual(w.chain.sentNames(), ['rejectOrder', '_cancelDORequest']);
+});
+
+test('attachSession whose reads after its send are a replica\'s a block behind it approves its order once and gives the handle its approval time, and of an order too near cancels the request with its whole escrow told', async (t) => {
+  for (const behind of [1, 3, 6, 10]) {
+    const w = await attaching(t, { status: 0 });
+    if (!w) return;
+    const id = w.sr.orderId;
+    w.chain.behindSends(WALLET, behind);
+    const session = await w.fresh.attachSession(id);
+    assert.deepEqual(w.chain.sentNames(), ['_approveOrder'], String(behind));
+    assert.equal(session.approvedAt, w.pox.state.orders[id].approvedAt);
+    assert.ok(!w.fresh.events.some(([message]) => message.includes(' was refused (')), String(behind));
+
+    const near = await tooNear(t);
+    near.chain.behindSends(WALLET, behind);
+    const error = await near.fresh.attachSession(id).catch((e) => e);
+    assert.ok(error instanceof NoNodeError, `${behind}: ${error && error.message}`);
+    assert.equal(error.message, TOO_NEAR_CANCELLED(id, 0, CAME_BACK), String(behind));
+    assert.deepEqual(near.chain.sentNames(), ['rejectOrder', '_cancelDORequest'], String(behind));
+    assert.equal(near.pox.state.ledger[WALLET.toLowerCase()], 10n ** 18n);
+  }
 });
 
 test('attachSession without the keys of its request names the call that serves it: cancelRequest of an order OPEN, none of an order that has ended', async (t) => {

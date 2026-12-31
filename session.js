@@ -375,10 +375,17 @@ export class EthernityCloudSession {
 
   /** Reads the session at one block and gives the outputs of the rows held:
       its state and its rows one read at a time, a caller while a read is in
-      flight given what that read found (_rowsRead); then the outputs of the
-      rows held, one giving at a time (_giving). */
+      flight given what that read found (_rowsRead), made again every
+      CHAIN_POLL_SECONDS of the runner's clock while the state held is of a
+      block before the one the runner's newest send was decided at
+      (_stateHeld); then the outputs of the rows held, one giving at a time
+      (_giving). */
   async read() {
     await this._rowsRead();
+    while (this.state && !this._stateHeld() && !this.runner.closed) {
+      await this.runner.clock.sleep(CHAIN_POLL_SECONDS);
+      await this._rowsRead();
+    }
     await this._giving();
   }
 
@@ -1095,14 +1102,22 @@ export class EthernityCloudSession {
     return sent.then(() => (wait ? this._summaryOnce() : null));
   }
 
+  // The state of the handle's last read that stood, where the block the
+  // runner's newest send was decided at does not lie past its own
+  // (ChainReads.least); null otherwise, and without one.
+  _stateHeld() {
+    const { state } = this;
+    return state && state.block >= (this.runner.chainReads().least() ?? 0) ? state : null;
+  }
+
   // Whether the order is PROCESSING and not terminated at the block of the
-  // handle's last read that stood (getOrderStatus at that block, the state's
+  // state held (_stateHeld; getOrderStatus at that block, the state's
   // terminatedAt); without one, both read at the head. A read that fails is
   // made again (runner.polled).
   async _runningUnterminated() {
     const reads = this.runner.chainReads();
     const pox = this.record.poxContract.getContract();
-    const { state } = this;
+    const state = this._stateHeld();
     const [status, terminatedAt] = await this.runner.polled(async () => {
       const block = state ? state.block : (await reads.head()).number;
       return [
@@ -1188,17 +1203,17 @@ export class EthernityCloudSession {
 
   // The lowest input row of the session read as an input that no output row
   // answers and that landed before the input cutoff, where an output row of
-  // the rows bought is left for it, at the block of the last read:
-  // { position, seconds, blocks, limit }, limit its figures at a termination
-  // (_inputLimit), seconds the chain time from its reference to the read's
-  // head time, 0 where the reference is not past yet, blocks the blocks from
-  // its input row's block to the read's. The reference is the
-  // later of its row's block time and the run's start (sessionOf's
-  // startedAt) plus the seconds of the order's run allowance
+  // the rows bought is left for it, at the block of the state held
+  // (_stateHeld; null without one): { position, seconds, blocks, limit },
+  // limit its figures at a termination (_inputLimit), seconds the chain time
+  // from its reference to the read's head time, 0 where the reference is not
+  // past yet, blocks the blocks from its input row's block to the read's.
+  // The reference is the later of its row's block time and the run's start
+  // (sessionOf's startedAt) plus the seconds of the order's run allowance
   // (runner.runAllowance), which stands for the run's block of the result
   // (result-fields.json v6.limits.input.termination); null for none.
   async _openInput() {
-    const { state } = this;
+    const state = this._stateHeld();
     if (!state || !this.start || state.outputs >= state.admitted) return null;
     const unanswered = new Set(this._unanswered());
     const reads = this.runner.chainReads();

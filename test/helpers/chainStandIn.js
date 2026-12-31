@@ -44,7 +44,9 @@ export class TestClock {
 // `frozen`; `emptyLogs`, a log query answered empty; `emptyRanges`, a log
 // query over more than one block answered empty; `logsOf`, where set, the
 // answer of a log query of the logs it found; `hidesPool`, a pending count
-// that leaves the pool out.
+// that leaves the pool out; `passesOn`, a call at a block past its top
+// answered on the state of its top, in place of the error of a block it does
+// not hold.
 export class Replica {
   constructor() {
     this.lag = 0;
@@ -53,8 +55,13 @@ export class Replica {
     this.emptyRanges = false;
     this.logsOf = null;
     this.hidesPool = false;
+    this.passesOn = false;
   }
 }
+
+// The reads behindSends has a replica behind answer: every one but a
+// receipt's and a transaction's.
+const BEHIND_READS = new Set(['eth_getBlockByNumber', 'eth_blockNumber', 'eth_call', 'eth_estimateGas', 'eth_getLogs', 'eth_getTransactionCount']);
 
 export class Chain {
   constructor(clock, chainId = 8995, baseFee = null) {
@@ -80,6 +87,9 @@ export class Chain {
     // each run once at the start of that block, before its transactions.
     this.actions = [];
     this.hiddenTransactions = false;
+    // A function of each block made that holds a transaction, given its
+    // number and its receipts.
+    this.mined = () => {};
     // Seconds between the blocks the clock makes; null for none.
     this.every = null;
     this.lastAuto = clock.now();
@@ -186,7 +196,38 @@ export class Chain {
         }
       }
       this.snapshot(logs, receipts);
+      if (receipts.length) this.mined(number, receipts);
     }
+  }
+
+  // Makes `count` blocks at the clock's time that hold no transaction and no
+  // log, each of the state of the block before it.
+  idle(count) {
+    const last = this.blocks[this.head];
+    const timestamp = Math.floor(this.clock.now());
+    for (let i = 0; i < count; i += 1) this.blocks.push({ ...last, timestamp, logs: [], receipts: [] });
+  }
+
+  // From each block that mines a transaction of `sender` on, the next
+  // `count` reads (BEHIND_READS) are answered by a replica that holds the
+  // block before it and no later one. Answers that replica, whose `answered`
+  // counts them.
+  behindSends(sender, count) {
+    const replica = Object.assign(new Replica(), { answered: 0 });
+    const index = this.replicas.push(replica) - 1;
+    let left = 0;
+    this.mined = (block, receipts) => {
+      if (!receipts.some((receipt) => receipt.from === sender.toLowerCase())) return;
+      replica.frozen = block - 1;
+      left = count;
+    };
+    this.route = (method) => {
+      if (left === 0 || !BEHIND_READS.has(method)) return 0;
+      left -= 1;
+      replica.answered += 1;
+      return index;
+    };
+    return replica;
   }
 
   // Puts a transaction another program sent for `sender` in the pool, at the
@@ -291,11 +332,11 @@ export class Chain {
       }
       case 'eth_call': {
         const number = blockOf(params[1]);
-        if (number > top) throw rpcError(-32000, 'header not found');
-        return this.callAt(params[0], number);
+        if (number > top && !replica.passesOn) throw rpcError(-32000, 'header not found');
+        return this.callAt(params[0], Math.min(number, top));
       }
       case 'eth_estimateGas': {
-        this.callAt(params[0], top, true);
+        this.callAt(params[0], top, top === this.head);
         return '0x186a0';
       }
       case 'eth_getTransactionCount': {
@@ -338,7 +379,8 @@ export class Chain {
   }
 
   // A call at block `number`, on the state of that block; `live` on the
-  // state that the next block starts from.
+  // state that the next block starts from. An estimate is one on the state
+  // the replica that answers holds: the live one of a replica at the head.
   callAt(call, number, live = false) {
     const saved = new Map([...this.models].map(([address, model]) => [address, model.state]));
     if (!live) {

@@ -13,6 +13,10 @@
 //   orderResultAt(orderId).blockNumber where its time is not 0 (with the time
 //   0 the order holds no result, whatever the block). No log, or more than
 //   one, is no answer (ChainReads.logAt throws NotHeld).
+// - After a send: no head is answered below the newest block at which a send
+//   of the program's own was decided (ChainReads.head, `least`; sends.Sender,
+//   `decided`). Where the replica that answers holds less, that block itself
+//   is asked for, as any block a replica does not hold is.
 // - What was read stays: a count or an order's status below one already read
 //   is a replica behind and is dropped (Highest).
 // - Time is the chain's: the timestamp of B.
@@ -150,13 +154,15 @@ const hex = (n) => `0x${BigInt(n).toString(16)}`;
 
 // The reads of one chain through `provider`, with `clock` for the waits
 // between tries; `ended()` answers whether the run they are made for has
-// ended, after which nothing is read again. `highest` is the number of the
-// highest head they read, null before one.
+// ended, after which nothing is read again; `least()` the number of the block
+// no head they answer lies below (head), null for none. `highest` is the
+// number of the highest head they read, null before one.
 export class ChainReads {
-  constructor(provider, clock = new Clock(), ended = () => false) {
+  constructor(provider, clock = new Clock(), ended = () => false, least = () => null) {
     this.provider = provider;
     this.clock = clock;
     this.ended = ended;
+    this.least = least;
     this.highest = null;
   }
 
@@ -184,15 +190,21 @@ export class ChainReads {
     };
   }
 
-  head() {
-    return this.block('latest');
+  // The newest block, not below least(): where the replica that answers holds
+  // none at or past that block, the block least() names, asked for again
+  // while the replica that answers does not hold it (at), then NotHeld.
+  async head() {
+    const newest = await this.block();
+    const least = this.least();
+    return least === null || newest.number >= least ? newest : this.at(least, (number) => this.block(number));
   }
 
-  // The block a lost send is judged at: `depth` blocks below the head, or
-  // the finalized block for the depth 'finalized'.
+  // The block a lost send is judged at: `depth` blocks below the newest
+  // block a replica answers, or the finalized block for the depth
+  // 'finalized'.
   async judged(depth) {
     if (depth === 'finalized') return (await this.block('finalized')).number;
-    return Math.max(0, (await this.head()).number - Number(depth));
+    return Math.max(0, (await this.block()).number - Number(depth));
   }
 
   // `read(block)`, made again at the same block while the replica that
