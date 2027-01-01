@@ -1629,7 +1629,9 @@ class EthernityCloudRunner extends EventTarget {
   // nobody and leaves its request AVAILABLE again with its whole escrow. A
   // rejection that is refused is told. Neither end decides what follows: the
   // caller reads the order and its request again, at a head not below the
-  // block the rejection was mined or refused at (chainReads).
+  // block the rejection was mined or refused at (chainReads). A rejection
+  // the wallet's user refuses (SendRefused, byWallet) is thrown: it ends the
+  // call, and the order and its request stand as they are.
   async reject(orderId) {
     const pox = this.pox.getContract();
     const reads = this.chainReads();
@@ -1640,7 +1642,7 @@ class EthernityCloudRunner extends EventTarget {
         effect: async (block) => Number(await reads.call(block, pox, 'settlementOutcome', orderId)) === OUTCOME_REJECTED
       });
     } catch (refused) {
-      if (!(refused instanceof SendRefused || refused instanceof SendReverted)) throw refused;
+      if (!(refused instanceof SendRefused || refused instanceof SendReverted) || refused.byWallet) throw refused;
       this.dispatchECEvent(`The rejection of order ${orderId} was refused (${refused.reason}).`);
     }
   }
@@ -1648,13 +1650,14 @@ class EthernityCloudRunner extends EventTarget {
   // The end of attachSession() and attachTask() (`call`, the call that
   // serves another order of the request) over the OPEN order `orderId` of
   // request `requestId`, whose end lies too near to run (tooLate): the order
-  // is rejected (reject). settlementOutcome of the order, the status of its
-  // request and the order that books it (orderOfDORequest) are then read at
-  // one block, the head read first, which is not below the block the
-  // rejection was mined or refused at (chainReads). An outcome other than
-  // OUTCOME_REJECTED is an order that is not rejected: nothing is cancelled
-  // and null is answered, so that its status decides; OUTCOME_REJECTED is a
-  // rejection that stands, whoever sent it. The request is then cancelled
+  // is rejected (reject, which ends the call where the wallet's user refuses
+  // it). settlementOutcome of the order, the status of its request and the
+  // order that books it (orderOfDORequest) are then read at one block, the
+  // head read first, which is not below the block the rejection was mined or
+  // refused at (chainReads). An outcome other than OUTCOME_REJECTED is an
+  // order that is not rejected: nothing is cancelled and null is answered
+  // CHAIN_POLL_SECONDS later, so that its status decides; OUTCOME_REJECTED is
+  // a rejection that stands, whoever sent it. The request is then cancelled
   // where it is AVAILABLE (cancelAvailable), and not where it is CANCELED:
   // NoNodeError (TOO_NEAR_CANCELLED, with what came back of its escrow).
   // Where it is BOOKED at that block, or a node's placement booked it before
@@ -1676,7 +1679,10 @@ class EthernityCloudRunner extends EventTarget {
         }
         return read;
       });
-      if (outcome !== OUTCOME_REJECTED) return null;
+      if (outcome !== OUTCOME_REJECTED) {
+        await this.clock.sleep(CHAIN_POLL_SECONDS);
+        return null;
+      }
       if (status === REQUEST_BOOKED) return new RequestError(TOO_NEAR_BOOKED(orderId, requestId, placed, call), requestId, orderId);
       const came = status === REQUEST_CANCELED ? (await this.canceled(reads, block, requestId)).came : await this.cancelAvailable(requestId);
       if (came !== null) return new NoNodeError(TOO_NEAR_CANCELLED(orderId, requestId, came), requestId, orderId);
@@ -1725,8 +1731,9 @@ class EthernityCloudRunner extends EventTarget {
   // approved (_approveOrder, its effect orderApprovedAt not 0) while its
   // end, orderPlacedAt plus the request's duration, lies at least its start
   // time-out (orderDeclared's third value) and APPROVAL_MARGIN_SECONDS ahead
-  // of the block's time; otherwise it is rejected, and the wait for a node
-  // goes on (waitForOrder) from that time, which ends where the request is
+  // of the block's time; otherwise it is rejected (reject, which ends the
+  // call where the wallet's user refuses it), and the wait for a node goes
+  // on (waitForOrder) from that time, which ends where the request is
   // CANCELED. Before the approval, the rejection and the end of a request
   // CANCELED the request is held to this run's challenge (heldToRequest):
   // where its id names another request, the wait goes on for the request
@@ -1825,7 +1832,8 @@ class EthernityCloudRunner extends EventTarget {
   // cancel: no cancel is sent then, and what came back of its escrow is told
   // (canceled, IS_CANCELED). RequestError for a request whose order is
   // running (terminateOrder ends it, not this call) or has ended, and after
-  // CANCEL_ATTEMPTS placements; chainReads.ReadReverted, the PoX's reason,
+  // CANCEL_ATTEMPTS placements; the SendRefused, byWallet, of a rejection
+  // the wallet's user refuses; chainReads.ReadReverted, the PoX's reason,
   // for an id the PoX does not hold. Nothing is sent where the request's
   // state refuses.
   async cancelRequest(id) {
@@ -2055,15 +2063,16 @@ class EthernityCloudRunner extends EventTarget {
   // request cancelled (rejectedTooNear: NoNodeError, TOO_NEAR_CANCELLED;
   // RequestError, TOO_NEAR_BOOKED, where a node's order booked the request
   // before the cancel; where the rejection does not stand, approveTask as
-  // for any order); a PROCESSING or ended order's result is read
-  // (getResultFromOrder), and answered. The call is the runner's run in
-  // progress, as a run() is. TypeError for a target of another form; an
+  // for any order; the SendRefused, byWallet, of a rejection the wallet's
+  // user refuses, nothing cancelled); a PROCESSING or ended order's result
+  // is read (getResultFromOrder), and answered. The call is the runner's run
+  // in progress, as a run() is. TypeError for a target of another form; an
   // Error for an order or a request of another wallet; RequestError for a
   // request CANCELED already (IS_CANCELED, with what came back of its
   // escrow); chainReads.ReadReverted, the PoX's reason, for an id it does
-  // not hold. An error once the run has begun leaves the
-  // runner's status ECStatus.ERROR and is dispatched once (handleError), and
-  // is thrown as it is.
+  // not hold. An error once the run has begun leaves the runner's status
+  // ECStatus.ERROR and is dispatched once (handleError), and is thrown as it
+  // is.
   async attachTask(target) {
     const byRequest = target !== null && typeof target === 'object';
     const id = byRequest ? target.request : target;
@@ -3611,11 +3620,12 @@ class EthernityCloudRunner extends EventTarget {
    * handle; where its end lies too near to run, it is rejected and its
    * request cancelled (rejectedTooNear: NoNodeError, TOO_NEAR_CANCELLED;
    * RequestError, TOO_NEAR_BOOKED, where a node's order booked the request
-   * before the cancel), and its status decides where the rejection does not
-   * stand. With `approve` false an OPEN order is neither approved nor
-   * rejected, nothing is sent for it, NOT_APPROVED is told at WARNING and the
-   * handle is made: it sends nothing while the order holds no approval time
-   * (session.WAITS_FOR_APPROVAL; once the order has ended so,
+   * before the cancel; SendRefused, byWallet, where the wallet's user refuses
+   * the rejection, nothing cancelled), and its status decides where the
+   * rejection does not stand. With `approve` false an OPEN order is neither
+   * approved nor rejected, nothing is sent for it, NOT_APPROVED is told at
+   * WARNING and the handle is made: it sends nothing while the order holds no
+   * approval time (session.WAITS_FOR_APPROVAL; once the order has ended so,
    * endedUnapproved). Where the last read of the order's status
    * held it PROCESSING, session.CLOSE_BILLS is told at WARNING once the
    * handle is made. The handle reads the order's figures at a block not
@@ -3667,15 +3677,17 @@ class EthernityCloudRunner extends EventTarget {
   // time (`Order <order> is approved.` told). Neither OPEN nor PROCESSING
   // with no approval time ends the call (endedUnapproved). An OPEN order
   // whose end lies too near to run (tooLate) is rejected and its request
-  // cancelled (rejectedTooNear), and where the rejection does not stand its
-  // status decides at the next read. Any other OPEN order has its request
-  // held to the challenge the attach read (heldToRequest: a request whose id
-  // names another challenge ends the call with its RequestError), and is
-  // approved (_approveOrder, its effect orderApprovedAt not 0): an approval
-  // refused or reverted (SendRefused, SendReverted) is told and decides
-  // nothing, and the order is read again CHAIN_POLL_SECONDS later on the
-  // runner's clock; an approval the fee ceiling refuses (FeeCeilingError) is
-  // told and tried again CHAIN_POLL_SECONDS later.
+  // cancelled (rejectedTooNear); where the rejection does not stand its
+  // status decides at the next read, CHAIN_POLL_SECONDS later, and a
+  // rejection the wallet's user refuses ends the call with its SendRefused
+  // (byWallet). Any other OPEN order has its request held to the challenge
+  // the attach read (heldToRequest: a request whose id names another
+  // challenge ends the call with its RequestError), and is approved
+  // (_approveOrder, its effect orderApprovedAt not 0): an approval refused
+  // or reverted (SendRefused, SendReverted) is told and decides nothing, and
+  // the order is read again CHAIN_POLL_SECONDS later on the runner's clock;
+  // an approval the fee ceiling refuses (FeeCeilingError) is told and tried
+  // again CHAIN_POLL_SECONDS later.
   async approveAttached(reads, record) {
     const pox = this.pox.getContract();
     const { orderId, doRequestId: id } = record;

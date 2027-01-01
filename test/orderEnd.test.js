@@ -27,6 +27,7 @@ import { CHAIN, NODE, at, judgedLive, newKeys, orderOf } from './helpers/orderWo
 import { KEY, NAMED, POX, WALLET } from './helpers/runnerWorld.js';
 import { placeOrder, resultOrder, startOrder } from './helpers/poxModels.js';
 import { CAT } from './helpers/kubo.js';
+import { askingWallet } from './helpers/askingWallet.js';
 import { Revert, rpcError } from './helpers/chainStandIn.js';
 import { storedOf, taskKey } from './helpers/resultStandIn.js';
 import {
@@ -35,7 +36,7 @@ import {
   STATUS_REFUSED, TOO_NEAR_BOOKED, TOO_NEAR_CANCELLED, VALIDATORS_JUDGE, VERDICT_HELD, WAIT_ANSWERS, WAIT_FAILING
 } from '../runner.js';
 import { REQUEST_AVAILABLE, REQUEST_CANCELED } from '../requestTerms.js';
-import { CAP_BELOW_BASE_FEE } from '../sends.js';
+import { CAP_BELOW_BASE_FEE, SendRefused } from '../sends.js';
 import { LOG_RANGE_BLOCKS } from '../utils.js';
 import { ECLog, ECStatus } from '../enums.js';
 import { ReadReverted } from '../chainReads.js';
@@ -683,6 +684,41 @@ test('attachTask of an order too near whose rejection is refused because another
   assert.deepEqual(sent(w).map(([name]) => name), ['rejectOrder']);
   assert.equal(w.pox.state.requests[requestId].status, 1);
   assert.ok(!w.events.some(([message]) => message.includes('ends too near to run: it is rejected')));
+});
+
+test('attachTask of an order too near whose rejection the wallet\'s user refuses asks the wallet once and ends with that refusal: the order stays OPEN, its request booked with its escrow', async (t) => {
+  for (const byRequest of [false, true]) {
+    const { w, requestId, orderId } = await attachable(t, { placedAgo: 2600 });
+    const wallet = askingWallet(w, w.runner, ['rejectOrder']);
+    const error = await w.runner.attachTask(byRequest ? { request: requestId } : orderId).catch((e) => e);
+    assert.ok(error instanceof SendRefused, error && error.message);
+    assert.equal(error.message, `The rejection of order ${orderId}: the transaction was not taken (the wallet refused it). Nothing was sent.`);
+    assert.deepEqual([error.byWallet, error.cause], [true, wallet.refusals[0]]);
+    assert.deepEqual(wallet.asked, ['rejectOrder']);
+    assert.deepEqual(sent(w), []);
+    const request = w.pox.state.requests[requestId];
+    assert.deepEqual([w.pox.state.orders[orderId].status, request.status, request.escrow], [0, 1, ATTACHED_ESCROW]);
+    assert.equal(w.runner.getStatus(), ECStatus.ERROR);
+  }
+});
+
+test('attachTask of an order too near whose rejection a node refuses sends it again CHAIN_POLL_SECONDS later while the order stays OPEN', async (t) => {
+  const { w, requestId, orderId } = await attachable(t, { placedAgo: 2600 });
+  // The first three rejections handed over are refused by the node, which
+  // takes the fourth.
+  const handed = [];
+  w.chain.sendHooks.push((hash, before, tx) => {
+    if (w.pox.iface.parseTransaction({ data: tx.data }).name !== 'rejectOrder') return null;
+    handed.push(w.clock.now());
+    if (handed.length <= 3) throw rpcError(-32000, 'insufficient funds for gas * price + value');
+    return null;
+  });
+  const error = await w.runner.attachTask(orderId).catch((e) => e);
+  assert.ok(error instanceof NoNodeError, error && error.message);
+  assert.equal(handed.length, 4);
+  for (let i = 1; i < handed.length; i += 1) assert.ok(handed[i] - handed[i - 1] >= CHAIN_POLL_SECONDS, `${handed}`);
+  assert.deepEqual([w.pox.state.orders[orderId].outcome, w.pox.state.requests[requestId].status], [4, 2]);
+  assert.equal(w.pox.state.ledger[WALLET.toLowerCase()], ATTACHED_ESCROW);
 });
 
 test('attachTask of an order too near whose cancel a placement overtakes ends with TOO_NEAR_BOOKED naming the order placed, and no NoNodeError', async (t) => {

@@ -21,7 +21,7 @@ import {
   NO_STORAGE, NoNodeError, RECOVER, RECOVER_TASK, RequestError, UNAPPROVED_CANCELED, WAS_CANCELLED
 } from '../runner.js';
 import { CLAIMS_ON, LARGE_FILE, STILL_OPEN, TermsRefused, imageKey } from '../requestTerms.js';
-import { SendReverted } from '../sends.js';
+import { SendRefused, SendReverted } from '../sends.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 import { entrySealed } from '../entrySeal.js';
 import { AT_BLOCK_ATTEMPTS, NotHeld, challengeOf } from '../chainReads.js';
@@ -33,6 +33,7 @@ import { Revert } from './helpers/chainStandIn.js';
 import { storedOf, taskKey } from './helpers/resultStandIn.js';
 import { COMPOSE_CID, IMAGE_CID, NAMED, POX, SECURELOCK, TOKEN, TRUSTEDZONE, WALLET, parameterSet, runnerWorld } from './helpers/runnerWorld.js';
 import { API, CAT } from './helpers/kubo.js';
+import { askingWallet } from './helpers/askingWallet.js';
 import { CODE, ETHER, NODE, OPTIONS, OTHER_NODE, RESOURCES, flowWorld, runOf, worldOrSkip } from './helpers/flowWorld.js';
 import { counting, signWithNonce } from './helpers/nonceSigner.js';
 import { specOrSkip } from './helpers/litvmSpec.js';
@@ -512,6 +513,33 @@ test('an order whose end is too near is rejected and the request waits for anoth
   assert.equal(w.pox.state.orders[0].outcome, 4);
   assert.equal(w.pox.state.orders[1].status, 2);
   assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2', 'rejectOrder', '_approveOrder']);
+});
+
+test('a run whose wallet\'s user refuses the rejection of an order too near ends with that refusal after one ask, its request named; cancelRequest, its rejection refused, ends with it as well: the order stays OPEN, its request booked with its escrow', async (t) => {
+  const w = await worldOrSkip(t, { place: false });
+  if (!w) return;
+  const wallet = askingWallet(w, w.runner, ['rejectOrder']);
+  w.clock.waits.push(() => {
+    if (!w.pox.state.requests.length || w.placed.length) return;
+    w.placed.push(0);
+    // The order declares a start time-out of the request's whole hour.
+    w.chain.actions.push((ctx) => placeOrder(w.pox, 0, NODE, ctx.timestamp, 3600));
+  });
+  const refused = 'The rejection of order 0: the transaction was not taken (the wallet refused it). Nothing was sent.';
+  const ended = await runOf(w);
+  assert.ok(ended instanceof RequestError, ended && ended.message);
+  assert.equal(ended.message, `${refused} Request 0 holds its escrow: ${RECOVER_TASK}`);
+  assert.deepEqual([ended.doRequestId, ended.orderId], [0, 0]);
+  assert.ok(ended.cause instanceof SendRefused && ended.cause.byWallet);
+  assert.deepEqual(wallet.asked, ['approve', 'addDORequestV2', 'rejectOrder']);
+
+  const error = await w.runner.cancelRequest(0).catch((e) => e);
+  assert.ok(error instanceof SendRefused, error && error.message);
+  assert.equal(error.message, refused);
+  assert.deepEqual([error.byWallet, error.cause], [true, wallet.refusals[1]]);
+  assert.deepEqual(wallet.asked, ['approve', 'addDORequestV2', 'rejectOrder', 'rejectOrder']);
+  assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2']);
+  assert.deepEqual([w.pox.state.orders[0].status, w.pox.state.requests[0].status, w.pox.state.requests[0].escrow], [0, 1, ESCROW]);
 });
 
 // The start time-out of the orders the tests place, in seconds

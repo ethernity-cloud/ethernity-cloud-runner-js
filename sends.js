@@ -41,10 +41,10 @@
 //    eth_getTransactionByHash once a node answers; until then the receipt and
 //    the effect alone decide.
 // 3. Not taken, and only then an error of the send (SendRefused): the
-//    wallet's own refusal (ACTION_REJECTED), an estimate that reverts at the
-//    head too, the fee ceiling (FeeCeilingError), a hand-over no node
-//    received (a refused connection, a name that does not resolve, an HTTP
-//    429), a node's answer to the first hand-over that names its own
+//    wallet's own refusal (ACTION_REJECTED, byWallet true), an estimate that
+//    reverts at the head too, the fee ceiling (FeeCeilingError), a hand-over
+//    no node received (a refused connection, a name that does not resolve,
+//    an HTTP 429), a node's answer to the first hand-over that names its own
 //    refusal (told as HANDOVER_REFUSED). Answers that the nonce is used or
 //    the transaction known (NOT_REFUSED) are no refusal: the node may have
 //    mined these very bytes. A nonce held in the pool by another transaction
@@ -121,13 +121,16 @@ export const HANDOVER_REFUSED = (what, message) => `${what}: the node refused th
 export const CAP_BELOW_BASE_FEE = (baseFee, cap) => `the network's base fee of ${baseFee} wei is above the order's cap of ${cap} wei`;
 export const CAP_NO_BASE_FEE = (cap) => `no base fee of the newest block was read to hold to the order's cap of ${cap} wei`;
 
-// A send no node took: nothing of it is on chain.
+// A send no node took: nothing of it is on chain. `walletError`: the error
+// of a wallet whose user refused the transaction (ACTION_REJECTED), its
+// `cause`; `byWallet` tells such a refusal from every other.
 export class SendRefused extends Error {
-  constructor(what, reason) {
-    super(`${what}: the transaction was not taken (${reason}). Nothing was sent.`);
+  constructor(what, reason, walletError = null) {
+    super(`${what}: the transaction was not taken (${reason}). Nothing was sent.`, walletError === null ? undefined : { cause: walletError });
     this.name = 'SendRefused';
     this.what = what;
     this.reason = reason;
+    this.byWallet = walletError !== null;
   }
 }
 
@@ -517,7 +520,7 @@ export class Sender {
         ? await this.signer.sendUncheckedTransaction(tx)
         : (await this.signer.sendTransaction(tx)).hash;
     } catch (error) {
-      if (error && error.code === 'ACTION_REJECTED') throw new SendRefused(send.what, 'the wallet refused it');
+      if (error && error.code === 'ACTION_REJECTED') throw new SendRefused(send.what, 'the wallet refused it', error);
       if (untaken(error)) throw new SendRefused(send.what, `no node received it (${providerMessage(error)})`);
       hash = (error && error.info && error.info.sendTransactionHash) || null;
     }

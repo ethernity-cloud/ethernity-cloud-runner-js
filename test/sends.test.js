@@ -9,7 +9,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
-import { Chain, Replica, TestClock, revertError, rpcError } from './helpers/chainStandIn.js';
+import { Chain, Replica, Revert, TestClock, revertError, rpcError } from './helpers/chainStandIn.js';
 import { poxModel, tokenModel } from './helpers/poxModels.js';
 import { POX_ABI } from '../contract/abi/poxAbi.js';
 import { TOKEN_ABI } from '../contract/abi/tokenAbi.js';
@@ -750,6 +750,14 @@ test('a browser wallet\'s refusal is no send: no request', async () => {
   await assert.rejects(w.sender.send(add(w)), (e) => e instanceof SendRefused && e.reason === 'the wallet refused it');
   assert.deepEqual(w.chain.sent, []);
   assert.equal(requests(w), 0);
+});
+
+test('a refusal of the wallet\'s user is told apart from every other: byWallet true and the wallet\'s error its cause, and false with no cause where the call reverts', async () => {
+  const refused = world({ signer: browserWallet('refuse') });
+  await assert.rejects(refused.sender.send(add(refused)), (e) => e.byWallet === true && e.cause.code === 'ACTION_REJECTED' && e.cause.message === 'user rejected action');
+  const reverts = world({ signer: browserWallet('hash') });
+  reverts.chain.model(POX).sends.addDORequestV2 = () => { throw new Revert('token transfer failed'); };
+  await assert.rejects(reverts.sender.send(add(reverts)), (e) => e instanceof SendRefused && e.byWallet === false && e.cause === undefined);
 });
 
 test('a browser wallet\'s hash through sendUncheckedTransaction is followed to its receipt: one request', async () => {
