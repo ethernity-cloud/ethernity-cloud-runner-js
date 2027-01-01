@@ -5,10 +5,12 @@
 // under, the newest first and then the name's list from its first; its
 // handles the order's input rows; an OPEN order approved, or not with
 // approve false, and no other order; an order that ended unapproved, too
-// near its end, or approved by another send; the call that serves a request
-// whose keys are not held; the bill told of an order that is PROCESSING; the
-// sessions the wallet's listed requests name. The chain is the stand-in
-// (test/helpers/sessionWorld.js), its registry key-set.json's.
+// near its end (its rejection refused by the wallet's user or by a node, its
+// request's cancel by the fee ceiling), or approved by another send; the
+// call that serves a request whose keys are not held; the bill told of an
+// order that is PROCESSING; the sessions the wallet's listed requests name.
+// The chain is the stand-in (test/helpers/sessionWorld.js), its registry
+// key-set.json's.
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';

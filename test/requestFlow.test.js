@@ -6,11 +6,12 @@
 // inside the PoX first, the faucet, the token's approval for the whole
 // escrow), the add, the wait for a node by orderOfDORequest and its cancel in
 // chain time, the approval while the order's end lies far enough ahead and
-// the rejection otherwise; an order its node rejected, and a request that is
-// CANCELED, with what is told of its escrow; the reads that follow each send
-// of the run, answered by a replica a block behind it. What follows the
-// approval is a later step's: the wait for the result and its reading stand
-// in for themselves here.
+// the rejection otherwise; a rejection the wallet's user refuses, and a
+// cancel the fee ceiling refuses, with what stands of the request; an order
+// its node rejected, and a request that is CANCELED, with what is told of its
+// escrow; the reads that follow each send of the run, answered by a replica a
+// block behind it. What follows the approval is a later step's: the wait for
+// the result and its reading stand in for themselves here.
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
@@ -1067,6 +1068,42 @@ test('cancelRequest of a request a node books between the rejection and the canc
   assert.deepEqual(w.pox.state.orders.map((o) => o.outcome), [4, 4]);
   assert.equal(w.pox.state.requests[0].status, 2);
   assert.deepEqual(w.chain.sentNames().slice(-3), ['rejectOrder', 'rejectOrder', '_cancelDORequest']);
+});
+
+test('cancelRequest whose third rejection leaves the request AVAILABLE reads it once more and cancels it; booked by another order after each of the three, it rejects no fourth and ends saying so', async (t) => {
+  for (const again of [2, 3]) {
+    const w = await worldOrSkip(t);
+    if (!w) return;
+    assert.equal(await placedOnly(w), null);
+    // A node places another order in the block of each of the first `again`
+    // rejections, after it.
+    let rejections = 0;
+    const { rejectOrder } = w.pox.sends;
+    w.chain.mined = () => { rejections = w.pox.state.orders.filter((order) => order.outcome === 4).length; };
+    w.pox.sends.rejectOrder = (s, args, ctx) => {
+      rejectOrder(s, args, ctx);
+      if (ctx.gasPrice !== null && rejections < again) placeOrder(w.pox, 0, OTHER_NODE, ctx.timestamp);
+    };
+    const answered = await w.runner.cancelRequest(0).catch((e) => e);
+    const names = w.chain.sentNames().slice(-4).filter((name) => ['rejectOrder', '_cancelDORequest'].includes(name));
+    const [request] = w.pox.state.requests;
+    if (again === 2) {
+      assert.equal(answered, true, answered && answered.message);
+      assert.deepEqual(names, ['rejectOrder', 'rejectOrder', 'rejectOrder', '_cancelDORequest']);
+      assert.deepEqual([request.status, w.pox.state.ledger[WALLET.toLowerCase()]], [2, ESCROW]);
+      assert.deepEqual(w.pox.state.orders.map((order) => order.outcome), [4, 4, 4]);
+    } else {
+      assert.ok(answered instanceof RequestError, String(answered));
+      assert.equal(answered.message, 'Request 0 was booked by a node each of 3 times it was to be cancelled: cancelRequest again.');
+      assert.deepEqual([answered.doRequestId, answered.orderId], [0, null]);
+      assert.deepEqual(names, ['rejectOrder', 'rejectOrder', 'rejectOrder']);
+      assert.deepEqual([request.status, request.escrow, request.order], [1, ESCROW, 3]);
+      // The next call cancels it.
+      w.pox.sends.rejectOrder = rejectOrder;
+      assert.equal(await w.runner.cancelRequest(0), true);
+      assert.equal(w.pox.state.requests[0].status, 2);
+    }
+  }
 });
 
 // The order of request 0, OPEN on the world `w`, its start time-out passed,

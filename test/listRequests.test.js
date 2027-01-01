@@ -15,9 +15,11 @@ import EthernityCloudRunner, { LIST_REQUESTS_EXTRA_HOURS } from '../runner.js';
 import { ECAddress } from '../enums.js';
 import { ORDER_CANCELED, ORDER_OPEN, REQUEST_AVAILABLE, REQUEST_BOOKED, REQUEST_CANCELED } from '../requestTerms.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
+import { AT_BLOCK_ATTEMPTS, AT_BLOCK_RETRY_SECONDS, NotHeld } from '../chainReads.js';
+import { READ_ATTEMPTS, READ_RETRY_MS } from '../utils.js';
 import { pointerCid } from '../ipfs.js';
 import { placeOrder } from './helpers/poxModels.js';
-import { PARAMS, POX, WALLET } from './helpers/runnerWorld.js';
+import { PARAMS, POX, SECURELOCK, WALLET } from './helpers/runnerWorld.js';
 import { NODE, flowWorld, runOf } from './helpers/flowWorld.js';
 import { specOrSkip } from './helpers/litvmSpec.js';
 
@@ -205,6 +207,34 @@ test('a replica behind by less than the reading depth lists every request', asyn
   let turn = 0;
   w.chain.route = () => turn++ % 2;
   assert.deepEqual((await listed(w, { hours: 1 })).map((e) => e.doRequestId), [0, 1]);
+});
+
+test('a call that does not wait ends where no node holds the block of the runner\'s last send in the five tries of a read, 2 s apart: listRequests() and listSessions() with NotHeld, and quoteTask(), which makes them three times, with that error its cause; the same call made again answers once a node holds the block', async (t) => {
+  const w = await listingWorld(t);
+  if (!w) return;
+  await run(w);
+  later(w, 60);
+  assert.equal(await w.runner.cancelRequest(0), true);
+  const tries = (AT_BLOCK_ATTEMPTS - 1) * AT_BLOCK_RETRY_SECONDS;
+  assert.equal(tries, 8);
+  const calls = [
+    ['listRequests', () => w.runner.listRequests({ hours: 1 }), tries, (e) => e],
+    ['listSessions', () => w.runner.listSessions({ hours: 1 }), tries, (e) => e],
+    ['quoteTask', () => w.runner.quoteTask(null, SECURELOCK, {}), READ_ATTEMPTS * tries + ((READ_ATTEMPTS - 1) * READ_RETRY_MS) / 1000, (e) => e.cause]
+  ];
+  // Every node stands at the block before the cancel's.
+  for (const replica of w.chain.replicas) replica.frozen = w.runner.decidedBlock - 1;
+  for (const [name, call, seconds, notHeldOf] of calls) {
+    const from = w.clock.now();
+    const error = await call().catch((e) => e);
+    assert.ok(error instanceof Error && notHeldOf(error) instanceof NotHeld, `${name}: ${error && error.message}`);
+    assert.equal(w.clock.now() - from, seconds, name);
+    if (name === 'quoteTask') assert.ok(error.message.startsWith(`The PoX ${POX} did not answer the reads of its version, its token and its suites (`), error.message);
+  }
+  for (const replica of w.chain.replicas) replica.frozen = null;
+  assert.deepEqual((await w.runner.listRequests({ hours: 1 })).map((entry) => [entry.doRequestId, entry.status]), [[0, REQUEST_CANCELED]]);
+  assert.deepEqual(await w.runner.listSessions({ hours: 1 }), []);
+  assert.ok((await w.runner.quoteTask(null, SECURELOCK, {})).escrowWei > 0n);
 });
 
 test('hours that are no whole number of 1 or more are refused before any read', async (t) => {

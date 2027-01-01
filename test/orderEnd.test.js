@@ -14,12 +14,13 @@
 // settlement, ledgerBalance, withdraw, reclaim; attachTask, which approves
 // nothing without the keys of its request (naming the call that serves it)
 // or with a file nobody serves, and whose order too near its end is
-// rejected and its request cancelled where the rejection stands; a request
-// its order's node ended by its rejection, and one its data owner cancelled
-// after its own; the result of an order that was rejected; the reads that
-// follow each send of the runner's own, answered by a replica a block behind
-// it; and a read of an id the PoX does not hold, which ends with the PoX's
-// reason.
+// rejected and its request cancelled where the rejection stands, a rejection
+// the wallet's user refuses ending the call and a cancel the fee ceiling
+// refuses ending it with what stands of the request; a request its order's
+// node ended by its rejection, and one its data owner cancelled after its
+// own; the result of an order that was rejected; the reads that follow each
+// send of the runner's own, answered by a replica a block behind it; and a
+// read of an id the PoX does not hold, which ends with the PoX's reason.
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';

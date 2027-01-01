@@ -1841,11 +1841,13 @@ class EthernityCloudRunner extends EventTarget {
   // Cancels request `id` of this wallet, whose escrow returns to its balance
   // inside the PoX: an AVAILABLE request is cancelled; one BOOKED by an OPEN
   // order has the order rejected and is then cancelled, again where a node
-  // placed in between, CANCEL_ATTEMPTS times at most. True once cancelled,
-  // or where it is CANCELED already, by its order's node's rejection as by a
-  // cancel: no cancel is sent then, and what came back of its escrow is told
-  // (canceled, IS_CANCELED). RequestError for a request whose order is
-  // running (terminateOrder ends it, not this call) or has ended, and after
+  // placed in between, CANCEL_ATTEMPTS times at most. After the last of them
+  // the request is read once more: it is cancelled where it is AVAILABLE,
+  // and no further order is rejected. True once cancelled, or where it is
+  // CANCELED already, by its order's node's rejection as by a cancel: no
+  // cancel is sent then, and what came back of its escrow is told (canceled,
+  // IS_CANCELED). RequestError for a request whose order is running
+  // (terminateOrder ends it, not this call) or has ended, and after
   // CANCEL_ATTEMPTS placements; the SendRefused, byWallet, of a rejection
   // the wallet's user refuses; cancelAvailable's FeeCeilingError, naming the
   // request and the order this call rejected, where the fee ceiling refuses
@@ -1857,7 +1859,7 @@ class EthernityCloudRunner extends EventTarget {
     const pox = this.pox.getContract();
     const reads = this.chainReads();
     let rejected = null;
-    for (let attempt = 0; attempt < CANCEL_ATTEMPTS; attempt += 1) {
+    for (let attempt = 0; attempt <= CANCEL_ATTEMPTS; attempt += 1) {
       const head = await this.polled(() => reads.head());
       const status = await this.polled(() => this.requestStatus(reads, head.number, id), reads);
       if (status === REQUEST_CANCELED) {
@@ -1872,8 +1874,10 @@ class EthernityCloudRunner extends EventTarget {
       const orderId = Number(ordered);
       const orderStatus = Number(await this.polled(() => reads.call(head.number, pox, 'getOrderStatus', orderId), reads));
       if (orderStatus === ORDER_OPEN) {
-        await this.reject(orderId);
-        rejected = orderId;
+        if (attempt < CANCEL_ATTEMPTS) {
+          await this.reject(orderId);
+          rejected = orderId;
+        }
         continue;
       }
       if (orderStatus === ORDER_PROCESSING) {
