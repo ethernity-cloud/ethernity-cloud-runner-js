@@ -5,10 +5,11 @@
 // under, the newest first and then the name's list from its first; its
 // handles the order's input rows; an OPEN order approved, or not with
 // approve false, and no other order; an order that ended unapproved, too
-// near its end (its rejection refused by the wallet's user or by a node, its
-// request's cancel by the fee ceiling), or approved by another send; the
-// call that serves a request whose keys are not held; the bill told of an
-// order that is PROCESSING; the sessions the wallet's listed requests name.
+// near its end (its rejection refused by the wallet's user or by a node; its
+// rejection or its request's cancel not sent, for the fee ceiling or the
+// node's answer to its estimate), or approved by another send; the call that
+// serves a request whose keys are not held; the bill told of an order that
+// is PROCESSING; the sessions the wallet's listed requests name.
 // The chain is the stand-in (test/helpers/sessionWorld.js), its registry
 // key-set.json's.
 import { test, after, beforeEach } from 'node:test';
@@ -21,6 +22,7 @@ import { placeOrder } from './helpers/poxModels.js';
 import { askingWallet } from './helpers/askingWallet.js';
 import { Revert, rpcError } from './helpers/chainStandIn.js';
 import { CEILING_SENTENCE, feeRisesAfter, underCeiling } from './helpers/feeCeiling.js';
+import { unsent } from './helpers/unsentSends.js';
 import { storedOf } from './helpers/resultStandIn.js';
 import EthernityCloudRunner, {
   CAME_BACK, CAME_BACK_LESS, CHAIN_POLL_SECONDS, ENDED_STANDS, ENDED_UNAPPROVED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE, NOT_APPROVED, NoNodeError,
@@ -535,6 +537,41 @@ test('an order too near whose cancel the fee ceiling refuses, after the rejectio
   w.fresh.setMaxFeePerGas(100);
   assert.equal(await w.fresh.cancelRequest(0), true);
   assert.deepEqual(standing(), [2, 0n, 10n ** 18n]);
+});
+
+test('an order too near whose rejection, or the cancel after it, is not sent, for the fee ceiling or for the node\'s error answer to its gas estimate, ends attachSession with that reason and what stands of the order and its request; once it is sent, cancelRequest returns the whole escrow', async (t) => {
+  for (const [reason, name] of [['ceiling', 'rejectOrder'], ['node', 'rejectOrder'], ['node', '_cancelDORequest']]) {
+    // An order whose end is too near as the attach reads it, and one whose
+    // approval the ceiling or the node refuses until it is.
+    for (const approvals of name === 'rejectOrder' ? [false, true] : [false]) {
+      const w = await attaching(t, { status: 0 });
+      if (!w) return;
+      const id = w.sr.orderId;
+      const { placedAt } = w.pox.state.orders[id];
+      w.mine(placedAt + (approvals ? 2000 : 2600) - w.clock.now());
+      const send = unsent(w, w.fresh, reason, name);
+      if (approvals && reason === 'node') {
+        w.chain.sendHooks.push((hash, handed, tx) => {
+          if (w.pox.iface.parseTransaction({ data: tx.data }).name === '_approveOrder') throw rpcError(-32000, 'insufficient funds for gas * price + value');
+          return null;
+        });
+      }
+      send.begin();
+      const error = await w.fresh.attachSession(id).catch((e) => e);
+      const rejection = name === 'rejectOrder';
+      send.held(error, rejection ? `The rejection of order ${id}` : 'The cancel of request 0', rejection
+        ? `Order ${id} stands OPEN and books request 0 with its escrow: cancelRequest(0) rejects it and cancels the request ${send.once}.`
+        : `Request 0 stands AVAILABLE with its escrow: cancelRequest(0) cancels it ${send.once}.`, [0, id]);
+      const refusedApprovals = w.fresh.events.filter(([message]) => message.startsWith(`The approval of order ${id} was `));
+      assert.equal(refusedApprovals.length > 10, approvals, `${reason} ${name} ${refusedApprovals.length}`);
+      assert.deepEqual(w.chain.sentNames(), rejection ? [] : ['rejectOrder']);
+      const standing = () => [w.pox.state.orders[id].status, w.pox.state.requests[0].status, w.pox.state.requests[0].escrow, w.pox.state.ledger[WALLET.toLowerCase()] ?? 0n];
+      assert.deepEqual(standing(), [rejection ? 0 : 3, rejection ? 1 : 0, 10n ** 18n, 0n]);
+      send.admit();
+      assert.equal(await w.fresh.cancelRequest(0), true);
+      assert.deepEqual(standing(), [3, 2, 0n, 10n ** 18n]);
+    }
+  }
 });
 
 test('attachSession whose reads after its send are a replica\'s a block behind it approves its order once and gives the handle its approval time, and of an order too near cancels the request with its whole escrow told', async (t) => {

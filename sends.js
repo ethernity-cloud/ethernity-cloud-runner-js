@@ -25,7 +25,8 @@
 //    that carries revert data or whose node's answer names a revert
 //    (chainReads.isRevert): an answer of a block the answering replica does
 //    not hold is none. Another error the node answers to the estimate is
-//    told (ESTIMATE_ANSWERED) and thrown as it is: nothing is sent.
+//    told (ESTIMATE_ANSWERED) and thrown with that text as its
+//    `estimateAnswered`: nothing is sent.
 // 2. Where the program holds the key (a signer with a signingKey), the nonce
 //    is chosen under the one lock of the process's nonces: the larger of the
 //    wallet's pending count and one past the highest nonce of a send open on
@@ -76,9 +77,11 @@
 // 6. The block a send is decided at is given to `decided(block)`: its
 //    receipt's, whether it landed or reverted; without one, the block its
 //    effect was read at; of a send refused because its call reverts, the head
-//    it reverts at. `least()` answers the newest block a send of the runner
-//    was decided at: the head an estimate that reverts is replayed at is not
-//    below it, and the nonce is not below the wallet's count at it.
+//    it reverts at; of one the fee ceiling refuses, the newest block the send
+//    read; of one whose gas estimate the node answers with an error, the head
+//    read before the estimate. `least()` answers the newest block a send of
+//    the runner was decided at: the head an estimate that reverts is replayed
+//    at is not below it, and the nonce is not below the wallet's count at it.
 import { ethers } from 'ethers';
 import { ChainReads, Clock, isRevert, nodeErrorMessage } from './chainReads.js';
 import { ECError } from './enums.js';
@@ -147,7 +150,8 @@ export class SendReverted extends Error {
 
 // A fee above the ceiling of a key the program holds: the send is not made.
 // `doRequestId` and, once known, `orderId` name the request the send was to
-// cancel (runner.cancelAvailable); null of every other send.
+// cancel (runner.cancelAvailable), or whose order `orderId` it was to reject
+// (runner.reject); null of every other send.
 export class FeeCeilingError extends Error {
   constructor(message, doRequestId = null, orderId = null) {
     super(message);
@@ -156,6 +160,12 @@ export class FeeCeilingError extends Error {
     this.orderId = orderId;
   }
 }
+
+// Whether `error` ends a send the contract did not answer and nothing of
+// which was sent: a fee above the ceiling (FeeCeilingError), and an error
+// the node answered to the send's gas estimate (`estimateAnswered`,
+// Sender.estimate).
+export const notSent = (error) => error instanceof FeeCeilingError || Boolean(error && error.estimateAnswered);
 
 // The error of a send or a wait that close() ended: its code is
 // ECError.CLOSED; it names the hash handed over, where one was.
@@ -347,8 +357,9 @@ export class Sender {
   // estimate and its replay revert only where chainReads.isRevert holds: an
   // answer of a block the answering replica does not hold, and an error that
   // carries no node's answer, are none. Another error the node answers to the
-  // estimate is told (ESTIMATE_ANSWERED) and thrown as it is: nothing is
-  // sent.
+  // estimate is told (ESTIMATE_ANSWERED), decided at the head read before the
+  // estimate, and thrown with the text told as its `estimateAnswered`:
+  // nothing is sent.
   async estimate(send, call) {
     const from = await this.account();
     for (;;) {
@@ -366,8 +377,10 @@ export class Sender {
         } catch (estimated) {
           const answered = nodeErrorMessage(estimated);
           if (answered !== null) {
-            this.told(ESTIMATE_ANSWERED(send.what, answered));
-            throw estimated;
+            const estimateAnswered = ESTIMATE_ANSWERED(send.what, answered);
+            this.told(estimateAnswered);
+            this.decided(head);
+            throw Object.assign(estimated, { estimateAnswered });
           }
           if (isRevert(estimated)) {
             try {
@@ -436,11 +449,19 @@ export class Sender {
     return entry;
   }
 
-  // The send signed at a nonce of its own and handed over.
+  // The send signed at a nonce of its own and handed over. One the fee
+  // ceiling refuses (FeeCeilingError) is decided at the newest block read for
+  // it.
   async open(send) {
     const call = await send.build();
     const gas = await this.estimate(send, call);
-    const fee = await this.capped(send, (baseFee) => this.feeFields(baseFee));
+    let fee;
+    try {
+      fee = await this.capped(send, (baseFee) => this.feeFields(baseFee));
+    } catch (refused) {
+      if (refused instanceof FeeCeilingError) this.decided(this.reads.highest);
+      throw refused;
+    }
     let least = 0;
     for (let attempt = 0; attempt < NEXT_NONCE_ATTEMPTS; attempt += 1) {
       this.ensureRunning();

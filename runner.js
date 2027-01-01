@@ -51,7 +51,7 @@ import {
 import {
   CHAIN_POLL_SECONDS, ChainReads, Clock, Highest, NodeError, NotHeld, challengeOf, nodeErrorMessage, requestOf, requestStrings
 } from './chainReads.js';
-import { FeeCeilingError, SendRefused, SendReverted, Sender, runEnded } from './sends.js';
+import { FeeCeilingError, SendRefused, SendReverted, Sender, notSent, runEnded } from './sends.js';
 import {
   CLAIMS_ON, LARGE_FILE, NO_COMMITS, ORDER_CANCELED, ORDER_CLOSED, ORDER_OPEN, ORDER_PROCESSING, QUOTE_PAGE, QUOTE_PAGE_DEFAULT, REQUEST_AVAILABLE,
   REQUEST_BOOKED, REQUEST_CANCELED, STILL_OPEN, TermsReads, TermsRefused, addArguments, addTerms, addedBy, bidOfQuote, blockAtTime, epcUnits, escrowOf,
@@ -183,11 +183,18 @@ export const CANCEL_LOG_READS = 5;
 export const WAS_CANCELLED = (id, came) => `Request ${id} was cancelled; ${came}.`;
 export const IS_CANCELED = (id, came) => `Request ${id} is canceled; ${came}.`;
 export const UNAPPROVED_CANCELED = (order, id, came) => `Order ${order} ended unapproved. ${IS_CANCELED(id, came)}`;
-// The text of the FeeCeilingError a call ends with where the fee ceiling
-// refuses the cancel of request `id`, which reads AVAILABLE after it:
-// `message` the ceiling's own sentence; `call`, whether it names the call
-// that cancels the request, which cancelRequest() itself does not.
-export const CANCEL_FEE_CEILING = (message, id, call = true) => `${message} Request ${id} stands AVAILABLE with its escrow${call ? `: cancelRequest(${id}) cancels it once the ceiling admits the send` : ''}.`;
+// The text of the error a call ends with (unsentError) where the cancel of
+// request `id`, which reads AVAILABLE after it, is not sent, and where the
+// rejection of order `order`, which reads OPEN after it and books request
+// `id`, is not: `message` the sentence that says why, the fee ceiling's own
+// or what is told of the node's error answer to the send's gas estimate
+// (sends.ESTIMATE_ANSWERED); `once`, when the call named gets it sent, by
+// that reason (ONCE_ADMITTED, ONCE_ANSWERED). CANCEL_UNSENT names no call
+// where `once` is null, in cancelRequest() itself.
+export const ONCE_ADMITTED = 'once the ceiling admits the send';
+export const ONCE_ANSWERED = 'once the node answers the estimate';
+export const CANCEL_UNSENT = (message, id, once) => `${message} Request ${id} stands AVAILABLE with its escrow${once === null ? '' : `: cancelRequest(${id}) cancels it ${once}`}.`;
+export const REJECTION_UNSENT = (message, order, id, once) => `${message} Order ${order} stands OPEN and books request ${id} with its escrow: cancelRequest(${id}) rejects it and cancels the request ${once}.`;
 // What attachSession() and attachTask() end with of an OPEN order whose end
 // lies too near to run (tooLate) and whose rejection stands: its request
 // cancelled, NoNodeError (TOO_NEAR_CANCELLED, `came` what came back of its
@@ -243,6 +250,15 @@ export class NoNodeError extends RequestError {
     this.code = ECError.NO_NODE;
   }
 }
+
+// The error a call ends with over a send of its request `id` that was not
+// sent (sends.notSent, `refused`): a FeeCeilingError over the fee ceiling, a
+// RequestError over the node's error answer to the gas estimate, that error
+// its cause; each naming the request and `orderId`, its text `text(message,
+// once)` of the sentence that says why and of ONCE_ADMITTED or ONCE_ANSWERED.
+const unsentError = (refused, text, id, orderId) => (refused instanceof FeeCeilingError
+  ? new FeeCeilingError(text(refused.message, ONCE_ADMITTED), Number(id), orderId)
+  : new RequestError(text(refused.estimateAnswered, ONCE_ANSWERED), Number(id), orderId, { cause: refused }));
 
 // The name of the type of `value`, for a refusal's text.
 const typeName = (value) => {
@@ -1079,11 +1095,11 @@ class EthernityCloudRunner extends EventTarget {
   // The wait for a node (waitForOrder) and the approval of its order
   // (approveTask), answering approveTask's { block, status } of the read at
   // which the order is approved. An error of theirs that names no request (a
-  // RequestError does, and the FeeCeilingError of its cancel) is thrown as a
-  // RequestError of the request, its text ending with what the request
-  // stands at and how its escrow comes back (RECOVER of a session's request,
-  // RECOVER_TASK of a task's); the end close() makes keeps its code,
-  // ECError.CLOSED.
+  // RequestError does, and the FeeCeilingError of its cancel and of its
+  // order's rejection) is thrown as a RequestError of the request, its text
+  // ending with what the request stands at and how its escrow comes back
+  // (RECOVER of a session's request, RECOVER_TASK of a task's); the end
+  // close() makes keeps its code, ECError.CLOSED.
   async untilApproved(record) {
     const recover = record.session ? RECOVER : RECOVER_TASK;
     try {
@@ -1399,8 +1415,9 @@ class EthernityCloudRunner extends EventTarget {
   // what the PoX's reader answered of the AVAILABLE offers when the wait
   // began and at every OFFERS_EVERY-th line after (offersNote). The record
   // holds the order once one is placed; NoNodeError once the request is
-  // cancelled; cancelAvailable's FeeCeilingError, naming the request and the
-  // record's order, where the fee ceiling refuses the cancel.
+  // cancelled; cancelAvailable's error, naming the request and the record's
+  // order, where the cancel is not sent, for the fee ceiling or the node's
+  // answer to its estimate.
   async waitForOrder(record, since = null) {
     this.progress = ECEvent.CREATED;
     const pox = this.pox.getContract();
@@ -1591,17 +1608,17 @@ class EthernityCloudRunner extends EventTarget {
   // landed, and for one its effect alone did, which the end of the request
   // by its order's node gives too, what canceled reads; null where a node's
   // placement booked it first. After a cancel refused or reverted, or not
-  // sent for a fee above the ceiling (FeeCeilingError), the request's status
-  // is read at a head, which is not below the block the cancel was refused
-  // or mined at (chainReads): one that reads CANCELED is answered as
-  // cancelled, with what came back of it (canceled), told (IS_CANCELED); one
-  // that reads AVAILABLE after a refusal over its status (STATUS_REFUSED)
-  // has the cancel sent again CHAIN_POLL_SECONDS later, CANCEL_ATTEMPTS times
-  // in all; one that reads AVAILABLE above the ceiling ends with a
-  // FeeCeilingError of the request and of `orderId`, the order the caller
-  // names with it (CANCEL_FEE_CEILING, naming the call that cancels the
-  // request unless `call` is false); else RequestError with the refusal's
-  // reason.
+  // sent (sends.notSent: a fee above the ceiling, a node's error answer to
+  // its gas estimate), the request's status is read at a head, which is not
+  // below the block the cancel was refused or mined at (chainReads): one
+  // that reads CANCELED is answered as cancelled, with what came back of it
+  // (canceled), told (IS_CANCELED); one that reads AVAILABLE after a refusal
+  // over its status (STATUS_REFUSED) has the cancel sent again
+  // CHAIN_POLL_SECONDS later, CANCEL_ATTEMPTS times in all; one that reads
+  // AVAILABLE after a cancel not sent ends with the error of the request and
+  // of `orderId`, the order the caller names with it (unsentError,
+  // CANCEL_UNSENT, naming the call that cancels the request unless `call` is
+  // false); else RequestError with the refusal's reason.
   async cancelAvailable(id, { orderId = null, call = true } = {}) {
     const pox = this.pox.getContract();
     const reads = this.chainReads();
@@ -1617,7 +1634,7 @@ class EthernityCloudRunner extends EventTarget {
         this.dispatchECEvent(WAS_CANCELLED(id, came));
         return came;
       } catch (error) {
-        if (!(error instanceof SendRefused || error instanceof SendReverted || error instanceof FeeCeilingError)) throw error;
+        if (!(error instanceof SendRefused || error instanceof SendReverted || notSent(error))) throw error;
         refused = error;
       }
       const head = await this.polled(() => reads.head());
@@ -1628,7 +1645,7 @@ class EthernityCloudRunner extends EventTarget {
         this.dispatchECEvent(IS_CANCELED(id, came));
         return came;
       }
-      if (refused instanceof FeeCeilingError) throw new FeeCeilingError(CANCEL_FEE_CEILING(refused.message, id, call), Number(id), orderId);
+      if (notSent(refused)) throw unsentError(refused, (message, once) => CANCEL_UNSENT(message, id, call ? once : null), id, orderId);
       if (attempt === CANCEL_ATTEMPTS || !String(refused.reason).includes(STATUS_REFUSED)) {
         throw new RequestError(`The cancel of request ${id} was refused (${refused.reason}).`, id, null, { cause: refused });
       }
@@ -1636,34 +1653,58 @@ class EthernityCloudRunner extends EventTarget {
     }
   }
 
-  // Rejects the OPEN order `orderId` (rejectOrder, its effect
-  // settlementOutcome OUTCOME_REJECTED): the data owner's rejection credits
-  // nobody and leaves its request AVAILABLE again with its whole escrow. A
-  // rejection that is refused is told. Neither end decides what follows: the
-  // caller reads the order and its request again, at a head not below the
-  // block the rejection was mined or refused at (chainReads). A rejection
-  // the wallet's user refuses (SendRefused, byWallet) is thrown: it ends the
-  // call, and the order and its request stand as they are.
-  async reject(orderId) {
+  // Rejects the OPEN order `orderId` of request `requestId` (rejectOrder,
+  // its effect settlementOutcome OUTCOME_REJECTED): the data owner's
+  // rejection credits nobody and leaves its request AVAILABLE again with its
+  // whole escrow. A rejection that is refused is told. Neither end decides
+  // what follows: the caller reads the order and its request again, at a
+  // head not below the block the rejection was mined or refused at
+  // (chainReads). A rejection the wallet's user refuses (SendRefused,
+  // byWallet) is thrown: it ends the call, and the order and its request
+  // stand as they are. After a rejection not sent (sends.notSent: a fee above
+  // the ceiling, a node's error answer to its gas estimate) the order's
+  // status, its request's and the order that books it are read at such a
+  // head: an OPEN order that books its request ends the call with the error
+  // of the two (unsentError, REJECTION_UNSENT); any other standing is told,
+  // and the caller goes on as after a rejection that is refused.
+  async reject(orderId, requestId) {
     const pox = this.pox.getContract();
     const reads = this.chainReads();
+    let refused;
     try {
       await this.sender().send({
         what: `The rejection of order ${orderId}`,
         build: () => callOf(pox, 'rejectOrder', orderId),
         effect: async (block) => Number(await reads.call(block, pox, 'settlementOutcome', orderId)) === OUTCOME_REJECTED
       });
-    } catch (refused) {
-      if (!(refused instanceof SendRefused || refused instanceof SendReverted) || refused.byWallet) throw refused;
-      this.dispatchECEvent(`The rejection of order ${orderId} was refused (${refused.reason}).`);
+      return;
+    } catch (error) {
+      if (!(error instanceof SendRefused || error instanceof SendReverted || notSent(error)) || error.byWallet) throw error;
+      refused = error;
     }
+    if (!notSent(refused)) {
+      this.dispatchECEvent(`The rejection of order ${orderId} was refused (${refused.reason}).`);
+      return;
+    }
+    const [block, status, requestStatus, booking] = await this.polled(async () => {
+      const { number } = await reads.head();
+      return [
+        number, Number(await reads.call(number, pox, 'getOrderStatus', orderId)), await this.requestStatus(reads, number, requestId),
+        Number((await reads.call(number, pox, 'orderOfDORequest', requestId))[1])
+      ];
+    });
+    if (status === ORDER_OPEN && requestStatus === REQUEST_BOOKED && booking === Number(orderId)) {
+      throw unsentError(refused, (message, once) => REJECTION_UNSENT(message, orderId, requestId, once), requestId, Number(orderId));
+    }
+    this.dispatchECEvent(`The rejection of order ${orderId} was not sent, and at block ${block} it is no OPEN order of request ${requestId}: its status decides.`);
   }
 
   // The end of attachSession() and attachTask() (`call`, the call that
   // serves another order of the request) over the OPEN order `orderId` of
   // request `requestId`, whose end lies too near to run (tooLate): the order
   // is rejected (reject, which ends the call where the wallet's user refuses
-  // it). settlementOutcome of the order, the status of its request and the
+  // it, and where it is not sent and the order stands OPEN).
+  // settlementOutcome of the order, the status of its request and the
   // order that books it (orderOfDORequest) are then read at one block, the
   // head read first, which is not below the block the rejection was mined or
   // refused at (chainReads). An outcome other than OUTCOME_REJECTED is an
@@ -1676,11 +1717,12 @@ class EthernityCloudRunner extends EventTarget {
   // the cancel (the three are read again), RequestError (TOO_NEAR_BOOKED)
   // naming the order that books it. A rejected order books no request: an
   // answer that names it is a replica's behind, and is asked again. A cancel
-  // the fee ceiling refuses ends the call with cancelAvailable's
-  // FeeCeilingError, naming the request and the order rejected.
+  // that is not sent, for the fee ceiling or the node's answer to its
+  // estimate, ends the call with cancelAvailable's error, naming the request
+  // and the order rejected.
   async rejectedTooNear(reads, orderId, requestId, call) {
     const pox = this.pox.getContract();
-    await this.reject(orderId);
+    await this.reject(orderId, requestId);
     for (;;) {
       const [block, outcome, status, placed] = await this.polled(async () => {
         const { number } = await reads.head();
@@ -1746,12 +1788,13 @@ class EthernityCloudRunner extends EventTarget {
   // end, orderPlacedAt plus the request's duration, lies at least its start
   // time-out (orderDeclared's third value) and APPROVAL_MARGIN_SECONDS ahead
   // of the block's time; otherwise it is rejected (reject, which ends the
-  // call where the wallet's user refuses it), and the wait for a node goes
-  // on (waitForOrder) from that time, which ends where the request is
-  // CANCELED. Before the approval, the rejection and the end of a request
-  // CANCELED the request is held to this run's challenge (heldToRequest):
-  // where its id names another request, the wait goes on for the request
-  // found again. An approval refused or reverted
+  // call where the wallet's user refuses it, and where it is not sent and
+  // the order stands OPEN), and the wait for a node goes on (waitForOrder)
+  // from that time, which ends where the request is CANCELED. Before the
+  // approval, the rejection and the end of a request CANCELED the request is
+  // held to this run's challenge (heldToRequest): where its id names another
+  // request, the wait goes on for the request found again. An approval
+  // refused or reverted
   // (SendRefused, SendReverted) is told and decides nothing, and the order
   // is read again CHAIN_POLL_SECONDS later; an approval the fee ceiling
   // refuses (FeeCeilingError) is told and tried again CHAIN_POLL_SECONDS
@@ -1833,7 +1876,7 @@ class EthernityCloudRunner extends EventTarget {
         continue;
       }
       this.dispatchECEvent(`Order ${orderId} ends at ${end}, too near to run its start time-out of ${startTimeout} s: it is rejected, and the request waits for another node.`, ECLog.WARNING);
-      await this.reject(orderId);
+      await this.reject(orderId, record.doRequestId);
       await waitAgain(head.timestamp, orderId);
     }
   }
@@ -1849,9 +1892,11 @@ class EthernityCloudRunner extends EventTarget {
   // IS_CANCELED). RequestError for a request whose order is running
   // (terminateOrder ends it, not this call) or has ended, and after
   // CANCEL_ATTEMPTS placements; the SendRefused, byWallet, of a rejection
-  // the wallet's user refuses; cancelAvailable's FeeCeilingError, naming the
-  // request and the order this call rejected, where the fee ceiling refuses
-  // the cancel; chainReads.ReadReverted, the PoX's reason, for an id the PoX
+  // the wallet's user refuses; where a send is not made, for the fee ceiling
+  // or the node's answer to its estimate, reject's error of an order that
+  // stands OPEN, naming the request and that order, and cancelAvailable's of
+  // a request that stands AVAILABLE, naming it and the order this call
+  // rejected; chainReads.ReadReverted, the PoX's reason, for an id the PoX
   // does not hold. Nothing is sent where the request's state refuses.
   async cancelRequest(id) {
     await this.resolveNetworkContext();
@@ -1875,7 +1920,7 @@ class EthernityCloudRunner extends EventTarget {
       const orderStatus = Number(await this.polled(() => reads.call(head.number, pox, 'getOrderStatus', orderId), reads));
       if (orderStatus === ORDER_OPEN) {
         if (attempt < CANCEL_ATTEMPTS) {
-          await this.reject(orderId);
+          await this.reject(orderId, id);
           rejected = orderId;
         }
         continue;
@@ -2085,9 +2130,12 @@ class EthernityCloudRunner extends EventTarget {
   // RequestError, TOO_NEAR_BOOKED, where a node's order booked the request
   // before the cancel; where the rejection does not stand, approveTask as
   // for any order; the SendRefused, byWallet, of a rejection the wallet's
-  // user refuses, nothing cancelled); a PROCESSING or ended order's result
-  // is read (getResultFromOrder), and answered. The call is the runner's run
-  // in progress, as a run() is. TypeError for a target of another form; an
+  // user refuses, nothing cancelled; where the rejection or the cancel is not
+  // sent, for the fee ceiling or the node's answer to its estimate, the
+  // error of reject or of cancelAvailable, which names the request and says
+  // what stands); a PROCESSING or ended order's result is read
+  // (getResultFromOrder), and answered. The call is the runner's run in
+  // progress, as a run() is. TypeError for a target of another form; an
   // Error for an order or a request of another wallet; RequestError for a
   // request CANCELED already (IS_CANCELED, with what came back of its
   // escrow); chainReads.ReadReverted, the PoX's reason, for an id it does
@@ -3642,11 +3690,14 @@ class EthernityCloudRunner extends EventTarget {
    * request cancelled (rejectedTooNear: NoNodeError, TOO_NEAR_CANCELLED;
    * RequestError, TOO_NEAR_BOOKED, where a node's order booked the request
    * before the cancel; SendRefused, byWallet, where the wallet's user refuses
-   * the rejection, nothing cancelled), and its status decides where the
-   * rejection does not stand. With `approve` false an OPEN order is neither
-   * approved nor rejected, nothing is sent for it, NOT_APPROVED is told at
-   * WARNING and the handle is made: it sends nothing while the order holds no
-   * approval time (session.WAITS_FOR_APPROVAL; once the order has ended so,
+   * the rejection, nothing cancelled; where the rejection or the cancel is
+   * not sent, for the fee ceiling or the node's answer to its estimate, the
+   * error of reject or of cancelAvailable, which names the request and says
+   * what stands), and its status decides where the rejection does not stand.
+   * With `approve` false an OPEN order is neither approved nor rejected,
+   * nothing is sent for it, NOT_APPROVED is told at WARNING and the handle is
+   * made: it sends nothing while the order holds no approval time
+   * (session.WAITS_FOR_APPROVAL; once the order has ended so,
    * endedUnapproved). Where the last read of the order's status
    * held it PROCESSING, session.CLOSE_BILLS is told at WARNING once the
    * handle is made. The handle reads the order's figures at a block not
@@ -3699,11 +3750,12 @@ class EthernityCloudRunner extends EventTarget {
   // with no approval time ends the call (endedUnapproved). An OPEN order
   // whose end lies too near to run (tooLate) is rejected and its request
   // cancelled (rejectedTooNear); where the rejection does not stand its
-  // status decides at the next read, CHAIN_POLL_SECONDS later, and a
-  // rejection the wallet's user refuses ends the call with its SendRefused
-  // (byWallet). Any other OPEN order has its request held to the challenge
-  // the attach read (heldToRequest: a request whose id names another
-  // challenge ends the call with its RequestError), and is approved
+  // status decides at the next read, CHAIN_POLL_SECONDS later; a rejection
+  // the wallet's user refuses ends the call with its SendRefused (byWallet),
+  // and one that is not sent, the order OPEN, with reject's error. Any other
+  // OPEN order has its request held to the challenge the attach read
+  // (heldToRequest: a request whose id names another challenge ends the call
+  // with its RequestError), and is approved
   // (_approveOrder, its effect orderApprovedAt not 0): an approval refused
   // or reverted (SendRefused, SendReverted) is told and decides nothing, and
   // the order is read again CHAIN_POLL_SECONDS later on the runner's clock;

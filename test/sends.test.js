@@ -15,7 +15,8 @@ import { POX_ABI } from '../contract/abi/poxAbi.js';
 import { TOKEN_ABI } from '../contract/abi/tokenAbi.js';
 import { ChainReads, Highest, NotHeld, requestOf } from '../chainReads.js';
 import {
-  CAP_BELOW_BASE_FEE, CAP_NO_BASE_FEE, CHAIN_STILL, HANDOVER_REFUSED, NO_RECEIPT, POLL_SECONDS, SendRefused, SendReverted, Sender, FeeCeilingError
+  CAP_BELOW_BASE_FEE, CAP_NO_BASE_FEE, CHAIN_STILL, ESTIMATE_ANSWERED, HANDOVER_REFUSED, NO_RECEIPT, POLL_SECONDS, SendRefused, SendReverted, Sender,
+  FeeCeilingError, notSent
 } from '../sends.js';
 import { ECError, networkEntry } from '../enums.js';
 import { cidv1Raw } from '../ipfs.js';
@@ -611,6 +612,41 @@ test('a send gives the block it is decided at: its receipt\'s, landed or reverte
   const { head } = w.chain;
   await assert.rejects(deciding(w, blocks).send(add(w)), (e) => e instanceof SendRefused);
   assert.deepEqual(blocks, [head]);
+});
+
+test('a send not sent gives the block it is decided at, and is told apart from every other end (notSent): above the fee ceiling the newest block read for it, and answered with the node\'s error to its gas estimate the head read before that, the text told its estimateAnswered', async () => {
+  // Above the ceiling: a block is made between the estimate and the read of
+  // the base fee.
+  let w = world();
+  w.entry = { ...w.entry, eip1559: true, maxFeePerGasGwei: 10, priorityFeeGwei: 0 };
+  w.chain.baseFee = 20n * 10n ** 9n;
+  let blocks = [];
+  const answer = w.chain.answer.bind(w.chain);
+  w.chain.answer = (method, params, index) => {
+    const given = answer(method, params, index);
+    if (method === 'eth_estimateGas') w.chain.mine();
+    return given;
+  };
+  const before = w.chain.head;
+  const above = await deciding(w, blocks).send(add(w)).catch((e) => e);
+  assert.ok(above instanceof FeeCeilingError, above.message);
+  assert.deepEqual([blocks, w.chain.head], [[before + 1], before + 1]);
+  // The node's error answer to the estimate.
+  w = world();
+  blocks = [];
+  const { head } = w.chain;
+  const answers = w.chain.answer.bind(w.chain);
+  w.chain.answer = (method, params, index) => {
+    if (method === 'eth_estimateGas') throw rpcError(-32005, 'the node is out of its request quota');
+    return answers(method, params, index);
+  };
+  const send = add(w);
+  const answered = await deciding(w, blocks).send(send).catch((e) => e);
+  assert.deepEqual(blocks, [head]);
+  assert.equal(answered.estimateAnswered, ESTIMATE_ANSWERED(send.what, 'the node is out of its request quota'));
+  assert.deepEqual(w.told, [answered.estimateAnswered]);
+  assert.deepEqual([above, answered, new SendRefused('a', 'b'), new SendReverted('a', 'b', '0x'), new Error('a')].map(notSent), [true, true, false, false, false]);
+  assert.deepEqual(w.chain.sent, []);
 });
 
 test('after a send is decided, an estimate a replica behind it reverts is no refusal, the nonce is not below the wallet\'s count at its block, and a revert\'s reason is read at a replica that holds it', async () => {

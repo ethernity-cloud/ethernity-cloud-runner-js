@@ -15,22 +15,24 @@
 // nothing without the keys of its request (naming the call that serves it)
 // or with a file nobody serves, and whose order too near its end is
 // rejected and its request cancelled where the rejection stands, a rejection
-// the wallet's user refuses ending the call and a cancel the fee ceiling
-// refuses ending it with what stands of the request; a request its order's
-// node ended by its rejection, and one its data owner cancelled after its
-// own; the result of an order that was rejected; the reads that follow each
-// send of the runner's own, answered by a replica a block behind it; and a
-// read of an id the PoX does not hold, which ends with the PoX's reason.
+// the wallet's user refuses ending the call, and a rejection or a cancel
+// that is not sent, for the fee ceiling or the node's answer to its estimate,
+// ending it with what stands of the request; a request its order's node
+// ended by its rejection, and one its data owner cancelled after its own;
+// the result of an order that was rejected; the reads that follow each send
+// of the runner's own, answered by a replica a block behind it; and a read
+// of an id the PoX does not hold, which ends with the PoX's reason.
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
 import { CHAIN, NODE, at, judgedLive, newKeys, orderOf } from './helpers/orderWorld.js';
-import { KEY, NAMED, POX, WALLET } from './helpers/runnerWorld.js';
+import { KEY, NAMED, POX, TOKEN, WALLET } from './helpers/runnerWorld.js';
 import { placeOrder, resultOrder, startOrder } from './helpers/poxModels.js';
 import { CAT } from './helpers/kubo.js';
 import { askingWallet } from './helpers/askingWallet.js';
 import { Revert, rpcError } from './helpers/chainStandIn.js';
 import { CEILING_SENTENCE, feeRises, feeRisesAfter, onceEstimated, underCeiling } from './helpers/feeCeiling.js';
+import { REASONS, unsent } from './helpers/unsentSends.js';
 import { storedOf, taskKey } from './helpers/resultStandIn.js';
 import {
   CAME_BACK, CAME_BACK_LESS, CANCEL_AFTER_SECONDS, CANCEL_ATTEMPTS, CHAIN_POLL_SECONDS, ENDED_STANDS, END_NODE_ANSWER, EXPIRY_OFF, FILE_NOT_SERVED,
@@ -1065,6 +1067,160 @@ test('a request a node booked, or another send cancelled, by the time the fee ce
       else w.chain.sendAs(WALLET, POX, '_cancelDORequest', [requestId]);
       w.chain.mine();
     });
+    const error = await w.runner.attachTask(orderId).catch((e) => e);
+    assert.ok(error instanceof RequestError, error && error.message);
+    assert.equal(error instanceof NoNodeError, then === 'cancelled');
+    assert.equal(error.message, then === 'placed'
+      ? TOO_NEAR_BOOKED(orderId, requestId, w.pox.state.orders.length - 1, 'attachTask')
+      : TOO_NEAR_CANCELLED(orderId, requestId, CAME_BACK));
+    assert.deepEqual(sent(w).map(([name]) => name), ['rejectOrder'], 'the runner sends no cancel');
+  }
+});
+
+// What the error of a send that is not sent (unsentSends.js) says stands: the
+// OPEN order `order` of the request `id` it books, and the request AVAILABLE,
+// each with the call that returns the escrow.
+const openStands = (order, id, once) => `Order ${order} stands OPEN and books request ${id} with its escrow: cancelRequest(${id}) rejects it and cancels the request ${once}.`;
+const availableStands = (id, once) => `Request ${id} stands AVAILABLE with its escrow: cancelRequest(${id}) cancels it ${once}.`;
+
+// Order `orderId` of request `requestId` of `w` as a rejection not sent
+// leaves it, OPEN, the request booked by it with its whole escrow, where
+// `open`, else the request as a cancel not sent leaves it, AVAILABLE with
+// that escrow; then, `send` admitted, cancelRequest() of the request, which
+// returns that escrow.
+const returnedOnceSent = async (w, send, requestId, orderId, open = true) => {
+  const request = () => [w.pox.state.requests[requestId].status, w.pox.state.requests[requestId].escrow, w.pox.state.ledger[WALLET.toLowerCase()] ?? 0n];
+  assert.deepEqual(request(), [open ? 1 : 0, ATTACHED_ESCROW, 0n]);
+  if (open) assert.deepEqual([w.pox.state.requests[requestId].order, w.pox.state.orders[orderId].status], [orderId, 0]);
+  send.admit();
+  assert.equal(await w.runner.cancelRequest(requestId), true);
+  assert.deepEqual(request(), [2, 0n, ATTACHED_ESCROW]);
+  if (open) assert.equal(w.pox.state.orders[orderId].outcome, 4);
+};
+
+test('attachTask of an order too near whose rejection is not sent, for the fee ceiling or for the node\'s error answer to its gas estimate, ends with that reason and what stands, the order OPEN and its request booked with its escrow; once it is sent, cancelRequest returns the whole escrow', async (t) => {
+  for (const reason of REASONS) {
+    for (const byRequest of [false, true]) {
+      const { w, requestId, orderId } = await attachable(t, { placedAgo: 2600 });
+      const send = unsent(w, w.runner, reason, 'rejectOrder');
+      send.begin();
+      const error = await w.runner.attachTask(byRequest ? { request: requestId } : orderId).catch((e) => e);
+      send.held(error, `The rejection of order ${orderId}`, openStands(orderId, requestId, send.once), [requestId, orderId]);
+      assert.deepEqual(sent(w), []);
+      assert.equal(w.runner.getStatus(), ECStatus.ERROR);
+      assert.equal(w.events.filter(([message]) => message === error.message).length, 1);
+      await returnedOnceSent(w, send, requestId, orderId);
+    }
+  }
+});
+
+test('attachTask of an order whose approval the fee ceiling or the node refuses until its end is too near, and whose rejection is then not sent, ends with what stands of the order and its request; once it is sent, cancelRequest returns the whole escrow', async (t) => {
+  for (const reason of REASONS) {
+    // The order's end is too near from 2,100 s after its placement on.
+    const { w, requestId, orderId } = await attachable(t, { placedAgo: 2000 });
+    const send = unsent(w, w.runner, reason, 'rejectOrder');
+    if (reason === 'node') {
+      w.chain.sendHooks.push((hash, before, tx) => {
+        if (w.pox.iface.parseTransaction({ data: tx.data }).name === '_approveOrder') throw rpcError(-32000, 'insufficient funds for gas * price + value');
+        return null;
+      });
+    }
+    send.begin();
+    const error = await w.runner.attachTask(orderId).catch((e) => e);
+    send.held(error, `The rejection of order ${orderId}`, openStands(orderId, requestId, send.once), [requestId, orderId]);
+    const approvals = w.events.filter(([message]) => message.startsWith(`The approval of order ${orderId} was ${reason === 'node' ? 'refused (' : 'not sent: '}`));
+    assert.ok(approvals.length > 10, `${reason}: ${approvals.length}`);
+    assert.ok(headTime(w) > w.pox.state.orders[orderId].placedAt + 2100);
+    assert.deepEqual(sent(w), []);
+    await returnedOnceSent(w, send, requestId, orderId);
+  }
+});
+
+test('a rejection lost to another transaction of its nonce and then not sent again ends attachTask with what stands of the order and its request', async (t) => {
+  for (const reason of REASONS) {
+    const { w, requestId, orderId } = await attachable(t, { placedAgo: 2600 });
+    const send = unsent(w, w.runner, reason, 'rejectOrder');
+    // Another transaction of the wallet is mined at the nonce of the first
+    // rejection handed over, before the node takes it.
+    const handed = [];
+    w.chain.sendHooks.push((hash, before, tx) => {
+      if (w.chain.model(tx.to).iface.parseTransaction({ data: tx.data }).name !== 'rejectOrder') return null;
+      handed.push(tx.nonce);
+      if (handed.length > 1) return null;
+      w.chain.sendAs(WALLET, TOKEN, 'approve', [OTHER, 1n]);
+      w.chain.mine();
+      send.begin();
+      return null;
+    });
+    const error = await w.runner.attachTask(orderId).catch((e) => e);
+    send.held(error, `The rejection of order ${orderId}`, openStands(orderId, requestId, send.once), [requestId, orderId]);
+    assert.equal(handed.length, 1);
+    await returnedOnceSent(w, send, requestId, orderId);
+  }
+});
+
+test('an order another send approved, or its node rejected, by the time its rejection is not sent is not told OPEN: attachTask reads its result, tells what came back, or cancels the request the rejection left AVAILABLE', async (t) => {
+  for (const reason of REASONS) {
+    for (const then of ['approved', 'rejected', 'rejected for nothing']) {
+      const { w, keys, requestId, orderId } = await attachable(t, { placedAgo: 2600 });
+      const { stored, resultTxt, cid } = await storedOf(keys, orderId, CHAIN, POX, { text: 'approved by another' });
+      w.kubo.serve(CAT, cid, resultTxt);
+      postsOnceRunning(w, keys, orderId, stored);
+      w.pox.state.nodeCredit = then === 'rejected' ? NODE_CREDIT : 0n;
+      const send = unsent(w, w.runner, reason, 'rejectOrder', () => {
+        w.chain.sendAs(NODE, POX, then === 'approved' ? '_approveOrder' : 'rejectOrder', [orderId]);
+        w.chain.mine();
+      });
+      send.begin();
+      const ended = await w.runner.attachTask(orderId).catch((e) => e);
+      const name = `${reason} ${then}: ${ended && ended.message}`;
+      const told = w.events.filter(([message]) => /^The rejection of order \d+ was not sent, and at block \d+ it is no OPEN order of request \d+: its status decides\.$/.test(message));
+      assert.equal(told.length, 1, name);
+      if (then === 'approved') {
+        assert.equal(ended.resultValue, 'approved by another', name);
+        assert.deepEqual(sent(w), [], name);
+      } else if (then === 'rejected') {
+        assert.ok(ended instanceof NoNodeError, name);
+        assert.equal(ended.message, TOO_NEAR_CANCELLED(orderId, requestId, CAME_BACK_LESS(orderId, ATTACHED_ESCROW - NODE_CREDIT, NODE_CREDIT)));
+        assert.deepEqual(sent(w), [], name);
+      } else if (reason === 'node') {
+        assert.ok(ended instanceof NoNodeError, name);
+        assert.equal(ended.message, TOO_NEAR_CANCELLED(orderId, requestId, CAME_BACK));
+        assert.deepEqual(sent(w).map(([sentName]) => sentName), ['_cancelDORequest'], name);
+      } else {
+        // The ceiling refuses the cancel as well.
+        send.held(ended, null, availableStands(requestId, send.once), [requestId, orderId]);
+        await returnedOnceSent(w, send, requestId, orderId, false);
+      }
+    }
+  }
+});
+
+test('attachTask whose cancel meets the node\'s error answer to its gas estimate, after its rejection of an order too near, after a wait no node ended, or as the cancel is sent again, ends with that answer and the request AVAILABLE with its whole escrow; once it is sent, cancelRequest returns it', async (t) => {
+  for (const road of ['rejection', 'wait', 'again']) {
+    const { w, requestId, orderId } = await attachable(t, road === 'wait' ? { placed: false } : { placedAgo: 2600 });
+    const estimated = road === 'again' ? cancelsRefused(w, 1) : null;
+    const send = unsent(w, w.runner, 'node', '_cancelDORequest');
+    if (road === 'again') w.clock.waits.push(() => { if (estimated.length === 1) send.begin(); });
+    else send.begin();
+    const error = await w.runner.attachTask(road === 'rejection' ? orderId : { request: requestId }).catch((e) => e);
+    send.held(error, `The cancel of request ${requestId}`, availableStands(requestId, send.once), [requestId, orderId]);
+    assert.deepEqual(sent(w).map(([name]) => name), road === 'wait' ? [] : ['rejectOrder'], road);
+    assert.equal(w.runner.getStatus(), ECStatus.ERROR);
+    assert.equal(w.events.filter(([message]) => message === error.message).length, 1);
+    await returnedOnceSent(w, send, requestId, orderId, false);
+  }
+});
+
+test('a request a node booked, or another send cancelled, by the time the node answers the estimate of its cancel with an error is not told AVAILABLE: attachTask names the order placed, or what came back', async (t) => {
+  for (const then of ['placed', 'cancelled']) {
+    const { w, requestId, orderId } = await attachable(t, { placedAgo: 2600 });
+    const send = unsent(w, w.runner, 'node', '_cancelDORequest', () => {
+      if (then === 'placed') w.chain.actions.push((ctx) => placeOrder(w.pox, requestId, OTHER, ctx.timestamp));
+      else w.chain.sendAs(WALLET, POX, '_cancelDORequest', [requestId]);
+      w.chain.mine();
+    });
+    send.begin();
     const error = await w.runner.attachTask(orderId).catch((e) => e);
     assert.ok(error instanceof RequestError, error && error.message);
     assert.equal(error instanceof NoNodeError, then === 'cancelled');
