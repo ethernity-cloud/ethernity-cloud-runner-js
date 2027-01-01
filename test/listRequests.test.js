@@ -16,11 +16,12 @@ import { readFile } from 'node:fs/promises';
 import { ethers } from 'ethers';
 import EthernityCloudRunner, { LIST_REQUESTS_EXTRA_HOURS } from '../runner.js';
 import { ECAddress } from '../enums.js';
-import { ORDER_CANCELED, ORDER_OPEN, REQUEST_AVAILABLE, REQUEST_BOOKED, REQUEST_CANCELED } from '../requestTerms.js';
+import { ORDER_CANCELED, ORDER_OPEN, ORDER_PROCESSING, REQUEST_AVAILABLE, REQUEST_BOOKED, REQUEST_CANCELED } from '../requestTerms.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 import { AT_BLOCK_ATTEMPTS, AT_BLOCK_RETRY_SECONDS, NotHeld } from '../chainReads.js';
 import { READ_ATTEMPTS, READ_RETRY_MS } from '../utils.js';
 import { pointerCid } from '../ipfs.js';
+import { noText } from './helpers/chainStandIn.js';
 import { placeOrder } from './helpers/poxModels.js';
 import { PARAMS, POX, SECURELOCK, WALLET } from './helpers/runnerWorld.js';
 import { NODE, flowWorld, runOf } from './helpers/flowWorld.js';
@@ -48,7 +49,7 @@ const listingWorld = async (t) => {
 };
 
 // A request of `owner` the test adds in the next block, mined, with
-// `strings` and no escrow.
+// `strings`, each a text or its bytes, and no escrow.
 const addRequest = (w, owner = WALLET, strings = null) => {
   const given = strings || [`v3:QmImage:tz:QmCompose:${rawCid('other')}:`, `v4::${FILLER}`, `v4::${FILLER}`, ''];
   w.chain.actions.push((ctx) => {
@@ -56,7 +57,7 @@ const addRequest = (w, owner = WALLET, strings = null) => {
     const id = requests.length;
     requests.push({
       owner: owner.toLowerCase(), hours: 1, status: 0, escrow: 0n, taken: 0n, createdAt: ctx.timestamp, createdBlock: ctx.block,
-      session: given[2].startsWith('v4s:'), pinned: null, order: null, strings: given, arguments: []
+      session: Buffer.from(given[2]).toString('latin1').startsWith('v4s:'), pinned: null, order: null, strings: given, arguments: []
     });
     ctx.emit(POX, '_addDORequestEV', [owner, id]);
     ctx.emit(POX, 'DORequestData', [id, ...given]);
@@ -167,6 +168,43 @@ test("a session's request is told, and one whose keys the store does not hold is
   later(w, 60);
   const [entry] = await listed(w, { hours: 1 });
   assert.deepEqual([entry.session, entry.keysHeld], [true, false]);
+});
+
+test('a request one of whose strings is no UTF-8 text is listed among the others, whose entries stand', async (t) => {
+  // [the string's place, its bytes, whether the request is a session's].
+  for (const [i, string, session] of [
+    [0, noText('v3:QmImage:tz:QmCompose:', ':'), false], [1, noText('v4::', FILLER.slice(1)), false], [2, noText('v4s::', FILLER.slice(1)), true]
+  ]) {
+    const w = await listingWorld(t);
+    if (!w) return;
+    await run(w);
+    const strings = [`v3:QmImage:tz:QmCompose:${rawCid('other')}:`, `v4::${FILLER}`, `v4::${FILLER}`, ''];
+    strings[i] = string;
+    addRequest(w, WALLET, strings);
+    await run(w);
+    later(w, 60);
+    const open = { status: REQUEST_AVAILABLE, orderId: null, orderStatus: null, outcome: null };
+    const { escrow } = w.pox.state.requests[0];
+    assert.deepEqual(await listed(w, { hours: 1 }), [
+      { doRequestId: 0, escrowWei: escrow, ...open, session: false, keysHeld: true },
+      { doRequestId: 1, escrowWei: 0n, ...open, session, keysHeld: false },
+      { doRequestId: 2, escrowWei: escrow, ...open, session: false, keysHeld: true }
+    ], `string ${i + 1}`);
+  }
+});
+
+test('listSessions names every session whose order is PROCESSING, one whose payload string is no UTF-8 text among them', async (t) => {
+  const w = await listingWorld(t);
+  if (!w) return;
+  for (const payload of [`v4::${FILLER}`, noText('v4::', FILLER.slice(1)), `v4::${FILLER}`]) {
+    addRequest(w, WALLET, [`v3:QmImage:tz:QmCompose:${rawCid('session')}:`, payload, `v4s::${FILLER}`, '']);
+  }
+  w.chain.actions.push((ctx) => {
+    for (const id of [0, 1, 2]) Object.assign(w.pox.state.orders[placeOrder(w.pox, id, NODE, ctx.timestamp)], { status: ORDER_PROCESSING, approvedAt: ctx.timestamp });
+  });
+  w.chain.mine();
+  later(w, 60);
+  assert.deepEqual((await w.runner.listSessions({ hours: 1 })).map((e) => [e.doRequestId, e.orderId, e.session, e.keysHeld]), [0, 1, 2].map((id) => [id, id, true, false]));
 });
 
 test('the requests above the reading depth are found by calls where the scan answers none', async (t) => {

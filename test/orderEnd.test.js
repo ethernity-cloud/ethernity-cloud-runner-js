@@ -30,7 +30,7 @@ import { KEY, NAMED, POX, TOKEN, WALLET } from './helpers/runnerWorld.js';
 import { placeOrder, resultOrder, startOrder } from './helpers/poxModels.js';
 import { CAT } from './helpers/kubo.js';
 import { askingWallet } from './helpers/askingWallet.js';
-import { Revert, rpcError } from './helpers/chainStandIn.js';
+import { Revert, noText, rpcError } from './helpers/chainStandIn.js';
 import { CEILING_SENTENCE, feeRises, feeRisesAfter, onceEstimated, underCeiling } from './helpers/feeCeiling.js';
 import { REASONS, unsent } from './helpers/unsentSends.js';
 import { storedOf, taskKey } from './helpers/resultStandIn.js';
@@ -549,12 +549,13 @@ test('reclaim waits while a verdict is held, and the verdict decides', async (t)
 
 // ---- attachTask ----
 
-// A request of the wallet with its strings, its keys kept in the store
+// A request of the wallet with its strings (its payload string `payloadString`
+// where it is given, a text or its bytes), its keys kept in the store
 // where `kept`, its files served by the caller's API where `served`, and,
 // where `placed`, an order of NODE placed on it `placedAgo` seconds ago,
 // approved where `approved` (orderId null without one); the runner holds no
 // keys of it.
-const attachable = async (t, { served = true, kept = true, placedAgo = 0, approved = false, placed = true } = {}) => {
+const attachable = async (t, { served = true, kept = true, placedAgo = 0, approved = false, placed = true, payloadString = null } = {}) => {
   const { w } = await endOf(t);
   const keys = newKeys();
   const challenge = utf8Bytes('the challenge\'s line');
@@ -564,7 +565,9 @@ const attachable = async (t, { served = true, kept = true, placedAgo = 0, approv
   if (kept) await (await w.runner.keyRing()).keep(challengeCid, keys);
   w.kubo.serve(CAT, challengeCid, challenge);
   if (served) w.kubo.serve(CAT, payloadCid, payload);
-  const strings = [imageString('QmSecurelockTree', 'tz', 'QmCompose', challengeCid), `v4:${payloadCid}:${'a'.repeat(64)}`, `v4::${'b'.repeat(64)}`, ''];
+  const strings = [
+    imageString('QmSecurelockTree', 'tz', 'QmCompose', challengeCid), payloadString ?? `v4:${payloadCid}:${'a'.repeat(64)}`, `v4::${'b'.repeat(64)}`, ''
+  ];
   const requestId = w.pox.state.requests.length;
   w.chain.actions.push((ctx) => {
     w.pox.state.requests.push({
@@ -591,6 +594,20 @@ test('attachTask without the keys of its request approves nothing', async (t) =>
   assert.equal(error.message, KEYS_NOT_HELD(requestId, openResultKeyStore().location(), KEYS_CANCEL(requestId)));
   assert.deepEqual(sent(w), []);
   assert.equal(w.pox.state.orders[orderId].status, 0);
+});
+
+test('attachTask of a request whose payload string is no UTF-8 text and whose keys are not held ends with the error of keys not held, by its order and by its id, and approves nothing', async (t) => {
+  for (const placed of [true, false]) {
+    const { w, requestId, orderId } = await attachable(t, { kept: false, placed, payloadString: noText('v4:', `:${'a'.repeat(64)}`) });
+    // A call that has not ended by then ends with the error of a closed
+    // runner.
+    at(w, READS_FAILING_SECONDS * 2, () => w.runner.close());
+    const error = await w.runner.attachTask(placed ? orderId : { request: requestId }).catch((e) => e);
+    assert.ok(error instanceof RequestError, error && error.message);
+    assert.equal(error.message, KEYS_NOT_HELD(requestId, openResultKeyStore().location(), KEYS_CANCEL(requestId)));
+    assert.deepEqual([error.doRequestId, error.orderId], [requestId, orderId]);
+    assert.deepEqual(sent(w), []);
+  }
 });
 
 test('attachTask with keys that do not open approves nothing', async (t) => {

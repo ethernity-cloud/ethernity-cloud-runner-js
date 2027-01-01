@@ -33,7 +33,7 @@ import { cidv1Raw, pointerCid, unixfsCid } from '../ipfs.js';
 import { bytesToHex } from '../suite2Crypto.js';
 import { requestDigest, requestDigestKey } from '../taskDigest.js';
 import { placeOrder, resultOrder, startOrder } from './helpers/poxModels.js';
-import { Replica, Revert, rpcError } from './helpers/chainStandIn.js';
+import { Replica, Revert, noText, rpcError } from './helpers/chainStandIn.js';
 import { storedOf, taskKey } from './helpers/resultStandIn.js';
 import { COMPOSE_CID, IMAGE_CID, NAMED, POX, SECURELOCK, TOKEN, TRUSTEDZONE, WALLET, parameterSet, runnerWorld } from './helpers/runnerWorld.js';
 import { API, CAT } from './helpers/kubo.js';
@@ -436,10 +436,11 @@ test('the wait over a standstill of the chain cancels in chain time alone', asyn
 const OTHER_IMAGE = `v3:QmOther:${TRUSTEDZONE}:QmOtherCompose:${pointerCid(2, createHash('sha256').update('other').digest())}:`;
 
 // Once the add has settled, a reorganization of the chain gives id 0 to
-// another add, whose image string names another challenge, and, where
-// `moved`, this run's request comes back as id 1; a node places an order on
-// id 0 and, where `moved`, OTHER_NODE one on id 1, in the same block.
-const reorganization = (w, moved) => {
+// another add, whose image string is `image`, a text or its bytes, and names
+// another challenge, and, where `moved`, this run's request comes back as
+// id 1; a node places an order on id 0 and, where `moved`, OTHER_NODE one on
+// id 1, in the same block.
+const reorganization = (w, moved, image = OTHER_IMAGE) => {
   w.clock.waits.push(() => {
     const [request] = w.pox.state.requests;
     if (request && !w.placed.length && w.chain.head >= request.createdBlock + 10) {
@@ -453,7 +454,7 @@ const reorganization = (w, moved) => {
           ctx.emit(POX, 'DORequestData', [1, ...first.strings]);
         }
         first.createdBlock = ctx.block;
-        first.strings = [OTHER_IMAGE, ...first.strings.slice(1)];
+        first.strings = [image, ...first.strings.slice(1)];
         ctx.emit(POX, 'DORequestData', [0, ...first.strings]);
         placeOrder(w.pox, 0, NODE, ctx.timestamp);
         if (moved) placeOrder(w.pox, 1, OTHER_NODE, ctx.timestamp);
@@ -481,6 +482,30 @@ test('an id a reorganization gave to another request with no request of the chal
   assert.ok(error.message.startsWith("The request's id names another request after a reorganization"), error.message);
   assert.ok(error instanceof RequestError && error.doRequestId === 0);
   assert.equal(w.chain.sentNames().includes('_approveOrder'), false);
+});
+
+test('an id a reorganization gave to a request whose image string is no UTF-8 text has the run\'s own request looked for, past that one: found, its order is approved; not found, the run ends and approves nothing', async (t) => {
+  for (const moved of [true, false]) {
+    const w = await worldOrSkip(t, { place: false });
+    if (!w) return;
+    reorganization(w, moved, noText(`v3:QmOther:${TRUSTEDZONE}:QmOtherCompose:`, `${OTHER_IMAGE.split(':')[4].slice(1)}:`));
+    // A run that has not ended by then ends with the error of a closed
+    // runner.
+    const from = w.clock.now();
+    w.clock.waits.push((now) => { if (now - from >= 1800) w.runner.close(); });
+    const error = await runOf(w);
+    if (moved) {
+      assert.equal(error, null, error && error.message);
+      const [record] = w.records;
+      assert.deepEqual([record.doRequestId, record.orderId], [1, 1]);
+      assert.deepEqual(w.pox.state.orders.map((o) => o.status), [0, 2]);
+      assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2', '_approveOrder']);
+    } else {
+      assert.ok(error instanceof RequestError && error.doRequestId === 0, error && error.message);
+      assert.ok(error.message.startsWith("The request's id names another request after a reorganization"), error.message);
+      assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2']);
+    }
+  }
 });
 
 test("a cancel a node's placement overtakes takes the order", async (t) => {

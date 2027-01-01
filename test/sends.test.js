@@ -9,11 +9,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ethers } from 'ethers';
-import { Chain, Replica, Revert, TestClock, revertError, rpcError } from './helpers/chainStandIn.js';
+import { Chain, Replica, Revert, TestClock, noText, revertError, rpcError } from './helpers/chainStandIn.js';
 import { poxModel, tokenModel } from './helpers/poxModels.js';
 import { POX_ABI } from '../contract/abi/poxAbi.js';
 import { TOKEN_ABI } from '../contract/abi/tokenAbi.js';
-import { ChainReads, Highest, NotHeld, requestOf } from '../chainReads.js';
+import { ChainReads, Highest, NotHeld, requestOf, requestStrings } from '../chainReads.js';
 import {
   CAP_BELOW_BASE_FEE, CAP_NO_BASE_FEE, CHAIN_STILL, ESTIMATE_ANSWERED, HANDOVER_REFUSED, NO_RECEIPT, POLL_SECONDS, SendRefused, SendReverted, Sender,
   FeeCeilingError, notSent
@@ -741,6 +741,72 @@ test('a head is not below the least block the reads are given: the newest block 
     assert.deepEqual(w.clock.slept, slept, name);
     assert.equal(order.length, 0, name);
   }
+});
+
+// A request of the wallet another program adds at the start of the next
+// block, with `strings`, each a text or its bytes, logged in DORequestData.
+const addedElsewhere = (w, strings) => w.chain.actions.push((ctx) => {
+  const all = w.chain.model(w.address).state.requests;
+  all.push({
+    owner: WALLET.toLowerCase(), hours: 1, status: 0, escrow: 0n, taken: 0n, createdAt: ctx.timestamp, createdBlock: ctx.block, session: false,
+    pinned: null, order: null, strings, arguments: []
+  });
+  ctx.emit(w.address, 'DORequestData', [all.length - 1, ...strings]);
+});
+
+const IMAGE = 'v3:QmImage:etny-pynithy-testnet-pox20:QmCompose:';
+const STRINGS = [`${IMAGE}${CID}:`, `v4:QmCode:${'0'.repeat(64)}`, `v4::${'0'.repeat(64)}`, NODE];
+
+test('each of a request\'s four strings is made a text on its own: one that is no UTF-8 is given with U+FFFD in it and the other three as they stand, and a byte order mark at the beginning of a string is kept', async () => {
+  const w = world();
+  w.chain.every = null;
+  for (let i = 0; i < 4; i += 1) addedElsewhere(w, STRINGS.map((text, j) => (i === j ? noText(text.slice(0, 5), text.slice(5)) : text)));
+  addedElsewhere(w, [`\uFEFF${STRINGS[0]}`, '\uFEFF', noText('\uFEFFv4:'), '']);
+  w.chain.mine();
+  const reads = new ChainReads(w.provider, w.clock);
+  for (let i = 0; i < 4; i += 1) {
+    const expected = STRINGS.map((text, j) => (i === j ? `${text.slice(0, 5)}\uFFFD${text.slice(5)}` : text));
+    assert.deepEqual(await requestStrings(reads, w.contract, i, w.chain.head), expected, `string ${i + 1}`);
+  }
+  assert.deepEqual(await requestStrings(reads, w.contract, 4, w.chain.head), [`\uFEFF${STRINGS[0]}`, '\uFEFF', '\uFEFFv4:\uFFFD', '']);
+  assert.deepEqual(w.clock.slept, [], 'each is read once');
+});
+
+test('a request\'s strings are those of its one log in the block its stamp names: the logs there of another request and of another contract are not read, and none or two of it throw NotHeld', async () => {
+  const w = world();
+  w.chain.every = null;
+  const other = `0x${'77'.repeat(20)}`;
+  w.chain.deploy(other, poxModel({ address: other, token: TOKEN }));
+  w.chain.actions.push((ctx) => ctx.emit(other, 'DORequestData', [0, 'another contract', '', '', '']));
+  addedElsewhere(w, STRINGS);
+  addedElsewhere(w, ['another request', '', '', '']);
+  w.chain.mine();
+  const reads = new ChainReads(w.provider, w.clock);
+  assert.deepEqual(await requestStrings(reads, w.contract, 0, w.chain.head), STRINGS);
+  const [request] = w.chain.model(POX).state.requests;
+  for (const logs of [0, 2]) {
+    w.chain.actions.push((ctx) => {
+      request.createdBlock = ctx.block;
+      for (let i = 0; i < logs; i += 1) ctx.emit(POX, 'DORequestData', [0, ...STRINGS]);
+    });
+    w.chain.mine();
+    const { head } = w.chain;
+    await assert.rejects(requestStrings(reads, w.contract, 0, head), (e) => e instanceof NotHeld && e.message === `${logs} DORequestData logs of request 0 in block ${head}`);
+  }
+});
+
+test('the effect of an add goes past a request of the same wallet whose image string is no UTF-8 text: the add lands as the request after it', async () => {
+  const w = world();
+  receiptsLate(w, 10 ** 6);
+  // An add its effect has not landed by then lands by its receipt.
+  const from = w.clock.now();
+  w.clock.waits.push((now) => { if (now - from >= 600) w.chain.replicas[1].lag = 0; });
+  const image = noText(IMAGE, `${CID.slice(1)}:`);
+  addedElsewhere(w, [image, ...STRINGS.slice(1)]);
+  const landed = await w.sender.send(add(w));
+  assert.deepEqual([landed.receipt, landed.effect], [null, 1]);
+  assert.equal(requests(w), 2);
+  assert.equal(await requestOf(new ChainReads(w.provider, w.clock), w.contract, WALLET, OTHER_CID, 0, w.chain.head), false);
 });
 
 test('the highest count read stands', () => {

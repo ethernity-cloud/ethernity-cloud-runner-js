@@ -11,8 +11,9 @@
 // - An event is read in the block the state names, in that block alone: a
 //   request's strings in getDORequestStamp(id).createdBlock, a result in
 //   orderResultAt(orderId).blockNumber where its time is not 0 (with the time
-//   0 the order holds no result, whatever the block). No log, or more than
-//   one, is no answer (ChainReads.logAt throws NotHeld).
+//   0 the order holds no result, whatever the block). Both logs are read as
+//   the RPC answers them (ChainReads.logsAt), their strings decoded as bytes.
+//   No log, or more than one, is no answer (NotHeld).
 // - After a send: no head is answered below the newest block at which a send
 //   of the program's own was decided (ChainReads.head, `least`; sends.Sender,
 //   `decided`). Where the replica that answers holds less, that block itself
@@ -246,15 +247,6 @@ export class ChainReads {
     }
   }
 
-  // The one log of `contract`'s event `name` whose indexed arguments are
-  // `topics` in block `block`, decoded; NotHeld where the block holds none
-  // of it or more than one.
-  async logAt(block, contract, name, ...topics) {
-    const logs = await contract.queryFilter(contract.filters[name](...topics), block, block);
-    if (logs.length !== 1) throw new NotHeld(`${logs.length} logs of ${name} in block ${block}`);
-    return logs[0];
-  }
-
   // The logs of `address` whose topics are `topics` in block `block`, as the
   // RPC answers eth_getLogs (read with provider.send, nothing decoded), made
   // again at the block where the replica does not hold it (at). A replica
@@ -290,15 +282,26 @@ export class Highest {
   }
 }
 
-// [metadata1, metadata2, metadata3, metadata4] of request `id`: its
+// The text of a string of a log, a byte order mark at its beginning kept as
+// its first character; U+FFFD stands for bytes that are no UTF-8.
+const LOGGED_TEXT = new TextDecoder('utf-8', { ignoreBOM: true });
+
+// [metadata1, metadata2, metadata3, metadata4] of request `id`: its one
 // DORequestData log in getDORequestStamp(id).createdBlock as read at
-// `block`. NotHeld where the stamp or the log is no answer.
+// `block`, its four strings decoded as bytes and each made a text on its own
+// (LOGGED_TEXT). A string that is no UTF-8 is a text with U+FFFD in it: it
+// equals no string a runner writes, and a challenge's CID with U+FFFD in it
+// names no challenge a runner holds. NotHeld where the stamp is no answer, or
+// the block holds none of the log or more than one.
 export const requestStrings = async (reads, pox, id, block) => {
   const stamp = await reads.call(block, pox, 'getDORequestStamp', id);
   const created = Number(stamp[7]);
   if (created === 0 || created > block) throw new NotHeld(`request ${id} names block ${created}`);
-  const log = await reads.logAt(created, pox, 'DORequestData', id);
-  return [log.args[1], log.args[2], log.args[3], log.args[4]];
+  const topics = [pox.interface.getEvent('DORequestData').topicHash, ethers.toBeHex(id, 32)];
+  const logs = await reads.logsAt(created, await pox.getAddress(), topics);
+  if (logs.length !== 1) throw new NotHeld(`${logs.length} DORequestData logs of request ${id} in block ${created}`);
+  const strings = ethers.AbiCoder.defaultAbiCoder().decode(['bytes', 'bytes', 'bytes', 'bytes'], logs[0].data);
+  return Array.from(strings, (bytes) => LOGGED_TEXT.decode(ethers.getBytes(bytes)));
 };
 
 // Field 4 of an image string, or null where it has none.

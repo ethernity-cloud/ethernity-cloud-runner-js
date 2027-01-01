@@ -9,6 +9,21 @@ import { ethers } from 'ethers';
 const coder = ethers.AbiCoder.defaultAbiCoder();
 const hex = (n) => `0x${BigInt(n).toString(16)}`;
 
+// The bytes of a string that is no UTF-8 text: those of `before`, the byte
+// 0xff, and those of `after`.
+export const noText = (before, after = '') => ethers.getBytes(ethers.concat([ethers.toUtf8Bytes(before), '0xff', ethers.toUtf8Bytes(after)]));
+
+// { topics, data } of the log of `iface`'s event `name` with `args`, as a
+// contract logs it. A string given as its bytes (a Uint8Array) is encoded as
+// those bytes: the ABI encodes a string as its bytes.
+const logOf = (iface, name, args) => {
+  const event = iface.getEvent(name);
+  const isBytes = event.inputs.map((input, i) => input.type === 'string' && args[i] instanceof Uint8Array);
+  const { topics } = iface.encodeEventLog(event, args.map((value, i) => (isBytes[i] ? '' : value)));
+  const logged = event.inputs.map((input, i) => i).filter((i) => !event.inputs[i].indexed);
+  return { topics, data: coder.encode(logged.map((i) => (isBytes[i] ? 'bytes' : event.inputs[i])), logged.map((i) => args[i])) };
+};
+
 // A revert of a model with `reason`.
 export class Revert extends Error {
   constructor(reason) {
@@ -137,9 +152,7 @@ export class Chain {
       timestamp: Math.floor(this.clock.now()),
       block: this.head + 1,
       emit: (name, args) => {
-        const fragment = model.iface.getEvent(name);
-        const { data: logData, topics } = model.iface.encodeEventLog(fragment, args);
-        emitted.push({ address: ethers.getAddress(address), topics, data: logData });
+        emitted.push({ address: ethers.getAddress(address), ...logOf(model.iface, name, args) });
       },
       model: (other) => this.model(other)
     };
@@ -161,8 +174,7 @@ export class Chain {
           block: number,
           timestamp: Math.floor(this.clock.now()),
           emit: (address, name, args) => {
-            const { iface } = this.model(address);
-            const { data, topics } = iface.encodeEventLog(iface.getEvent(name), args);
+            const { data, topics } = logOf(this.model(address).iface, name, args);
             const hash = ethers.id(`action ${number} ${logs.length}`);
             logs.push({ address: ethers.getAddress(address), topics, data, blockNumber: hex(number), transactionHash: hash, logIndex: hex(logs.length), transactionIndex: '0x0', blockHash: ethers.toBeHex(number, 32), removed: false });
           }

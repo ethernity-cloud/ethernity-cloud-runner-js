@@ -21,7 +21,7 @@ import { CHALLENGE_CID, NODE, sessionWorld } from './helpers/sessionWorld.js';
 import { IMAGE_CID, KEY, TOKEN, TRUSTEDZONE, WALLET, ZONE_CID } from './helpers/runnerWorld.js';
 import { placeOrder } from './helpers/poxModels.js';
 import { askingWallet } from './helpers/askingWallet.js';
-import { Revert, rpcError } from './helpers/chainStandIn.js';
+import { Revert, noText, rpcError } from './helpers/chainStandIn.js';
 import { CEILING_SENTENCE, feeRisesAfter, underCeiling } from './helpers/feeCeiling.js';
 import { unsent } from './helpers/unsentSends.js';
 import { storedOf } from './helpers/resultStandIn.js';
@@ -393,15 +393,13 @@ test('the road of an attach\'s trustedzone is kept with its handle: its input\'s
   assert.deepEqual(roads, [true]);
 });
 
-test('the attach\'s approval holds the request to the challenge the attach read, at the round\'s head: an id a reorganization gave to another request approves nothing', async (t) => {
-  const w = await attaching(t, { status: 0 });
-  if (!w) return;
-  const id = w.sr.orderId;
+// Once the attach has read the order's status, a reorganization gives
+// request 0's id to another add, whose image string is `image`, a text or
+// its bytes.
+const givenToAnother = (w, image) => {
   const status = w.pox.iface.getFunction('getOrderStatus').selector;
   const answer = w.chain.answer.bind(w.chain);
   let moved = false;
-  // Once the attach has read the order's status, a reorganization gives
-  // request 0's id to an add whose image string names another challenge.
   w.chain.answer = (method, params, index) => {
     const answered = answer(method, params, index);
     if (!moved && method === 'eth_call' && String(params[0].data).startsWith(status)) {
@@ -409,18 +407,63 @@ test('the attach\'s approval holds the request to the challenge the attach read,
       w.chain.actions.push((ctx) => {
         const request = w.pox.state.requests[0];
         request.createdBlock = ctx.block;
-        request.strings = [`v3:${IMAGE_CID}:${TRUSTEDZONE}:QmOtherCompose:bafkreianotherchallengeofanotherrequestxxxxxxxxxxxxxxxxxxxx:`, ...request.strings.slice(1)];
+        request.strings = [image, ...request.strings.slice(1)];
         ctx.emit(w.pox.address, 'DORequestData', [0, ...request.strings]);
       });
       w.chain.mine();
     }
     return answered;
   };
+};
+
+// The runner's close() once the test's clock is `seconds` past its time now:
+// a call that has not ended by then ends with the error of a closed runner.
+const closedAfter = (w, seconds) => {
+  const when = w.clock.now() + seconds;
+  w.clock.waits.push((now) => { if (now >= when) w.fresh.close(); });
+};
+
+test('the attach\'s approval holds the request to the challenge the attach read, at the round\'s head: an id a reorganization gave to another request approves nothing', async (t) => {
+  const w = await attaching(t, { status: 0 });
+  if (!w) return;
+  const id = w.sr.orderId;
+  givenToAnother(w, `v3:${IMAGE_CID}:${TRUSTEDZONE}:QmOtherCompose:bafkreianotherchallengeofanotherrequestxxxxxxxxxxxxxxxxxxxx:`);
   const error = await w.fresh.attachSession(id).catch((e) => e);
   assert.ok(error instanceof RequestError, error && error.message);
   assert.ok(error.message.startsWith("The request's id names another request after a reorganization of the chain"), error.message);
   assert.deepEqual(w.chain.sentNames(), []);
   assert.equal(w.pox.state.orders[id].status, 0);
+});
+
+test('an id a reorganization gave to another request whose image string is no UTF-8 text approves nothing and ends the attach', async (t) => {
+  const w = await attaching(t, { status: 0 });
+  if (!w) return;
+  const id = w.sr.orderId;
+  givenToAnother(w, noText(`v3:${IMAGE_CID}:${TRUSTEDZONE}:QmOtherCompose:`, 'afkreianotherchallengeofanotherrequestxxxxxxxxxxxxxxxxxxxx:'));
+  closedAfter(w, 120);
+  const error = await w.fresh.attachSession(id).catch((e) => e);
+  assert.ok(error instanceof RequestError, error && error.message);
+  assert.ok(error.message.startsWith("The request's id names another request after a reorganization of the chain"), error.message);
+  assert.deepEqual(w.chain.sentNames(), []);
+  assert.equal(w.pox.state.orders[id].status, 0);
+});
+
+test('attachSession of an order whose request\'s payload string is no UTF-8 text and whose keys are not held ends with the error of keys not held and sends nothing', async (t) => {
+  const w = await attaching(t, { status: 0, keys: false });
+  if (!w) return;
+  w.chain.actions.push((ctx) => {
+    const request = w.pox.state.requests[0];
+    const [image, , ...rest] = request.strings;
+    Object.assign(request, { strings: [image, noText('v4:', `:${'0'.repeat(64)}`), ...rest], createdBlock: ctx.block });
+    ctx.emit(w.pox.address, 'DORequestData', [0, ...request.strings]);
+  });
+  w.mine();
+  closedAfter(w, 120);
+  const error = await w.fresh.attachSession(w.sr.orderId).catch((e) => e);
+  assert.ok(error instanceof RequestError, error && error.message);
+  assert.equal(error.message, KEYS_NOT_HELD(0, openResultKeyStore().location(), KEYS_CANCEL(0)));
+  assert.deepEqual([error.doRequestId, error.orderId], [0, w.sr.orderId]);
+  assert.deepEqual(w.chain.sentNames(), []);
 });
 
 test('an approval of the attach the network refuses has the order read again CHAIN_POLL_SECONDS later', async (t) => {
