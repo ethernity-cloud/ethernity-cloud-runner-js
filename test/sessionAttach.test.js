@@ -18,6 +18,7 @@ import { IMAGE_CID, KEY, TOKEN, TRUSTEDZONE, WALLET, ZONE_CID } from './helpers/
 import { placeOrder } from './helpers/poxModels.js';
 import { askingWallet } from './helpers/askingWallet.js';
 import { Revert, rpcError } from './helpers/chainStandIn.js';
+import { CEILING_SENTENCE, feeRisesAfter, underCeiling } from './helpers/feeCeiling.js';
 import { storedOf } from './helpers/resultStandIn.js';
 import EthernityCloudRunner, {
   CAME_BACK, CAME_BACK_LESS, CHAIN_POLL_SECONDS, ENDED_STANDS, ENDED_UNAPPROVED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE, NOT_APPROVED, NoNodeError,
@@ -25,7 +26,7 @@ import EthernityCloudRunner, {
 } from '../runner.js';
 import { MemoryResultKeyStore, configureResultKeyStore, openResultKeyStore } from '../resultKeyStore.js';
 import { hexToBytes } from '../suite2Crypto.js';
-import { SendRefused } from '../sends.js';
+import { FeeCeilingError, SendRefused } from '../sends.js';
 import { CLOSE_BILLS, SessionError, WAITS_FOR_APPROVAL } from '../session.js';
 import { REQUEST_AVAILABLE, REQUEST_BOOKED, REQUEST_CANCELED } from '../requestTerms.js';
 import { ECLog } from '../enums.js';
@@ -514,6 +515,24 @@ test('an order too near whose cancel a placement overtakes ends attachSession wi
   assert.ok(error instanceof RequestError && !(error instanceof NoNodeError));
   assert.equal(error.message, TOO_NEAR_BOOKED(id, 0, placed, 'attachSession'));
   assert.deepEqual(w.chain.sentNames(), ['rejectOrder', '_cancelDORequest']);
+});
+
+test('an order too near whose cancel the fee ceiling refuses, after the rejection, ends attachSession with the ceiling\'s error, which names the request, the order and the call that cancels it: the request AVAILABLE with its whole escrow', async (t) => {
+  const w = await tooNear(t);
+  if (!w) return;
+  const id = w.sr.orderId;
+  underCeiling(w, w.fresh);
+  feeRisesAfter(w, 'rejectOrder');
+  const error = await w.fresh.attachSession(id).catch((e) => e);
+  assert.ok(error instanceof FeeCeilingError, error && error.message);
+  assert.equal(error.message, `${CEILING_SENTENCE} Request 0 stands AVAILABLE with its escrow: cancelRequest(0) cancels it once the ceiling admits the send.`);
+  assert.deepEqual([error.doRequestId, error.orderId], [0, id]);
+  assert.deepEqual(w.chain.sentNames(), ['rejectOrder']);
+  const standing = () => [w.pox.state.requests[0].status, w.pox.state.requests[0].escrow, w.pox.state.ledger[WALLET.toLowerCase()] ?? 0n];
+  assert.deepEqual(standing(), [0, 10n ** 18n, 0n]);
+  w.fresh.setMaxFeePerGas(100);
+  assert.equal(await w.fresh.cancelRequest(0), true);
+  assert.deepEqual(standing(), [2, 0n, 10n ** 18n]);
 });
 
 test('attachSession whose reads after its send are a replica\'s a block behind it approves its order once and gives the handle its approval time, and of an order too near cancels the request with its whole escrow told', async (t) => {

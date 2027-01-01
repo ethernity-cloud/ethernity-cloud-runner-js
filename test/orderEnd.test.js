@@ -29,6 +29,7 @@ import { placeOrder, resultOrder, startOrder } from './helpers/poxModels.js';
 import { CAT } from './helpers/kubo.js';
 import { askingWallet } from './helpers/askingWallet.js';
 import { Revert, rpcError } from './helpers/chainStandIn.js';
+import { CEILING_SENTENCE, feeRises, feeRisesAfter, onceEstimated, underCeiling } from './helpers/feeCeiling.js';
 import { storedOf, taskKey } from './helpers/resultStandIn.js';
 import {
   CAME_BACK, CAME_BACK_LESS, CANCEL_AFTER_SECONDS, CANCEL_ATTEMPTS, CHAIN_POLL_SECONDS, ENDED_STANDS, END_NODE_ANSWER, EXPIRY_OFF, FILE_NOT_SERVED,
@@ -36,7 +37,7 @@ import {
   STATUS_REFUSED, TOO_NEAR_BOOKED, TOO_NEAR_CANCELLED, VALIDATORS_JUDGE, VERDICT_HELD, WAIT_ANSWERS, WAIT_FAILING
 } from '../runner.js';
 import { REQUEST_AVAILABLE, REQUEST_CANCELED } from '../requestTerms.js';
-import { CAP_BELOW_BASE_FEE, SendRefused } from '../sends.js';
+import { CAP_BELOW_BASE_FEE, FeeCeilingError, SendRefused } from '../sends.js';
 import { LOG_RANGE_BLOCKS } from '../utils.js';
 import { ECLog, ECStatus } from '../enums.js';
 import { ReadReverted } from '../chainReads.js';
@@ -991,6 +992,85 @@ test('an answer that names the rejected order as the one that books its request 
     assert.equal(error.message, TOO_NEAR_CANCELLED(orderId, requestId, CAME_BACK));
     assert.deepEqual(sent(w).map(([name]) => name), ['rejectOrder', '_cancelDORequest']);
     assert.equal(w.pox.state.ledger[WALLET.toLowerCase()], ATTACHED_ESCROW);
+  }
+});
+
+// What the FeeCeilingError of a cancel of request `id` tells of it.
+const standsWithCall = (id) => `${CEILING_SENTENCE} Request ${id} stands AVAILABLE with its escrow: cancelRequest(${id}) cancels it once the ceiling admits the send.`;
+
+// Request `requestId` of `w` as a cancel above the ceiling leaves it,
+// AVAILABLE with its whole escrow; then the cancel of it under a ceiling
+// that admits it, which returns that escrow.
+const cancelledUnderHigherCeiling = async (w, requestId) => {
+  const standing = () => [w.pox.state.requests[requestId].status, w.pox.state.requests[requestId].escrow, w.pox.state.ledger[WALLET.toLowerCase()] ?? 0n];
+  assert.deepEqual(standing(), [0, ATTACHED_ESCROW, 0n]);
+  w.runner.setMaxFeePerGas(100);
+  assert.equal(await w.runner.cancelRequest(requestId), true);
+  assert.deepEqual(standing(), [2, 0n, ATTACHED_ESCROW]);
+};
+
+test('attachTask of an order too near whose cancel the fee ceiling refuses, after the rejection, ends with the ceiling\'s error, which names the request, the order and the call that cancels it: the request AVAILABLE with its whole escrow', async (t) => {
+  for (const byRequest of [false, true]) {
+    const { w, requestId, orderId } = await attachable(t, { placedAgo: 2600 });
+    underCeiling(w, w.runner);
+    feeRisesAfter(w, 'rejectOrder');
+    const error = await w.runner.attachTask(byRequest ? { request: requestId } : orderId).catch((e) => e);
+    assert.ok(error instanceof FeeCeilingError, error && error.message);
+    assert.equal(error.message, standsWithCall(requestId));
+    assert.deepEqual([error.name, error.doRequestId, error.orderId], ['FeeCeilingError', requestId, orderId]);
+    assert.deepEqual(sent(w).map(([name]) => name), ['rejectOrder']);
+    assert.equal(w.runner.getStatus(), ECStatus.ERROR);
+    assert.equal(w.events.filter(([message]) => message === error.message).length, 1);
+    await cancelledUnderHigherCeiling(w, requestId);
+  }
+});
+
+test('attachTask of a request no node takes in its wait, whose cancel the fee ceiling refuses, ends with the ceiling\'s error, which names the request and the call that cancels it', async (t) => {
+  const { w, requestId } = await attachable(t, { placed: false });
+  underCeiling(w, w.runner);
+  feeRises(w);
+  const error = await w.runner.attachTask({ request: requestId }).catch((e) => e);
+  assert.ok(error instanceof FeeCeilingError, error && error.message);
+  assert.equal(error.message, standsWithCall(requestId));
+  assert.deepEqual([error.doRequestId, error.orderId], [requestId, null]);
+  assert.deepEqual(sent(w), []);
+  await cancelledUnderHigherCeiling(w, requestId);
+});
+
+test('a cancel sent again after a refusal over the request\'s status, which the fee ceiling then refuses, ends with the ceiling\'s error of the request', async (t) => {
+  const { w, requestId, orderId } = await attachable(t, { placedAgo: 2600 });
+  underCeiling(w, w.runner);
+  const estimated = cancelsRefused(w, 1);
+  let risen = false;
+  w.clock.waits.push(() => {
+    if (risen || estimated.length === 0) return;
+    risen = true;
+    feeRises(w);
+  });
+  const error = await w.runner.attachTask(orderId).catch((e) => e);
+  assert.ok(error instanceof FeeCeilingError, error && error.message);
+  assert.equal(error.message, standsWithCall(requestId));
+  assert.deepEqual([error.doRequestId, error.orderId, estimated.length], [requestId, orderId, 2]);
+  await cancelledUnderHigherCeiling(w, requestId);
+});
+
+test('a request a node booked, or another send cancelled, by the time the fee ceiling refuses its cancel is not told AVAILABLE: attachTask names the order placed, or what came back', async (t) => {
+  for (const then of ['placed', 'cancelled']) {
+    const { w, requestId, orderId } = await attachable(t, { placedAgo: 2600 });
+    underCeiling(w, w.runner);
+    feeRisesAfter(w, 'rejectOrder');
+    onceEstimated(w, '_cancelDORequest', () => {
+      if (then === 'placed') w.chain.actions.push((ctx) => placeOrder(w.pox, requestId, OTHER, ctx.timestamp));
+      else w.chain.sendAs(WALLET, POX, '_cancelDORequest', [requestId]);
+      w.chain.mine();
+    });
+    const error = await w.runner.attachTask(orderId).catch((e) => e);
+    assert.ok(error instanceof RequestError, error && error.message);
+    assert.equal(error instanceof NoNodeError, then === 'cancelled');
+    assert.equal(error.message, then === 'placed'
+      ? TOO_NEAR_BOOKED(orderId, requestId, w.pox.state.orders.length - 1, 'attachTask')
+      : TOO_NEAR_CANCELLED(orderId, requestId, CAME_BACK));
+    assert.deepEqual(sent(w).map(([name]) => name), ['rejectOrder'], 'the runner sends no cancel');
   }
 });
 

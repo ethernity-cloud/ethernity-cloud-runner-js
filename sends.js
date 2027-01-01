@@ -146,10 +146,14 @@ export class SendReverted extends Error {
 }
 
 // A fee above the ceiling of a key the program holds: the send is not made.
+// `doRequestId` and, once known, `orderId` name the request the send was to
+// cancel (runner.cancelAvailable); null of every other send.
 export class FeeCeilingError extends Error {
-  constructor(message) {
+  constructor(message, doRequestId = null, orderId = null) {
     super(message);
     this.name = 'FeeCeilingError';
+    this.doRequestId = doRequestId;
+    this.orderId = orderId;
   }
 }
 

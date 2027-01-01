@@ -183,6 +183,11 @@ export const CANCEL_LOG_READS = 5;
 export const WAS_CANCELLED = (id, came) => `Request ${id} was cancelled; ${came}.`;
 export const IS_CANCELED = (id, came) => `Request ${id} is canceled; ${came}.`;
 export const UNAPPROVED_CANCELED = (order, id, came) => `Order ${order} ended unapproved. ${IS_CANCELED(id, came)}`;
+// The text of the FeeCeilingError a call ends with where the fee ceiling
+// refuses the cancel of request `id`, which reads AVAILABLE after it:
+// `message` the ceiling's own sentence; `call`, whether it names the call
+// that cancels the request, which cancelRequest() itself does not.
+export const CANCEL_FEE_CEILING = (message, id, call = true) => `${message} Request ${id} stands AVAILABLE with its escrow${call ? `: cancelRequest(${id}) cancels it once the ceiling admits the send` : ''}.`;
 // What attachSession() and attachTask() end with of an OPEN order whose end
 // lies too near to run (tooLate) and whose rejection stands: its request
 // cancelled, NoNodeError (TOO_NEAR_CANCELLED, `came` what came back of its
@@ -1073,18 +1078,19 @@ class EthernityCloudRunner extends EventTarget {
 
   // The wait for a node (waitForOrder) and the approval of its order
   // (approveTask), answering approveTask's { block, status } of the read at
-  // which the order is approved. An error of theirs that names no request (a RequestError
-  // does) is thrown as a RequestError of the request, its text ending with
-  // what the request stands at and how its escrow comes back (RECOVER of a
-  // session's request, RECOVER_TASK of a task's); the end close() makes keeps
-  // its code, ECError.CLOSED.
+  // which the order is approved. An error of theirs that names no request (a
+  // RequestError does, and the FeeCeilingError of its cancel) is thrown as a
+  // RequestError of the request, its text ending with what the request
+  // stands at and how its escrow comes back (RECOVER of a session's request,
+  // RECOVER_TASK of a task's); the end close() makes keeps its code,
+  // ECError.CLOSED.
   async untilApproved(record) {
     const recover = record.session ? RECOVER : RECOVER_TASK;
     try {
       await this.waitForOrder(record);
       return await this.approveTask(record);
     } catch (error) {
-      if (error instanceof RequestError) throw error;
+      if (error instanceof RequestError || (error instanceof FeeCeilingError && error.doRequestId !== null)) throw error;
       if (error.code === ECError.CLOSED) {
         throw Object.assign(new RequestError(`${error.message} Its DO request ${record.doRequestId} was sent in transaction ${record.addHash} and holds its escrow: ${recover}`, record.doRequestId, record.orderId, { cause: error }), { code: ECError.CLOSED, transactionHash: error.transactionHash });
       }
@@ -1393,7 +1399,8 @@ class EthernityCloudRunner extends EventTarget {
   // what the PoX's reader answered of the AVAILABLE offers when the wait
   // began and at every OFFERS_EVERY-th line after (offersNote). The record
   // holds the order once one is placed; NoNodeError once the request is
-  // cancelled.
+  // cancelled; cancelAvailable's FeeCeilingError, naming the request and the
+  // record's order, where the fee ceiling refuses the cancel.
   async waitForOrder(record, since = null) {
     this.progress = ECEvent.CREATED;
     const pox = this.pox.getContract();
@@ -1419,7 +1426,7 @@ class EthernityCloudRunner extends EventTarget {
         past = past || head;
         if (head.timestamp >= past.timestamp + CANCEL_AFTER_SECONDS) {
           if (!(await this.heldToRequest(record, reads, head.number))) return this.waitForOrder(record);
-          const came = await this.cancelAvailable(id);
+          const came = await this.cancelAvailable(id, { orderId: record.orderId });
           if (came !== null) throw new NoNodeError(WAS_CANCELLED(id, came), id, null);
           continue;
         }
@@ -1583,15 +1590,19 @@ class EthernityCloudRunner extends EventTarget {
   // cancelled, told (WAS_CANCELLED): CAME_BACK for a cancel its receipt
   // landed, and for one its effect alone did, which the end of the request
   // by its order's node gives too, what canceled reads; null where a node's
-  // placement booked it first. After a cancel refused or reverted the
-  // request's status is read at a head, which is not below the block the
-  // cancel was refused or mined at (chainReads): one that reads CANCELED is
-  // answered as cancelled, with what came back of it (canceled), told
-  // (IS_CANCELED); one that reads AVAILABLE after a refusal over its status
-  // (STATUS_REFUSED) has the cancel sent again CHAIN_POLL_SECONDS later,
-  // CANCEL_ATTEMPTS times in all; else RequestError with the refusal's
+  // placement booked it first. After a cancel refused or reverted, or not
+  // sent for a fee above the ceiling (FeeCeilingError), the request's status
+  // is read at a head, which is not below the block the cancel was refused
+  // or mined at (chainReads): one that reads CANCELED is answered as
+  // cancelled, with what came back of it (canceled), told (IS_CANCELED); one
+  // that reads AVAILABLE after a refusal over its status (STATUS_REFUSED)
+  // has the cancel sent again CHAIN_POLL_SECONDS later, CANCEL_ATTEMPTS times
+  // in all; one that reads AVAILABLE above the ceiling ends with a
+  // FeeCeilingError of the request and of `orderId`, the order the caller
+  // names with it (CANCEL_FEE_CEILING, naming the call that cancels the
+  // request unless `call` is false); else RequestError with the refusal's
   // reason.
-  async cancelAvailable(id) {
+  async cancelAvailable(id, { orderId = null, call = true } = {}) {
     const pox = this.pox.getContract();
     const reads = this.chainReads();
     for (let attempt = 1; ; attempt += 1) {
@@ -1606,7 +1617,7 @@ class EthernityCloudRunner extends EventTarget {
         this.dispatchECEvent(WAS_CANCELLED(id, came));
         return came;
       } catch (error) {
-        if (!(error instanceof SendRefused || error instanceof SendReverted)) throw error;
+        if (!(error instanceof SendRefused || error instanceof SendReverted || error instanceof FeeCeilingError)) throw error;
         refused = error;
       }
       const head = await this.polled(() => reads.head());
@@ -1617,6 +1628,7 @@ class EthernityCloudRunner extends EventTarget {
         this.dispatchECEvent(IS_CANCELED(id, came));
         return came;
       }
+      if (refused instanceof FeeCeilingError) throw new FeeCeilingError(CANCEL_FEE_CEILING(refused.message, id, call), Number(id), orderId);
       if (attempt === CANCEL_ATTEMPTS || !String(refused.reason).includes(STATUS_REFUSED)) {
         throw new RequestError(`The cancel of request ${id} was refused (${refused.reason}).`, id, null, { cause: refused });
       }
@@ -1663,7 +1675,9 @@ class EthernityCloudRunner extends EventTarget {
   // Where it is BOOKED at that block, or a node's placement booked it before
   // the cancel (the three are read again), RequestError (TOO_NEAR_BOOKED)
   // naming the order that books it. A rejected order books no request: an
-  // answer that names it is a replica's behind, and is asked again.
+  // answer that names it is a replica's behind, and is asked again. A cancel
+  // the fee ceiling refuses ends the call with cancelAvailable's
+  // FeeCeilingError, naming the request and the order rejected.
   async rejectedTooNear(reads, orderId, requestId, call) {
     const pox = this.pox.getContract();
     await this.reject(orderId);
@@ -1684,7 +1698,7 @@ class EthernityCloudRunner extends EventTarget {
         return null;
       }
       if (status === REQUEST_BOOKED) return new RequestError(TOO_NEAR_BOOKED(orderId, requestId, placed, call), requestId, orderId);
-      const came = status === REQUEST_CANCELED ? (await this.canceled(reads, block, requestId)).came : await this.cancelAvailable(requestId);
+      const came = status === REQUEST_CANCELED ? (await this.canceled(reads, block, requestId)).came : await this.cancelAvailable(requestId, { orderId });
       if (came !== null) return new NoNodeError(TOO_NEAR_CANCELLED(orderId, requestId, came), requestId, orderId);
     }
   }
@@ -1833,14 +1847,16 @@ class EthernityCloudRunner extends EventTarget {
   // (canceled, IS_CANCELED). RequestError for a request whose order is
   // running (terminateOrder ends it, not this call) or has ended, and after
   // CANCEL_ATTEMPTS placements; the SendRefused, byWallet, of a rejection
-  // the wallet's user refuses; chainReads.ReadReverted, the PoX's reason,
-  // for an id the PoX does not hold. Nothing is sent where the request's
-  // state refuses.
+  // the wallet's user refuses; cancelAvailable's FeeCeilingError, naming the
+  // request and the order this call rejected, where the fee ceiling refuses
+  // the cancel; chainReads.ReadReverted, the PoX's reason, for an id the PoX
+  // does not hold. Nothing is sent where the request's state refuses.
   async cancelRequest(id) {
     await this.resolveNetworkContext();
     this.pox.requireDeployment();
     const pox = this.pox.getContract();
     const reads = this.chainReads();
+    let rejected = null;
     for (let attempt = 0; attempt < CANCEL_ATTEMPTS; attempt += 1) {
       const head = await this.polled(() => reads.head());
       const status = await this.polled(() => this.requestStatus(reads, head.number, id), reads);
@@ -1849,7 +1865,7 @@ class EthernityCloudRunner extends EventTarget {
         return true;
       }
       if (status === REQUEST_AVAILABLE) {
-        if (await this.cancelAvailable(id) !== null) return true;
+        if (await this.cancelAvailable(id, { orderId: rejected, call: false }) !== null) return true;
         continue;
       }
       const [, ordered] = await this.polled(() => reads.call(head.number, pox, 'orderOfDORequest', id), reads);
@@ -1857,6 +1873,7 @@ class EthernityCloudRunner extends EventTarget {
       const orderStatus = Number(await this.polled(() => reads.call(head.number, pox, 'getOrderStatus', orderId), reads));
       if (orderStatus === ORDER_OPEN) {
         await this.reject(orderId);
+        rejected = orderId;
         continue;
       }
       if (orderStatus === ORDER_PROCESSING) {

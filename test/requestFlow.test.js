@@ -21,7 +21,7 @@ import {
   NO_STORAGE, NoNodeError, RECOVER, RECOVER_TASK, RequestError, UNAPPROVED_CANCELED, WAS_CANCELLED
 } from '../runner.js';
 import { CLAIMS_ON, LARGE_FILE, STILL_OPEN, TermsRefused, imageKey } from '../requestTerms.js';
-import { SendRefused, SendReverted } from '../sends.js';
+import { FeeCeilingError, SendRefused, SendReverted } from '../sends.js';
 import { MemoryResultKeyStore, configureResultKeyStore } from '../resultKeyStore.js';
 import { entrySealed } from '../entrySeal.js';
 import { AT_BLOCK_ATTEMPTS, NotHeld, challengeOf } from '../chainReads.js';
@@ -34,6 +34,7 @@ import { storedOf, taskKey } from './helpers/resultStandIn.js';
 import { COMPOSE_CID, IMAGE_CID, NAMED, POX, SECURELOCK, TOKEN, TRUSTEDZONE, WALLET, parameterSet, runnerWorld } from './helpers/runnerWorld.js';
 import { API, CAT } from './helpers/kubo.js';
 import { askingWallet } from './helpers/askingWallet.js';
+import { CEILING_SENTENCE, feeRises, feeRisesAfter, onceEstimated, underCeiling } from './helpers/feeCeiling.js';
 import { CODE, ETHER, NODE, OPTIONS, OTHER_NODE, RESOURCES, flowWorld, runOf, worldOrSkip } from './helpers/flowWorld.js';
 import { counting, signWithNonce } from './helpers/nonceSigner.js';
 import { specOrSkip } from './helpers/litvmSpec.js';
@@ -643,6 +644,93 @@ test('a wait for a node ends where it reads the request CANCELED, and sends no c
     assert.ok(w.clock.now() - w.rejectedAt <= 30, `${w.clock.now() - w.rejectedAt} s`);
   }
   assert.equal(IS_CANCELED(3, CAME_BACK), 'Request 3 is canceled; its escrow is in your balance inside the PoX.');
+});
+
+// What the FeeCeilingError of a cancel of request 0 tells of it: with the
+// call that cancels it, and from cancelRequest() itself without.
+const STANDS = `${CEILING_SENTENCE} Request 0 stands AVAILABLE with its escrow.`;
+const STANDS_WITH_CALL = `${CEILING_SENTENCE} Request 0 stands AVAILABLE with its escrow: cancelRequest(0) cancels it once the ceiling admits the send.`;
+
+// Request 0 of `w` as a cancel above the ceiling leaves it, AVAILABLE with
+// its whole escrow; then the cancel of it under a ceiling that admits it,
+// which returns that escrow.
+const cancelledUnderHigherCeiling = async (w) => {
+  const standing = () => [w.pox.state.requests[0].status, w.pox.state.ledger[WALLET.toLowerCase()] ?? 0n];
+  const { escrow } = w.pox.state.requests[0];
+  assert.ok(escrow >= ESCROW, String(escrow));
+  assert.deepEqual(standing(), [0, 0n]);
+  w.runner.setMaxFeePerGas(100);
+  assert.equal(await w.runner.cancelRequest(0), true);
+  assert.deepEqual(standing(), [2, escrow]);
+};
+
+test('a run and a session\'s run whose wait finds no node, before any order or after the run\'s own rejection, and whose cancel the fee ceiling refuses, end with the ceiling\'s error, which names the request, its rejected order and the call that cancels it: the request AVAILABLE with its whole escrow', async (t) => {
+  for (const session of [false, true]) {
+    for (const rejects of [false, true]) {
+      const w = await worldOrSkip(t, { place: false });
+      if (!w) return;
+      underCeiling(w, w.runner);
+      feeRisesAfter(w, rejects ? 'rejectOrder' : 'addDORequestV2');
+      w.clock.waits.push(() => {
+        if (!rejects || !w.pox.state.requests.length || w.placed.length) return;
+        w.placed.push(0);
+        // The order declares a start time-out of the request's whole hour.
+        w.chain.actions.push((ctx) => placeOrder(w.pox, 0, NODE, ctx.timestamp, 3600));
+      });
+      const options = { ...OPTIONS, orderWaitSeconds: 300 };
+      const error = session
+        ? await w.runner.runSession(RESOURCES, SECURELOCK, CODE, '', null, options).catch((e) => e)
+        : await runOf(w, { options });
+      const name = `${session} ${rejects}`;
+      assert.ok(error instanceof FeeCeilingError, `${name}: ${error && error.message}`);
+      assert.equal(error.message, STANDS_WITH_CALL, name);
+      assert.deepEqual([error.doRequestId, error.orderId], [0, rejects ? 0 : null], name);
+      assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2', ...(rejects ? ['rejectOrder'] : [])], name);
+      assert.equal(w.runner.getStatus(), ECStatus.ERROR);
+      assert.equal(w.events.filter(([message]) => message === error.message).length, 1);
+      await cancelledUnderHigherCeiling(w);
+    }
+  }
+});
+
+test('a run whose request a node books by the time the fee ceiling refuses its cancel goes on with that node\'s order', async (t) => {
+  const w = await worldOrSkip(t, { place: false });
+  if (!w) return;
+  underCeiling(w, w.runner);
+  feeRisesAfter(w, 'addDORequestV2');
+  onceEstimated(w, '_cancelDORequest', () => {
+    w.chain.actions.push((ctx) => placeOrder(w.pox, 0, NODE, ctx.timestamp));
+    w.chain.mine();
+    const fallsAt = w.clock.now() + 60;
+    w.clock.waits.push((now) => { if (now >= fallsAt) w.chain.baseFee = 10n ** 9n; });
+  });
+  assert.equal(await runOf(w, { options: { ...OPTIONS, orderWaitSeconds: 300 } }), null);
+  assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2', '_approveOrder']);
+  assert.equal(w.pox.state.orders[0].status, 2);
+});
+
+test('cancelRequest whose cancel the fee ceiling refuses, of a request AVAILABLE or after the rejection of its open order, ends with the ceiling\'s error, which names the request and the order rejected: the request AVAILABLE with its whole escrow', async (t) => {
+  for (const ordered of [false, true]) {
+    const w = await worldOrSkip(t, { place: ordered });
+    if (!w) return;
+    underCeiling(w, w.runner);
+    if (ordered) {
+      assert.equal(await placedOnly(w), null);
+      feeRisesAfter(w, 'rejectOrder');
+    } else {
+      const { waitForOrder } = w.runner;
+      w.runner.waitForOrder = async () => { throw new Error('the wait ends here'); };
+      assert.ok((await runOf(w)).message.startsWith('the wait ends here'));
+      w.runner.waitForOrder = waitForOrder;
+      feeRises(w);
+    }
+    const error = await w.runner.cancelRequest(0).catch((e) => e);
+    assert.ok(error instanceof FeeCeilingError, `${ordered}: ${error && error.message}`);
+    assert.equal(error.message, STANDS);
+    assert.deepEqual([error.doRequestId, error.orderId], [0, ordered ? 0 : null]);
+    assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2', ...(ordered ? ['rejectOrder'] : [])]);
+    await cancelledUnderHigherCeiling(w);
+  }
 });
 
 test('an order too near its end whose node rejects it ahead of the run\'s rejection, credited, ends the run and is waited on no further', async (t) => {
