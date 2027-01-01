@@ -4,12 +4,15 @@
 // block and, above it, from the requests counted there whose owner is the
 // wallet; each entry gives the request's status and escrow, its order's id,
 // status and outcome, whether it is a session's and whether the key store
-// holds its keys. Over the world of a task's request (flowWorld.js):
-// requests added by runs of the wallet whose wait for a node ends at once,
-// and requests the test adds for another wallet or for a session.
+// holds its keys. How it and every other read that does not wait end where no
+// node holds the block of the runner's last send. Over the world of a task's
+// request (flowWorld.js): requests added by runs of the wallet whose wait for
+// a node ends at once, and requests the test adds for another wallet or for a
+// session.
 import { test, beforeEach, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { ethers } from 'ethers';
 import EthernityCloudRunner, { LIST_REQUESTS_EXTRA_HOURS } from '../runner.js';
 import { ECAddress } from '../enums.js';
@@ -209,7 +212,7 @@ test('a replica behind by less than the reading depth lists every request', asyn
   assert.deepEqual((await listed(w, { hours: 1 })).map((e) => e.doRequestId), [0, 1]);
 });
 
-test('a call that does not wait ends where no node holds the block of the runner\'s last send in the five tries of a read, 2 s apart: listRequests() and listSessions() with NotHeld, and quoteTask(), which makes them three times, with that error its cause; the same call made again answers once a node holds the block', async (t) => {
+test('a call that does not wait ends where no node holds the block of the runner\'s last send in the five tries of a read, 2 s apart: listRequests() and listSessions() with NotHeld, and so, making them three times, esrVersion(), esrNonce() and esrRead(), and quoteTask() with that error its cause; the same call made again answers once a node holds the block', async (t) => {
   const w = await listingWorld(t);
   if (!w) return;
   await run(w);
@@ -217,10 +220,19 @@ test('a call that does not wait ends where no node holds the block of the runner
   assert.equal(await w.runner.cancelRequest(0), true);
   const tries = (AT_BLOCK_ATTEMPTS - 1) * AT_BLOCK_RETRY_SECONDS;
   assert.equal(tries, 8);
+  const threeTimes = READ_ATTEMPTS * tries + ((READ_ATTEMPTS - 1) * READ_RETRY_MS) / 1000;
+  assert.equal(READ_ATTEMPTS, 3);
+  const state = { key: 'counter', enclaveAddress: NODE };
+  // esrRead()'s task, which follows its read of the registry.
+  w.runner.run = async () => { throw new Error('the task runs'); };
+  const esrRead = () => w.runner.esrRead({ key: 'counter', enclaveWallet: NODE, secureLockEnclave: SECURELOCK });
   const calls = [
     ['listRequests', () => w.runner.listRequests({ hours: 1 }), tries, (e) => e],
     ['listSessions', () => w.runner.listSessions({ hours: 1 }), tries, (e) => e],
-    ['quoteTask', () => w.runner.quoteTask(null, SECURELOCK, {}), READ_ATTEMPTS * tries + ((READ_ATTEMPTS - 1) * READ_RETRY_MS) / 1000, (e) => e.cause]
+    ['esrVersion', () => w.runner.esrVersion(state), threeTimes, (e) => e],
+    ['esrNonce', () => w.runner.esrNonce(state), threeTimes, (e) => e],
+    ['esrRead', esrRead, threeTimes, (e) => e],
+    ['quoteTask', () => w.runner.quoteTask(null, SECURELOCK, {}), threeTimes, (e) => e.cause]
   ];
   // Every node stands at the block before the cancel's.
   for (const replica of w.chain.replicas) replica.frozen = w.runner.decidedBlock - 1;
@@ -234,7 +246,14 @@ test('a call that does not wait ends where no node holds the block of the runner
   for (const replica of w.chain.replicas) replica.frozen = null;
   assert.deepEqual((await w.runner.listRequests({ hours: 1 })).map((entry) => [entry.doRequestId, entry.status]), [[0, REQUEST_CANCELED]]);
   assert.deepEqual(await w.runner.listSessions({ hours: 1 }), []);
+  assert.deepEqual(await w.runner.esrVersion(state), { wallet: NODE, version: 0, cid: null, committedBlock: 0 });
+  assert.deepEqual(await w.runner.esrNonce(state), { wallet: NODE, nonce: 0 });
+  await assert.rejects(esrRead(), /^Error: the task runs$/);
   assert.ok((await w.runner.quoteTask(null, SECURELOCK, {})).escrowWei > 0n);
+  // The README names each of them among the calls that do not wait.
+  const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
+  const [, named] = /block yet, the read is made again\. (.*?) do not wait: /.exec(readme);
+  assert.deepEqual([...named.matchAll(/`(\w+)\(\)`/g)].map(([, name]) => name).sort(), calls.map(([name]) => name).sort());
 });
 
 test('hours that are no whole number of 1 or more are refused before any read', async (t) => {
