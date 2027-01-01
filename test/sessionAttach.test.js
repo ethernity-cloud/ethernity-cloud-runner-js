@@ -4,7 +4,8 @@
 // session's by getDORequestImages; the trustedzone build its start verifies
 // under, the newest first and then the name's list from its first; its
 // handles the order's input rows; an OPEN order approved, or not with
-// approve false, and no other order; an order that ended unapproved, too
+// approve false or where the wallet's user refuses it, and no other order;
+// an order that ended unapproved, too
 // near its end (its rejection refused by the wallet's user or by a node; its
 // rejection or its request's cancel not sent, for the fee ceiling or the
 // node's answer to its estimate), or approved by another send; the call that
@@ -25,8 +26,8 @@ import { CEILING_SENTENCE, feeRisesAfter, underCeiling } from './helpers/feeCeil
 import { unsent } from './helpers/unsentSends.js';
 import { storedOf } from './helpers/resultStandIn.js';
 import EthernityCloudRunner, {
-  CAME_BACK, CAME_BACK_LESS, CHAIN_POLL_SECONDS, ENDED_STANDS, ENDED_UNAPPROVED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE, NOT_APPROVED, NoNodeError,
-  RequestError, STAYS_BOOKED, TOO_NEAR_BOOKED, TOO_NEAR_CANCELLED
+  APPROVAL_REFUSED, CAME_BACK, CAME_BACK_LESS, CHAIN_POLL_SECONDS, ENDED_STANDS, ENDED_UNAPPROVED, KEYS_CANCEL, KEYS_NOT_HELD, KEYS_TERMINATE,
+  NOT_APPROVED, NoNodeError, RequestError, STAYS_BOOKED, TOO_NEAR_BOOKED, TOO_NEAR_CANCELLED
 } from '../runner.js';
 import { MemoryResultKeyStore, configureResultKeyStore, openResultKeyStore } from '../resultKeyStore.js';
 import { hexToBytes } from '../suite2Crypto.js';
@@ -486,6 +487,28 @@ test('an order too near whose rejection the wallet\'s user refuses ends attachSe
   assert.deepEqual(w.chain.sentNames(), []);
   const [request] = w.pox.state.requests;
   assert.deepEqual([w.pox.state.orders[id].status, request.status, request.escrow], [0, 1, 10n ** 18n]);
+});
+
+test('an approval the wallet\'s user refuses ends attachSession after one ask with an error that names the order, which stands OPEN, and its request: no handle is made, and attachSession approves it once the user takes it', async (t) => {
+  const w = await attaching(t, { status: 0 });
+  if (!w) return;
+  const id = w.sr.orderId;
+  const wallet = askingWallet(w, w.fresh, ['_approveOrder']);
+  const error = await w.fresh.attachSession(id).catch((e) => e);
+  assert.ok(error instanceof RequestError && !(error instanceof NoNodeError), error && error.message);
+  const refused = `The approval of order ${id}: the transaction was not taken (the wallet refused it). Nothing was sent.`;
+  assert.equal(error.message, APPROVAL_REFUSED(refused, id, 0, 'attachSession'));
+  assert.equal(APPROVAL_REFUSED('<refusal>', 7, 0, 'attachSession'), '<refusal> Order 7 of request 0 stands OPEN until it is approved or its start time-out passes, after which its node may reject it: attachSession(7) approves it, and cancelRequest(0) rejects it and cancels the request.');
+  assert.deepEqual([error.doRequestId, error.orderId], [0, id]);
+  assert.ok(error.cause instanceof SendRefused && error.cause.byWallet);
+  assert.equal(error.cause.cause, wallet.refusals[0]);
+  assert.deepEqual(wallet.asked, ['_approveOrder']);
+  assert.deepEqual(w.chain.sentNames(), []);
+  const [request] = w.pox.state.requests;
+  assert.deepEqual([w.pox.state.orders[id].status, request.status, request.escrow], [0, 1, 10n ** 18n]);
+  askingWallet(w, w.fresh, []);
+  assert.equal((await w.fresh.attachSession(id)).orderId, id);
+  assert.deepEqual(w.chain.sentNames(), ['_approveOrder']);
 });
 
 test('an order too near whose rejection a node refuses has it sent again by attachSession CHAIN_POLL_SECONDS later while the order stays OPEN', async (t) => {

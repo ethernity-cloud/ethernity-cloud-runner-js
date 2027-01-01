@@ -159,6 +159,11 @@ export const RECOVER_TASK = 'on a connected runner of the same network and walle
 export const SET_NETWORK_IN_FLIGHT = 'setNetwork: a run of this runner is in flight; the network is set once it has ended.';
 // What attachSession(orderId, { approve: false }) tells of an OPEN order.
 export const NOT_APPROVED = (order) => `Order ${order} waits for its approval and was not approved: its handle sends nothing until the order is approved, which attachSession(${order}) does.`;
+// The text of the RequestError a call ends with where the wallet's user
+// refuses the approval of order `order` of request `id`, which reads OPEN
+// after it: `message` the refusal's own sentence, `call` the call that
+// approves the order.
+export const APPROVAL_REFUSED = (message, order, id, call) => `${message} Order ${order} of request ${id} stands OPEN until it is approved or its start time-out passes, after which its node may reject it: ${call}(${order}) approves it, and cancelRequest(${id}) rejects it and cancels the request.`;
 // The kind of the LedgerCredited that credits an order's node the gas of its
 // placement and of its rejection of the order (ledger.json payments,
 // rejectOrder).
@@ -1769,6 +1774,46 @@ class EthernityCloudRunner extends EventTarget {
     return new RequestError(KEYS_NOT_HELD(requestId, openResultKeyStore().location(), instead), requestId, orderId);
   }
 
+  // Approves the OPEN order of `record` (_approveOrder, its effect
+  // orderApprovedAt not 0). An approval refused or reverted (SendRefused,
+  // SendReverted) is told and decides nothing, and one the fee ceiling
+  // refuses (FeeCeilingError) is told: the caller reads the order again
+  // CHAIN_POLL_SECONDS later and, while its end lies far enough ahead, tries
+  // again, so a ceiling raised meanwhile holds from the next try. An approval
+  // the wallet's user refuses (SendRefused, byWallet) is asked for once: the
+  // order's status is then read at a head, and an OPEN order ends the call
+  // with a RequestError of the order and its request (APPROVAL_REFUSED), the
+  // refusal its cause; of any other its status decides, as after every
+  // refusal.
+  async approve(record) {
+    const pox = this.pox.getContract();
+    const reads = this.chainReads();
+    const { orderId, doRequestId: id } = record;
+    try {
+      await this.sender().send({
+        what: `The approval of order ${orderId}`,
+        build: () => callOf(pox, '_approveOrder', orderId),
+        effect: async (block) => Number(await reads.call(block, pox, 'orderApprovedAt', orderId)) !== 0
+      });
+      return;
+    } catch (refused) {
+      if (refused.byWallet) {
+        const status = Number(await this.polled(async () => reads.call((await reads.head()).number, pox, 'getOrderStatus', orderId)));
+        if (status === ORDER_OPEN) {
+          throw new RequestError(APPROVAL_REFUSED(refused.message, orderId, id, record.session ? 'attachSession' : 'attachTask'), id, orderId, { cause: refused });
+        }
+      }
+      if (refused instanceof SendRefused || refused instanceof SendReverted) {
+        this.dispatchECEvent(`The approval of order ${orderId} was refused (${refused.reason}); its status decides.`);
+      } else if (refused instanceof FeeCeilingError) {
+        this.dispatchECEvent(`The approval of order ${orderId} was not sent: ${refused.message} It is tried again in ${CHAIN_POLL_SECONDS} s while the order's end lies far enough ahead.`, ECLog.WARNING);
+      } else {
+        throw refused;
+      }
+    }
+    await this.clock.sleep(CHAIN_POLL_SECONDS);
+  }
+
   // The approval of the order a node placed. Its status and orderApprovedAt
   // are read at one block, the head read first: PROCESSING, or neither OPEN
   // nor PROCESSING with an approval time, is an approved order (`Order
@@ -1784,24 +1829,19 @@ class EthernityCloudRunner extends EventTarget {
   // the run with a RequestError of the request (ENDED_BEFORE_APPROVAL),
   // whose order takes no other. A pinned request's order is born approved:
   // its status is waited for. Any other order, OPEN at one block, is
-  // approved (_approveOrder, its effect orderApprovedAt not 0) while its
-  // end, orderPlacedAt plus the request's duration, lies at least its start
-  // time-out (orderDeclared's third value) and APPROVAL_MARGIN_SECONDS ahead
-  // of the block's time; otherwise it is rejected (reject, which ends the
-  // call where the wallet's user refuses it, and where it is not sent and
-  // the order stands OPEN), and the wait for a node goes on (waitForOrder)
-  // from that time, which ends where the request is CANCELED. Before the
-  // approval, the rejection and the end of a request CANCELED the request is
-  // held to this run's challenge (heldToRequest): where its id names another
-  // request, the wait goes on for the request found again. An approval
-  // refused or reverted
-  // (SendRefused, SendReverted) is told and decides nothing, and the order
-  // is read again CHAIN_POLL_SECONDS later; an approval the fee ceiling
-  // refuses (FeeCeilingError) is told and tried again CHAIN_POLL_SECONDS
-  // later, so a ceiling raised meanwhile holds from the next try; where the
-  // wait for a node answers the order just read again, the next read is
-  // CHAIN_POLL_SECONDS later. Answers { block, status } of the read at which
-  // the order is approved.
+  // approved (approve, which ends the call where the wallet's user refuses
+  // it) while its end, orderPlacedAt plus the request's duration, lies at
+  // least its start time-out (orderDeclared's third value) and
+  // APPROVAL_MARGIN_SECONDS ahead of the block's time; otherwise it is
+  // rejected (reject, which ends the call where the wallet's user refuses
+  // it, and where it is not sent and the order stands OPEN), and the wait
+  // for a node goes on (waitForOrder) from that time, which ends where the
+  // request is CANCELED. Before the approval, the rejection and the end of a
+  // request CANCELED the request is held to this run's challenge
+  // (heldToRequest): where its id names another request, the wait goes on
+  // for the request found again. Where the wait for a node answers the order
+  // just read again, the next read is CHAIN_POLL_SECONDS later. Answers
+  // { block, status } of the read at which the order is approved.
   async approveTask(record) {
     const pox = this.pox.getContract();
     const reads = this.chainReads();
@@ -1857,22 +1897,7 @@ class EthernityCloudRunner extends EventTarget {
       const startTimeout = Number(declared[2]);
       const end = placed + Number(stamp[4]);
       if (end >= head.timestamp + startTimeout + APPROVAL_MARGIN_SECONDS) {
-        try {
-          await this.sender().send({
-            what: `The approval of order ${orderId}`,
-            build: () => callOf(pox, '_approveOrder', orderId),
-            effect: async (block) => Number(await reads.call(block, pox, 'orderApprovedAt', orderId)) !== 0
-          });
-        } catch (refused) {
-          if (refused instanceof SendRefused || refused instanceof SendReverted) {
-            this.dispatchECEvent(`The approval of order ${orderId} was refused (${refused.reason}); its status decides.`);
-          } else if (refused instanceof FeeCeilingError) {
-            this.dispatchECEvent(`The approval of order ${orderId} was not sent: ${refused.message} It is tried again in ${CHAIN_POLL_SECONDS} s while the order's end lies far enough ahead.`, ECLog.WARNING);
-          } else {
-            throw refused;
-          }
-          await this.clock.sleep(CHAIN_POLL_SECONDS);
-        }
+        await this.approve(record);
         continue;
       }
       this.dispatchECEvent(`Order ${orderId} ends at ${end}, too near to run its start time-out of ${startTimeout} s: it is rejected, and the request waits for another node.`, ECLog.WARNING);
@@ -2127,7 +2152,8 @@ class EthernityCloudRunner extends EventTarget {
   // CID its strings name served by the storage, the first bytes read
   // (ipfs.Storage.serves; else RequestError, FILE_NOT_SERVED). Then: a
   // request AVAILABLE waits for a node (waitForOrder); an OPEN order is
-  // approved (approveTask), or, where its end lies too near to run
+  // approved (approveTask; RequestError, APPROVAL_REFUSED, where the wallet's
+  // user refuses the approval), or, where its end lies too near to run
   // (APPROVAL_MARGIN_SECONDS past its start time-out), rejected and its
   // request cancelled (rejectedTooNear: NoNodeError, TOO_NEAR_CANCELLED;
   // RequestError, TOO_NEAR_BOOKED, where a node's order booked the request
@@ -3689,19 +3715,20 @@ class EthernityCloudRunner extends EventTarget {
    * gets its handle and nothing is sent. With `approve` (true by default) an
    * OPEN order is approved (approveAttached): where it ends unapproved,
    * RequestError (ENDED_UNAPPROVED, what stands of its request) and no
-   * handle; where its end lies too near to run, it is rejected and its
-   * request cancelled (rejectedTooNear: NoNodeError, TOO_NEAR_CANCELLED;
-   * RequestError, TOO_NEAR_BOOKED, where a node's order booked the request
-   * before the cancel; SendRefused, byWallet, where the wallet's user refuses
-   * the rejection, nothing cancelled; where the rejection or the cancel is
-   * not sent, for the fee ceiling or the node's answer to its estimate, the
-   * error of reject or of cancelAvailable, which names the request and says
-   * what stands), and its status decides where the rejection does not stand.
-   * With `approve` false an OPEN order is neither approved nor rejected,
-   * nothing is sent for it, NOT_APPROVED is told at WARNING and the handle is
-   * made: it sends nothing while the order holds no approval time
-   * (session.WAITS_FOR_APPROVAL; once the order has ended so,
-   * endedUnapproved). Where the last read of the order's status
+   * handle; where the wallet's user refuses the approval, RequestError
+   * (APPROVAL_REFUSED); where its end lies too near to run, it is rejected
+   * and its request cancelled (rejectedTooNear: NoNodeError,
+   * TOO_NEAR_CANCELLED; RequestError, TOO_NEAR_BOOKED, where a node's order
+   * booked the request before the cancel; SendRefused, byWallet, where the
+   * wallet's user refuses the rejection, nothing cancelled; where the
+   * rejection or the cancel is not sent, for the fee ceiling or the node's
+   * answer to its estimate, the error of reject or of cancelAvailable, which
+   * names the request and says what stands), and its status decides where
+   * the rejection does not stand. With `approve` false an OPEN order is
+   * neither approved nor rejected, nothing is sent for it, NOT_APPROVED is
+   * told at WARNING and the handle is made: it sends nothing while the order
+   * holds no approval time (session.WAITS_FOR_APPROVAL; once the order has
+   * ended so, endedUnapproved). Where the last read of the order's status
    * held it PROCESSING, session.CLOSE_BILLS is told at WARNING once the
    * handle is made. The handle reads the order's figures at a block not
    * below that read (EthernityCloudSession.create) and through the runner's
@@ -3758,12 +3785,8 @@ class EthernityCloudRunner extends EventTarget {
   // and one that is not sent, the order OPEN, with reject's error. Any other
   // OPEN order has its request held to the challenge the attach read
   // (heldToRequest: a request whose id names another challenge ends the call
-  // with its RequestError), and is approved
-  // (_approveOrder, its effect orderApprovedAt not 0): an approval refused
-  // or reverted (SendRefused, SendReverted) is told and decides nothing, and
-  // the order is read again CHAIN_POLL_SECONDS later on the runner's clock;
-  // an approval the fee ceiling refuses (FeeCeilingError) is told and tried
-  // again CHAIN_POLL_SECONDS later.
+  // with its RequestError), and is approved (approve, which ends the call
+  // where the wallet's user refuses it).
   async approveAttached(reads, record) {
     const pox = this.pox.getContract();
     const { orderId, doRequestId: id } = record;
@@ -3784,22 +3807,7 @@ class EthernityCloudRunner extends EventTarget {
         continue;
       }
       await this.heldToRequest(record, reads, head.number);
-      try {
-        await this.sender().send({
-          what: `The approval of order ${orderId}`,
-          build: () => callOf(pox, '_approveOrder', orderId),
-          effect: async (block) => Number(await reads.call(block, pox, 'orderApprovedAt', orderId)) !== 0
-        });
-      } catch (refused) {
-        if (refused instanceof SendRefused || refused instanceof SendReverted) {
-          this.dispatchECEvent(`The approval of order ${orderId} was refused (${refused.reason}); its status decides.`);
-        } else if (refused instanceof FeeCeilingError) {
-          this.dispatchECEvent(`The approval of order ${orderId} was not sent: ${refused.message} It is tried again in ${CHAIN_POLL_SECONDS} s while the order's end lies far enough ahead.`, ECLog.WARNING);
-        } else {
-          throw refused;
-        }
-        await this.clock.sleep(CHAIN_POLL_SECONDS);
-      }
+      await this.approve(record);
     }
   }
 

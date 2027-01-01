@@ -6,12 +6,12 @@
 // inside the PoX first, the faucet, the token's approval for the whole
 // escrow), the add, the wait for a node by orderOfDORequest and its cancel in
 // chain time, the approval while the order's end lies far enough ahead and
-// the rejection otherwise; a rejection the wallet's user refuses, and a
-// rejection or a cancel that is not sent, for the fee ceiling or the node's
-// answer to its estimate, with what stands of the request; an order its node
-// rejected, and a request that is CANCELED, with what is told of its escrow;
-// the reads that follow each send of the run, answered by a replica a block
-// behind it. What follows the approval is a later step's: the wait for
+// the rejection otherwise; an approval or a rejection the wallet's user
+// refuses, and a rejection or a cancel that is not sent, for the fee ceiling
+// or the node's answer to its estimate, with what stands of the request; an
+// order its node rejected, and a request that is CANCELED, with what is told
+// of its escrow; the reads that follow each send of the run, answered by a
+// replica a block behind it. What follows the approval is a later step's: the wait for
 // the result and its reading stand in for themselves here.
 import { test, after, beforeEach } from 'node:test';
 import assert from 'node:assert/strict';
@@ -20,8 +20,8 @@ import { readFile } from 'node:fs/promises';
 import { ethers } from 'ethers';
 import { ECError, ECLog, ECStatus } from '../enums.js';
 import {
-  ADD_ATTEMPTS, CAME_BACK, CAME_BACK_LESS, CAME_BACK_UNREAD, CANCEL_LOG_READS, CANCEL_UNSENT, CHAIN_POLL_SECONDS, CREDIT_REJECTION,
-  ENDED_BEFORE_APPROVAL, IS_CANCELED, NO_STORAGE, NoNodeError, ONCE_ADMITTED, ONCE_ANSWERED, RECOVER, RECOVER_TASK, REJECTION_UNSENT, RequestError,
+  ADD_ATTEMPTS, APPROVAL_REFUSED, CAME_BACK, CAME_BACK_LESS, CAME_BACK_UNREAD, CANCEL_LOG_READS, CANCEL_UNSENT, CHAIN_POLL_SECONDS,
+  CREDIT_REJECTION, ENDED_BEFORE_APPROVAL, IS_CANCELED, NO_STORAGE, NoNodeError, ONCE_ADMITTED, ONCE_ANSWERED, RECOVER, RECOVER_TASK, REJECTION_UNSENT, RequestError,
   UNAPPROVED_CANCELED, WAS_CANCELLED
 } from '../runner.js';
 import { CLAIMS_ON, LARGE_FILE, STILL_OPEN, TermsRefused, imageKey } from '../requestTerms.js';
@@ -548,6 +548,28 @@ test('a run whose wallet\'s user refuses the rejection of an order too near ends
   assert.deepEqual([w.pox.state.orders[0].status, w.pox.state.requests[0].status, w.pox.state.requests[0].escrow], [0, 1, ESCROW]);
 });
 
+test('a run and a session\'s run whose approval the wallet\'s user refuses end after one ask with an error that names the order, which stands OPEN, its request and the calls that approve it and that return the escrow', async (t) => {
+  for (const [session, call] of [[false, 'attachTask'], [true, 'attachSession']]) {
+    const w = await worldOrSkip(t);
+    if (!w) return;
+    const wallet = askingWallet(w, w.runner, ['_approveOrder']);
+    const error = await endOfRun(w, session);
+    assert.ok(error instanceof RequestError && !(error instanceof NoNodeError), error && error.message);
+    assert.equal(error.message, `The approval of order 0: the transaction was not taken (the wallet refused it). Nothing was sent. Order 0 of request 0 stands OPEN until it is approved or its start time-out passes, after which its node may reject it: ${call}(0) approves it, and cancelRequest(0) rejects it and cancels the request.`);
+    assert.deepEqual([error.doRequestId, error.orderId], [0, 0]);
+    assert.ok(error.cause instanceof SendRefused && error.cause.byWallet);
+    assert.equal(error.cause.cause, wallet.refusals[0]);
+    assert.deepEqual(wallet.asked, ['approve', 'addDORequestV2', '_approveOrder']);
+    assert.deepEqual(w.chain.sentNames(), ['approve', 'addDORequestV2']);
+    assert.equal(w.runner.getStatus(), ECStatus.ERROR);
+    const [request] = w.pox.state.requests;
+    assert.deepEqual([w.pox.state.orders[0].status, request.status], [0, 1]);
+    const { escrow } = request;
+    assert.equal(await w.runner.cancelRequest(0), true);
+    assert.equal(w.pox.state.ledger[WALLET.toLowerCase()], escrow);
+  }
+});
+
 // The start time-out of the orders the tests place, in seconds
 // (poxModels.placeOrder), and what the gas table credits a node for its two
 // sends of an order it rejects, in wei.
@@ -939,10 +961,11 @@ test('a run, a session\'s run and cancelRequest whose cancel meets the node\'s e
   }
 });
 
-test('the README gives what an error of a cancel and of a rejection that is not sent says stands, letter for letter', async () => {
+test('the README gives what an error of a cancel, a rejection and an approval that is not sent says stands, letter for letter', async () => {
   const readme = await readFile(new URL('../README.md', import.meta.url), 'utf8');
   for (const text of [
-    CANCEL_UNSENT('', '<id>', ONCE_ADMITTED), CANCEL_UNSENT('', '<id>', null), REJECTION_UNSENT('', '<order>', '<id>', ONCE_ADMITTED)
+    CANCEL_UNSENT('', '<id>', ONCE_ADMITTED), CANCEL_UNSENT('', '<id>', null), REJECTION_UNSENT('', '<order>', '<id>', ONCE_ADMITTED),
+    APPROVAL_REFUSED(new SendRefused('The approval of order <order>', 'the wallet refused it').message, '<order>', '<id>', 'attachSession')
   ]) {
     assert.ok(readme.includes(`\`${text.trim()}\``), text);
   }

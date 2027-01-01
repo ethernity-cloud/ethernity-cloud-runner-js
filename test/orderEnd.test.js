@@ -14,10 +14,10 @@
 // settlement, ledgerBalance, withdraw, reclaim; attachTask, which approves
 // nothing without the keys of its request (naming the call that serves it)
 // or with a file nobody serves, and whose order too near its end is
-// rejected and its request cancelled where the rejection stands, a rejection
-// the wallet's user refuses ending the call, and a rejection or a cancel
-// that is not sent, for the fee ceiling or the node's answer to its estimate,
-// ending it with what stands of the request; a request its order's node
+// rejected and its request cancelled where the rejection stands, an approval
+// or a rejection the wallet's user refuses ending the call, and a rejection
+// or a cancel that is not sent, for the fee ceiling or the node's answer to
+// its estimate, ending it with what stands of the request; a request its order's node
 // ended by its rejection, and one its data owner cancelled after its own;
 // the result of an order that was rejected; the reads that follow each send
 // of the runner's own, answered by a replica a block behind it; and a read
@@ -703,6 +703,44 @@ test('attachTask of an order too near whose rejection the wallet\'s user refuses
     const request = w.pox.state.requests[requestId];
     assert.deepEqual([w.pox.state.orders[orderId].status, request.status, request.escrow], [0, 1, ATTACHED_ESCROW]);
     assert.equal(w.runner.getStatus(), ECStatus.ERROR);
+  }
+});
+
+test('attachTask whose approval the wallet\'s user refuses asks the wallet once and ends with an error that names the order, which stands OPEN, and its request; one another send approved as the wallet asked is read to its result', async (t) => {
+  for (const [byRequest, approvedByThen] of [[false, false], [true, false], [false, true]]) {
+    const { w, keys, requestId, orderId } = await attachable(t);
+    const { stored, resultTxt, cid } = await storedOf(keys, orderId, CHAIN, POX, { text: 'approved by another' });
+    w.kubo.serve(CAT, cid, resultTxt);
+    postsOnceRunning(w, keys, orderId, stored);
+    const wallet = askingWallet(w, w.runner, ['_approveOrder']);
+    if (approvedByThen) {
+      const ask = wallet.sendUncheckedTransaction;
+      wallet.sendUncheckedTransaction = (tx) => {
+        w.chain.sendAs(NODE, POX, '_approveOrder', [orderId]);
+        w.chain.mine();
+        return ask(tx);
+      };
+    }
+    const ended = await w.runner.attachTask(byRequest ? { request: requestId } : orderId).catch((e) => e);
+    assert.deepEqual(wallet.asked, ['_approveOrder']);
+    assert.deepEqual(sent(w), []);
+    if (approvedByThen) {
+      assert.equal(ended.resultValue, 'approved by another', ended && ended.message);
+      assert.ok(w.events.some(([message]) => message === `The approval of order ${orderId} was refused (the wallet refused it); its status decides.`));
+      continue;
+    }
+    assert.ok(ended instanceof RequestError && !(ended instanceof NoNodeError), ended && ended.message);
+    assert.equal(ended.message, `The approval of order ${orderId}: the transaction was not taken (the wallet refused it). Nothing was sent. Order ${orderId} of request ${requestId} stands OPEN until it is approved or its start time-out passes, after which its node may reject it: attachTask(${orderId}) approves it, and cancelRequest(${requestId}) rejects it and cancels the request.`);
+    assert.deepEqual([ended.doRequestId, ended.orderId], [requestId, orderId]);
+    assert.ok(ended.cause instanceof SendRefused && ended.cause.byWallet);
+    assert.equal(ended.cause.cause, wallet.refusals[0]);
+    const request = w.pox.state.requests[requestId];
+    assert.deepEqual([w.pox.state.orders[orderId].status, request.status, request.escrow], [0, 1, ATTACHED_ESCROW]);
+    assert.equal(w.runner.getStatus(), ECStatus.ERROR);
+    assert.equal(w.events.filter(([message]) => message === ended.message).length, 1);
+    // The call it names returns the escrow.
+    assert.equal(await w.runner.cancelRequest(requestId), true);
+    assert.equal(w.pox.state.ledger[WALLET.toLowerCase()], ATTACHED_ESCROW);
   }
 });
 
