@@ -33,7 +33,7 @@ import { cidv1Raw, pointerCid, unixfsCid } from '../ipfs.js';
 import { bytesToHex } from '../suite2Crypto.js';
 import { requestDigest, requestDigestKey } from '../taskDigest.js';
 import { placeOrder, resultOrder, startOrder } from './helpers/poxModels.js';
-import { Replica, Revert } from './helpers/chainStandIn.js';
+import { Replica, Revert, rpcError } from './helpers/chainStandIn.js';
 import { storedOf, taskKey } from './helpers/resultStandIn.js';
 import { COMPOSE_CID, IMAGE_CID, NAMED, POX, SECURELOCK, TOKEN, TRUSTEDZONE, WALLET, parameterSet, runnerWorld } from './helpers/runnerWorld.js';
 import { API, CAT } from './helpers/kubo.js';
@@ -1329,6 +1329,46 @@ test('cancelRequest whose third rejection leaves the request AVAILABLE reads it 
       w.pox.sends.rejectOrder = rejectOrder;
       assert.equal(await w.runner.cancelRequest(0), true);
       assert.equal(w.pox.state.requests[0].status, 2);
+    }
+  }
+});
+
+test('cancelRequest whose rejection no node takes, the order OPEN after it, sends it again CHAIN_POLL_SECONDS later, one read of the order\'s status a round, three times in all; taken, the request is cancelled, and taken no time the call ends with the order OPEN and its request booked with its escrow', async (t) => {
+  for (const refused of [1, 2, 3]) {
+    const w = await worldOrSkip(t);
+    if (!w) return;
+    assert.equal(await placedOnly(w), null);
+    // The times at which a rejection was handed over, the first `refused` of
+    // them refused by the node, and at which the order's status was read; no
+    // more than 40 requests while the clock stands still.
+    const [handed, read] = [[], []];
+    w.chain.sendHooks.push((hash, before, tx) => {
+      if (w.pox.iface.parseTransaction({ data: tx.data }).name !== 'rejectOrder') return null;
+      handed.push(w.clock.now());
+      if (handed.length <= refused) throw rpcError(-32000, 'insufficient funds for gas * price + value');
+      return null;
+    });
+    const { selector } = w.pox.iface.getFunction('getOrderStatus');
+    const answer = w.chain.answer.bind(w.chain);
+    w.chain.answer = (method, params, index) => {
+      if (method === 'eth_call' && String(params[0].data).startsWith(selector)) read.push(w.clock.now());
+      return answer(method, params, index);
+    };
+    pausing(w, 40);
+    const answered = await w.runner.cancelRequest(0).catch((e) => e);
+    const tries = Math.min(refused + 1, 3);
+    assert.equal(handed.length, tries, `${refused}: ${answered && answered.message}`);
+    for (let i = 1; i < tries; i += 1) assert.equal(handed[i] - handed[i - 1], CHAIN_POLL_SECONDS, `${handed}`);
+    const [request] = w.pox.state.requests;
+    if (refused < 3) {
+      assert.equal(answered, true);
+      assert.equal(read.length, tries);
+      assert.deepEqual([w.pox.state.orders[0].outcome, request.status, w.pox.state.ledger[WALLET.toLowerCase()]], [4, 2, ESCROW]);
+    } else {
+      assert.ok(answered instanceof RequestError, String(answered));
+      assert.equal(answered.message, 'Request 0 was booked by a node each of 3 times it was to be cancelled: cancelRequest again.');
+      assert.equal(read.length, tries + 1, 'the request is read once more after the last');
+      assert.deepEqual([w.pox.state.orders[0].status, request.status, request.escrow], [0, 1, ESCROW]);
     }
   }
 });

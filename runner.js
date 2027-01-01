@@ -1884,9 +1884,11 @@ class EthernityCloudRunner extends EventTarget {
   // Cancels request `id` of this wallet, whose escrow returns to its balance
   // inside the PoX: an AVAILABLE request is cancelled; one BOOKED by an OPEN
   // order has the order rejected and is then cancelled, again where a node
-  // placed in between, CANCEL_ATTEMPTS times at most. After the last of them
-  // the request is read once more: it is cancelled where it is AVAILABLE,
-  // and no further order is rejected. True once cancelled, or where it is
+  // placed in between, CANCEL_ATTEMPTS times at most; an order that reads
+  // OPEN after its rejection, which no node took, is rejected again
+  // CHAIN_POLL_SECONDS after that read. After the last of the rejections the
+  // request is read once more: it is cancelled where it is AVAILABLE, and no
+  // further order is rejected. True once cancelled, or where it is
   // CANCELED already, by its order's node's rejection as by a cancel: no
   // cancel is sent then, and what came back of its escrow is told (canceled,
   // IS_CANCELED). RequestError for a request whose order is running
@@ -1920,6 +1922,7 @@ class EthernityCloudRunner extends EventTarget {
       const orderStatus = Number(await this.polled(() => reads.call(head.number, pox, 'getOrderStatus', orderId), reads));
       if (orderStatus === ORDER_OPEN) {
         if (attempt < CANCEL_ATTEMPTS) {
+          if (orderId === rejected) await this.clock.sleep(CHAIN_POLL_SECONDS);
           await this.reject(orderId, id);
           rejected = orderId;
         }
